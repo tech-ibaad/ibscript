@@ -107,6 +107,34 @@ class Trajectory:
         # (first snapshot, masses) each time a merger changed them; a body
         # that no longer exists has mass 0 there
         self.mass_history = [(0, tuple(self.masses))]
+        # bodies made during the run (collision fragments): index -> {"time",
+        # "snapshot", "from"}. Before it existed a fragment sits on its parent.
+        self.born = {}
+        # collision bookkeeping: when each body's (or pair's) present motion
+        # began, pairs still passing through each other, bounces per pair
+        self.since = {}
+        self.passing = {}
+        self.bounces = {}
+        self.now = 0.0
+
+    def add_body(self, name, mass, radius, color, parent, t):
+        """A new body, born from `parent` at time t; every earlier snapshot
+        gets a copy of the parent's row so that indices stay aligned."""
+        k = len(self.names)
+        self.names.append(name)
+        self.index[name.lower()] = k
+        self.masses.append(mass)
+        self.radii.append(radius)
+        self.colors.append(color)
+        self.pos[:] = [row + (row[parent],) for row in self.pos]
+        self.vel[:] = [row + (row[parent],) for row in self.vel]
+        self.born[k] = {"time": t, "snapshot": len(self.times), "from": parent}
+        return k
+
+    def born_at(self, k):
+        """The first snapshot in which body k exists."""
+        b = self.born.get(k)
+        return b["snapshot"] if b else 0
 
     def __len__(self):
         return len(self.times)
@@ -139,6 +167,8 @@ class Trajectory:
             if start > i:
                 break
             current = masses
+        if len(current) < len(self.names):     # bodies not born yet
+            current = tuple(current) + (0.0,) * (len(self.names) - len(current))
         return current
 
     def active_rows(self, rows):
@@ -717,7 +747,7 @@ def _integrate(traj, stepper, force, system, duration, dt, adaptive, start_t, sa
                 p_, v_ = stepper.state()
                 force.advance_spin(p_, v_, used)
             if collisions:
-                _resolve(traj, stepper, force, collision_factor, used)
+                _resolve(traj, stepper, force, collision_factor, used, collisions)
             if stepper.t >= next_sample - eps:
                 snapshot()
                 next_sample += sample
@@ -771,7 +801,7 @@ def _integrate(traj, stepper, force, system, duration, dt, adaptive, start_t, sa
                 p_, v_ = stepper.state()
                 force.advance_spin(p_, v_, dt)
             if collisions:
-                _resolve(traj, stepper, force, collision_factor, dt)
+                _resolve(traj, stepper, force, collision_factor, dt, collisions)
             if step % every == 0 or step == nsteps:
                 snapshot()
             if stop is not None and should_stop():
@@ -805,114 +835,363 @@ def _integrate(traj, stepper, force, system, duration, dt, adaptive, start_t, sa
     return traj
 
 
-def _resolve(traj, stepper, force, factor, dt=0.0):
-    """Merge any bodies that have touched, conserving mass and momentum.
+def _find_contact(traj, pos, vel, factor, dt):
+    """The first pair of integrator slots whose bodies touch at some moment
+    of the step just taken, or None.
 
-    The test sweeps the whole step rather than sampling its endpoints, so a
-    fast encounter cannot pass clean through the other body between checks.
+    The test sweeps the step rather than sampling its endpoints, so a fast
+    encounter cannot pass clean through the other body between checks. It
+    looks back no further than the moment a body's present motion began (its
+    birth as a fragment, or its last bounce), and it leaves alone a pair
+    still passing through each other after a hit-and-run.
     """
-    pos, vel = stepper.state()
     radii = [traj.radii[k] for k in traj.active]
+    since = traj.since
+    t = traj.now
     n = len(pos)
-    hit = None
     for i in range(n):
         ri = radii[i]
         if not ri:
             continue
+        fi = traj.active[i]
         for j in range(i + 1, n):
             rj = radii[j]
             if not rj:
                 continue
+            fj = traj.active[j]
             reach = factor * (ri + rj)
             dx0 = pos[i][0] - pos[j][0]
             dx1 = pos[i][1] - pos[j][1]
             dx2 = pos[i][2] - pos[j][2]
             d2 = dx0 * dx0 + dx1 * dx1 + dx2 * dx2
+            dv0 = vel[i][0] - vel[j][0]
+            dv1 = vel[i][1] - vel[j][1]
+            dv2 = vel[i][2] - vel[j][2]
+            rv = dx0 * dv0 + dx1 * dv1 + dx2 * dv2
+            pair = (fi, fj) if fi < fj else (fj, fi)
+            if pair in traj.passing:
+                if d2 > reach * reach and rv >= 0.0:
+                    del traj.passing[pair]       # clear of each other again
+                    since[pair] = t
+                continue
             if d2 <= reach * reach:
-                hit = (i, j)
-                break
+                return i, j
             if dt > 0.0:
-                dv0 = vel[i][0] - vel[j][0]
-                dv1 = vel[i][1] - vel[j][1]
-                dv2 = vel[i][2] - vel[j][2]
                 v2 = dv0 * dv0 + dv1 * dv1 + dv2 * dv2
                 if v2 > 0.0:
                     # closest approach of two points moving in straight lines,
                     # looking both one step back and one step forward
-                    tau = -(dx0 * dv0 + dx1 * dv1 + dx2 * dv2) / v2
-                    if -dt < tau < dt:
+                    lo = max(-dt, max(since.get(fi, -1e300), since.get(fj, -1e300),
+                                      since.get(pair, -1e300)) - t)
+                    tau = -rv / v2
+                    if lo < tau < dt:
                         m2 = ((dx0 + dv0 * tau) ** 2 + (dx1 + dv1 * tau) ** 2
                               + (dx2 + dv2 * tau) ** 2)
                         if m2 <= reach * reach:
-                            hit = (i, j)
-                            break
-        if hit:
-            break
+                            return i, j
+    return None
+
+
+def _resolve(traj, stepper, force, factor, dt=0.0, spec=None):
+    """Settle any bodies that have touched: merge them, bounce them apart, or
+    work out from impact scaling laws what is left of them (see collide.py)."""
+    pos, vel = stepper.state()
+    traj.now = stepper.t
+    hit = _find_contact(traj, pos, vel, factor, dt)
     if hit is None:
         return
-    i, j = hit                       # integrator slots
+    i, j = hit
     fi, fj = traj.active[i], traj.active[j]
     if traj.masses[fj] > traj.masses[fi]:
         i, j, fi, fj = j, i, fj, fi
+    mode = (spec or {}).get("mode", "merge") if isinstance(spec, dict) else "merge"
+    pos = [list(p) for p in pos]
+    vel = [list(v) for v in vel]
+    # bring the pair back to the moment they touched, so that the outcome
+    # sees the impact geometry rather than wherever the step left them
+    _to_contact(traj, pos, vel, i, j, factor)
+    if mode == "bounce":
+        _bounce(traj, stepper, force, pos, vel, i, j, factor, spec)
+        return
+    if mode == "fragment":
+        from .collide import outcome
+        dr = [pos[j][k] - pos[i][k] for k in range(3)]
+        dv = [vel[j][k] - vel[i][k] for k in range(3)]
+        res = outcome(traj.masses[fi], traj.masses[fj], traj.radii[fi],
+                      traj.radii[fj], dr, dv)
+        if res["type"] not in ("merge", "graze_merge"):
+            _fragment(traj, stepper, force, pos, vel, i, j, res, spec)
+            return
+        _merge(traj, stepper, force, pos, vel, i, j, kind=res["type"])
+        return
+    _merge(traj, stepper, force, pos, vel, i, j)
+
+
+def _to_contact(traj, pos, vel, i, j, factor):
+    """Move bodies i and j along their relative straight-line path to where
+    they first touch, keeping their centre of mass where it is."""
+    fi, fj = traj.active[i], traj.active[j]
+    reach = factor * (traj.radii[fi] + traj.radii[fj])
+    dx = [pos[j][k] - pos[i][k] for k in range(3)]
+    dv = [vel[j][k] - vel[i][k] for k in range(3)]
+    v2 = sum(c * c for c in dv)
+    if v2 == 0.0:
+        return
+    b = sum(dx[k] * dv[k] for k in range(3))
+    c = sum(c * c for c in dx) - reach * reach
+    disc = b * b - v2 * c
+    if disc < 0.0:
+        # they never quite meet on straight lines (the sweep caught a
+        # graze): put them at the closest point
+        s = -b / v2
+    else:
+        s = (-b - math.sqrt(disc)) / v2
+    mi, mj = traj.masses[fi], traj.masses[fj]
+    m = mi + mj
+    if m <= 0.0:
+        return
+    for k in range(3):
+        pos[i][k] -= mj / m * dv[k] * s
+        pos[j][k] += mi / m * dv[k] * s
+        # (the relative shift is dv * s: j moves by +mi/m of it, i by -mj/m)
+
+
+def _record(traj, stepper, kind, kept, other, mass, speed, extra=None):
+    entry = {"time": stepper.t, "kept": traj.names[kept], "absorbed": traj.names[other],
+             "mass": mass, "speed": speed, "snapshot": len(traj.energy),
+             "energy_change": 0.0, "type": kind}
+    if extra:
+        entry.update(extra)
+    traj.collisions.append(entry)
+    return entry
+
+
+def _note_masses(traj):
+    traj.mass_history.append((len(traj.energy), tuple(
+        0.0 if k in traj.gone else traj.masses[k] for k in range(len(traj.names)))))
+
+
+def _rebuild(traj, stepper, force, newp, newv, removed=None, added=0):
+    """Rebuild the forces and restart the integrator after bodies were
+    removed (slot `removed`) or `added` at the end."""
+    n_old = len(newp) - added + (1 if removed is not None else 0)
+
+    def shift(k):
+        return k if removed is None or k < removed else k - 1
+
+    keep = [k for k in range(n_old) if k != removed]
+    index = {k: shift(k) for k in keep}
+    for k, b in enumerate(traj.system.bodies):
+        b.position = tuple(newp[k])
+        b.velocity = tuple(newv[k])
+    tidal, spins = [], []
+    for entry, spin in zip(force.tidal, force.spins):
+        if entry[0] != removed:
+            tidal.append((shift(entry[0]),) + tuple(entry[1:]))
+            spins.append(spin)
+    force.__init__([traj.masses[k] for k in traj.active], softening=force.softening,
+                   oblate=[(shift(e[0]),) + tuple(e[1:]) for e in force.oblate
+                           if e[0] != removed],
+                   gr_sources=[shift(s) for s in force.gr_sources if s != removed],
+                   potentials=force.potentials,
+                   betas={shift(k): v for k, v in force.betas.items() if k != removed},
+                   light_sources=[shift(s) for s in force.light_sources if s != removed],
+                   frozen=[f for k, f in enumerate(force.frozen) if k != removed]
+                   + [False] * added,
+                   tree=force.tree, tidal=tidal, spins=spins,
+                   extras=[e.remap(index) for e in force.extras],
+                   occulters=[(shift(o), r) for o, r in force.occulters if o != removed],
+                   source_radii={shift(s): r for s, r in force.source_radii.items()
+                                 if s != removed})
+    traj.oblate = force.oblate
+    restart_stepper(stepper, force, newp, newv, stepper.t)
+
+
+def _merge(traj, stepper, force, pos, vel, i, j, kind="merge"):
+    """Body j joins body i, conserving mass and momentum."""
+    fi, fj = traj.active[i], traj.active[j]
     mi, mj = traj.masses[fi], traj.masses[fj]
     m = mi + mj
     newpos = [(mi * pos[i][k] + mj * pos[j][k]) / m for k in range(3)]
     newvel = [(mi * vel[i][k] + mj * vel[j][k]) / m for k in range(3)]
     before = force.energy(pos, vel)
-    traj.collisions.append({
-        "time": stepper.t, "kept": traj.names[fi], "absorbed": traj.names[fj],
-        "mass": m, "speed": math.sqrt(sum((vel[i][k] - vel[j][k]) ** 2
-                                          for k in range(3))),
-        "snapshot": len(traj.energy), "energy_change": 0.0,
-    })
+    entry = _record(traj, stepper, kind, fi, fj, m,
+                    math.sqrt(sum((vel[i][k] - vel[j][k]) ** 2 for k in range(3))))
     body_i = traj.system.bodies[i]
+    ri, rj = traj.radii[fi], traj.radii[fj]
     body_i.mass = m
-    if radii[i] and radii[j]:
-        body_i.radius = (radii[i] ** 3 + radii[j] ** 3) ** (1.0 / 3.0)
-    body_i.position = tuple(newpos)
-    body_i.velocity = tuple(newvel)
+    if ri and rj:
+        body_i.radius = (ri ** 3 + rj ** 3) ** (1.0 / 3.0)
     del traj.system.bodies[j]
     traj.masses[fi] = m
     traj.radii[fi] = body_i.radius
     traj.gone[fj] = {"time": stepper.t, "snapshot": len(traj.energy), "into": fi}
-    traj.mass_history.append((len(traj.energy), tuple(
-        0.0 if k in traj.gone else traj.masses[k] for k in range(len(traj.names)))))
+    _note_masses(traj)
     del traj.active[j]
-
-    newp = [list(p) for k, p in enumerate(pos) if k != j]
-    newv = [list(v) for k, v in enumerate(vel) if k != j]
-    i2 = i if i < j else i - 1
-    newp[i2] = newpos
-    newv[i2] = newvel
-    for k, b in enumerate(traj.system.bodies):
-        b.position = tuple(newp[k])
-        b.velocity = tuple(newv[k])
-
-    def shift(k):
-        return k if k < j else k - 1
-
-    index = {k: shift(k) for k in range(len(pos)) if k != j}
-
-    tidal, spins = [], []
-    for entry, spin in zip(force.tidal, force.spins):
-        if entry[0] != j:
-            tidal.append((shift(entry[0]),) + tuple(entry[1:]))
-            spins.append(spin)
-    force.__init__([traj.masses[k] for k in traj.active], softening=force.softening,
-                   oblate=[(shift(e[0]),) + tuple(e[1:]) for e in force.oblate
-                           if e[0] != j],
-                   gr_sources=[shift(s) for s in force.gr_sources if s != j],
-                   potentials=force.potentials,
-                   betas={shift(k): v for k, v in force.betas.items() if k != j},
-                   light_sources=[shift(s) for s in force.light_sources if s != j],
-                   frozen=[f for k, f in enumerate(force.frozen) if k != j],
-                   tree=force.tree, tidal=tidal, spins=spins,
-                   extras=[e.remap(index) for e in force.extras],
-                   occulters=[(shift(o), r) for o, r in force.occulters if o != j],
-                   source_radii={shift(s): r for s, r in force.source_radii.items()
-                                 if s != j})
-    traj.oblate = force.oblate
-    restart_stepper(stepper, force, newp, newv, stepper.t)
+    pos[i], vel[i] = newpos, newvel
+    newp = [p for k, p in enumerate(pos) if k != j]
+    newv = [v for k, v in enumerate(vel) if k != j]
+    traj.since[fi] = stepper.t
+    _rebuild(traj, stepper, force, newp, newv, removed=j)
     lost = before - force.energy(newp, newv)
-    traj.collisions[-1]["energy_change"] = -lost
+    entry["energy_change"] = -lost
     traj.merger_energy_change += -lost
+
+
+def _bounce(traj, stepper, force, pos, vel, i, j, factor, spec):
+    """Hard spheres: the approaching part of the relative velocity along the
+    line of centres is reversed and scaled by the coefficient of restitution."""
+    fi, fj = traj.active[i], traj.active[j]
+    eps = float(spec.get("restitution", 1.0))
+    mi, mj = traj.masses[fi], traj.masses[fj]
+    m = mi + mj
+    dx = [pos[j][k] - pos[i][k] for k in range(3)]
+    d = math.sqrt(sum(c * c for c in dx))
+    dv = [vel[j][k] - vel[i][k] for k in range(3)]
+    if d == 0.0 or m <= 0.0:
+        _merge(traj, stepper, force, pos, vel, i, j)
+        return
+    nrm = [c / d for c in dx]
+    vn = sum(dv[k] * nrm[k] for k in range(3))
+    pair = (fi, fj) if fi < fj else (fj, fi)
+    count = traj.bounces.get(pair, 0) + 1
+    traj.bounces[pair] = count
+    reach = factor * (traj.radii[fi] + traj.radii[fj])
+    v_esc = math.sqrt(2.0 * G * m / reach) if reach > 0 else 0.0
+    # Two bodies settling onto each other bounce ever lower and faster. A
+    # bounce lifts them apart by (eps v_n / v_esc)^2 of their contact distance;
+    # once that is under 1% (or after a hundred bounces) they are resting on
+    # one another and become one body.
+    if count > 100 or (vn < 0.0 and eps * -vn < 0.1 * v_esc):
+        _merge(traj, stepper, force, pos, vel, i, j, kind="merge")
+        return
+    before = force.energy(pos, vel)
+    if vn < 0.0:
+        jn = (1.0 + eps) * vn             # change in the relative normal speed
+        for k in range(3):
+            vel[i][k] += mj / m * jn * nrm[k]
+            vel[j][k] -= mi / m * jn * nrm[k]
+    # set them just apart, so the touch is not seen again
+    gap = reach * (1.0 + 1e-9) - d
+    if gap > 0.0:
+        for k in range(3):
+            pos[i][k] -= mj / m * gap * nrm[k]
+            pos[j][k] += mi / m * gap * nrm[k]
+    entry = _record(traj, stepper, "bounce", fi, fj, mi,
+                    math.sqrt(sum(c * c for c in dv)))
+    traj.since[fi] = traj.since[fj] = stepper.t
+    _rebuild(traj, stepper, force, pos, vel)
+    change = force.energy(pos, vel) - before
+    entry["energy_change"] = change
+    traj.merger_energy_change += change
+
+
+def _fragment(traj, stepper, force, pos, vel, i, j, res, spec):
+    """A destructive impact: target i and projectile j become the largest
+    remnant, perhaps a second remnant, and debris in equal fragments."""
+    fi, fj = traj.active[i], traj.active[j]
+    mi, mj = traj.masses[fi], traj.masses[fj]
+    ri, rj = traj.radii[fi], traj.radii[fj]
+    m = mi + mj
+    m_lr, m_slr = res["m_lr"], res["m_slr"]
+    min_frag = spec.get("min_fragment") or 0.0
+    if min_frag <= 0.0:
+        min_frag = mj / 10.0
+    debris = max(0.0, m - m_lr - m_slr)
+    n = min(30, int(debris / min_frag)) if debris > 0.0 else 0
+    if n == 0:                     # nothing worth following: it stays on the remnant
+        m_lr += debris
+        debris = 0.0
+    before = force.energy(pos, vel)
+    cm = [(mi * pos[i][k] + mj * pos[j][k]) / m for k in range(3)]
+    cv = [(mi * vel[i][k] + mj * vel[j][k]) / m for k in range(3)]
+    rho_i = mi / (4.0 / 3.0 * math.pi * ri ** 3)
+    rho_j = mj / (4.0 / 3.0 * math.pi * rj ** 3)
+
+    def radius(mass, rho):
+        return (3.0 * mass / (4.0 * math.pi * rho)) ** (1.0 / 3.0)
+
+    from .collide import plane, ring
+    dr = [pos[j][k] - pos[i][k] for k in range(3)]
+    dv = [vel[j][k] - vel[i][k] for k in range(3)]
+    nrm, e = plane(dr, dv)
+    # debris leaves a little faster than it could fall back, from four
+    # contact distances out, round the plane of the impact
+    v_frag = 1.05 * res["v_esc"]
+    pieces = ring(n, 4.0 * (ri + rj), v_frag, nrm, e) if n else []
+    m_frag = debris / n if n else 0.0
+
+    hit_and_run = res["type"] == "hit_and_run"
+    # the remnants: in a hit-and-run both bodies carry on as they were;
+    # otherwise one body is left at the centre of mass
+    remnants = []
+    if hit_and_run:
+        remnants.append([i, m_lr, list(pos[i]), list(vel[i])])
+        if m_slr > 0.0:
+            remnants.append([j, m_slr, list(pos[j]), list(vel[j])])
+    else:
+        remnants.append([i, m_lr, list(cm), list(cv)])
+    frags = [[m_frag, [cm[k] + p[k] for k in range(3)], [cv[k] + w[k] for k in range(3)]]
+             for p, w in pieces]
+    # the remnants absorb whatever keeps the centre of mass and the momentum
+    # where they were
+    m_rem = sum(r[1] for r in remnants)
+    for k in range(3):
+        p_now = sum(r[1] * r[2][k] for r in remnants) + sum(f[0] * f[1][k] for f in frags)
+        v_now = sum(r[1] * r[3][k] for r in remnants) + sum(f[0] * f[2][k] for f in frags)
+        for r in remnants:
+            r[2][k] += (m * cm[k] - p_now) / m_rem
+            r[3][k] += (m * cv[k] - v_now) / m_rem
+
+    entry = _record(traj, stepper, res["type"], fi, fj, m_lr, res["speed"],
+                    {"remnant": m_lr, "second": m_slr, "fragments": n,
+                     "fragment_mass": m_frag, "impact_parameter": res["b"],
+                     "escape_speed": res["v_esc"]})
+    t = stepper.t
+    # the target and the projectile in their new state
+    body_i = traj.system.bodies[i]
+    body_i.mass = traj.masses[fi] = m_lr
+    body_i.radius = traj.radii[fi] = radius(m_lr, rho_i)
+    pos[i], vel[i] = remnants[0][2], remnants[0][3]
+    traj.since[fi] = t
+    removed = None
+    if hit_and_run and m_slr > 0.0:
+        body_j = traj.system.bodies[j]
+        body_j.mass = traj.masses[fj] = m_slr
+        body_j.radius = traj.radii[fj] = radius(m_slr, rho_j)
+        pos[j], vel[j] = remnants[1][2], remnants[1][3]
+        traj.since[fj] = t
+        pair = (fi, fj) if fi < fj else (fj, fi)
+        if sum((pos[i][k] - pos[j][k]) ** 2 for k in range(3)) <= (ri + rj) ** 2 * 1.0001:
+            traj.passing[pair] = t         # they carry on through each other
+    else:
+        traj.gone[fj] = {"time": t, "snapshot": len(traj.energy), "into": fi}
+        del traj.system.bodies[j]
+        del traj.active[j]
+        del pos[j], vel[j]
+        removed = j
+    # the fragments, named after the target and numbered
+    parent = traj.system.bodies[i if removed is None or i < removed else i - 1]
+    rho_f = (mi * rho_i + mj * rho_j) / m
+    for mass, p, w in frags:
+        full = traj.add_body(_fragment_name(traj, traj.names[fi]), mass,
+                             radius(mass, rho_f), traj.colors[fi], fi, t)
+        body = type(parent)(traj.names[full])
+        body.mass, body.radius, body.color = mass, traj.radii[full], traj.colors[fi]
+        traj.system.bodies.append(body)
+        traj.active.append(full)
+        pos.append(p)
+        vel.append(w)
+        traj.since[full] = t
+    _note_masses(traj)
+    _rebuild(traj, stepper, force, pos, vel, removed=removed, added=len(frags))
+    change = force.energy(pos, vel) - before
+    entry["energy_change"] = change
+    traj.merger_energy_change += change
+
+
+def _fragment_name(traj, parent):
+    k = 1
+    while (parent + "_f%d" % k).lower() in traj.index:
+        k += 1
+    return parent + "_f%d" % k

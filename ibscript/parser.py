@@ -16,7 +16,8 @@ CLAUSE_WORDS = {
     "system", "width", "height", "scale", "seed", "resolution", "across",
     "azimuth", "elevation", "zoom", "shadows", "dark", "light",
     "tolerance", "theta", "collisions", "tree", "relativity", "over", "bins",
-    "as", "named", "through", "by", "points", "values", "parallel", "workers",
+    "restitution", "min_fragment", "as", "named", "through", "by", "points",
+    "values", "parallel", "workers",
 }
 
 # clauses that may continue a `simulate` onto the next line; `for` is excluded
@@ -27,6 +28,7 @@ SIM_CLAUSES = {
     "opening", "collisions", "merging", "merge", "tree", "barnes_hut", "octree",
     "relativity", "relativistic", "gr", "checkpoint", "checkpointing", "every",
     "resume", "continue", "restart", "until", "stop", "checking", "check", "on",
+    "restitution", "bounciness", "min_fragment", "smallest_fragment", "fragment_mass",
 }
 # (`thrust` is a clause too, but a line that begins with it is the `thrust`
 # statement, never the tail of the simulate above)
@@ -909,6 +911,23 @@ class Parser:
             elif w in ("collisions", "merging", "merge"):
                 self.next()
                 node.options["collisions"] = True
+                mode = self.word()
+                if mode in ("merge", "merging", "merger", "mergers"):
+                    self.next()
+                    node.options["collision_mode"] = "merge"
+                elif mode in ("bounce", "bouncing", "elastic"):
+                    self.next()
+                    node.options["collision_mode"] = "bounce"
+                elif mode in ("fragment", "fragments", "fragmentation", "fragmenting",
+                              "realistic"):
+                    self.next()
+                    node.options["collision_mode"] = "fragment"
+            elif w in ("restitution", "bounciness"):
+                self.next()
+                node.options["restitution"] = self.expression()
+            elif w in ("min_fragment", "smallest_fragment", "fragment_mass"):
+                self.next()
+                node.options["min_fragment"] = self.expression()
             elif w in ("tree", "barnes_hut", "octree"):
                 self.next()
                 node.options["tree"] = True

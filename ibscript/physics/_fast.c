@@ -481,6 +481,13 @@ API int ibs_ias15(int n, const double *mass, double soft2, double G, const int *
             /* next step from each body's timescale (Pham, Rein & Spiegel
              * 2024), as IAS15._next_step in ias15.py */
             double best = INFINITY;
+            /* bodies pulled 1e10 times less than the hardest-pulled one are
+             * left out: their acceleration may be rounding error */
+            double floor2 = 0.0;
+            for (int i = 0; i < m; i++)
+                if (a0[i] * a0[i] > floor2)
+                    floor2 = a0[i] * a0[i];
+            floor2 *= 1e-20;
             for (int p = 0; p < n; p++) {
                 double y2 = 0.0, y3 = 0.0, y4 = 0.0;
                 for (int i = 3 * p; i < 3 * p + 3; i++) {
@@ -495,6 +502,8 @@ API int ibs_ias15(int n, const double *mass, double soft2, double G, const int *
                     y4 += d2 * d2;
                 }
                 if (!(y4 > 0.0) || !isfinite(y4))
+                    continue;
+                if (y2 + y3 + y4 < floor2)
                     continue;
                 double tau2 = 2.0 * y2 / (y3 + sqrt(y4 * y2));
                 if (y3 / y4 > tau2)

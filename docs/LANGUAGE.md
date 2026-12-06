@@ -553,13 +553,53 @@ simulate system Pleiades 10 Myr step 1000 yr
 | `softening L` | Plummer softening, for clusters where close passes would otherwise blow up |
 | `system NAME` | simulate a named system rather than the most recent one |
 | `tolerance 1e-12` | for `ias15`, `bs` and `dp54`: the accuracy to hold, instead of a fixed step |
-| `collisions` | merge bodies that touch, conserving mass and momentum |
+| `collisions` | merge bodies that touch, conserving mass and momentum. `collisions bounce` and `collisions fragment` instead: see [Collisions](#collisions) |
 | `tree` + `theta 0.5` | Barnes–Hut gravity instead of direct summation |
 | `relativity` | 1PN correction for this run only |
 | `checkpoint "run.ckpt" every 1 Myr` | save the state periodically; the file is replaced atomically, so a kill mid-write cannot corrupt it |
 | `resume` | if that checkpoint exists, start from it and integrate only what is left |
 | `until COND` | stop as soon as COND is true. Also spelled `stop when COND` |
 | `checking every DT` | test the `until` condition at this interval instead of every step |
+
+### Collisions
+
+Bodies with a `radius` can touch. What happens then is up to the run:
+
+```ibscript
+simulate 10 kyr using ias15 collisions                       # merge (the default)
+simulate 10 kyr using ias15 collisions bounce restitution 0.5
+simulate 10 kyr using ias15 collisions fragment min_fragment 0.01 Mearth
+```
+
+- **`merge`**: the two become one body, keeping mass and momentum and adding
+  volumes. Right for slow impacts and for anything where the details do not
+  matter.
+- **`bounce`**: hard spheres. The part of their relative velocity along the
+  line of centres is reversed and multiplied by `restitution` (1, the default,
+  is perfectly elastic; 0 a dead stop). A pair that keeps falling back onto
+  itself, bouncing ever lower, comes to rest and is merged. For rubble,
+  ring particles and billiards.
+- **`fragment`**: what the impact speed, angle and mass ratio say would happen,
+  from the scaling laws of Leinhardt & Stewart (2012) fitted to
+  hydrodynamical simulations: a merger, a graze-and-merge, a **hit-and-run**
+  (the target unharmed, the projectile perhaps stripped), **partial accretion**,
+  **erosion**, or **super-catastrophic** disruption. Debris becomes fragments of
+  at least `min_fragment` (default: a tenth of the projectile; at most 30 per
+  impact), named after the target - `Earth_f1`, `Earth_f2`, ... - and thrown
+  out a little faster than escape speed. Debris too light to follow stays on
+  the largest remnant.
+
+Every collision is listed after the run, with its outcome, the impact speed
+in escape speeds, and what is left:
+
+```
+  collision at t = 0.00294 yr: Earth was eroded by Theia (Earth left with 2.37e-06 Msun, 30 fragments of 3.11e-08 Msun; impact speed 8.202 AU/yr = 4.1 v_esc)
+```
+
+Fragments are bodies like any other: `distance(Earth_f3, Earth)`,
+`mass(Earth_f3)`, plots and `record` all see them. Before it was made, a
+fragment sits on its parent and weighs nothing, so every snapshot still holds
+every body. `collisions()` counts every event, bounces included.
 
 ### Stopping early
 
@@ -1205,7 +1245,8 @@ declared:
 | `air_density(A)` | the density of the air around A, from every body with `air_density` |
 | `sunlit(A)` | how much of the brightest body's disc A sees, 0 to 1 |
 | `energy_error()` | relative energy error so far |
-| `collisions()` | how many mergers have happened |
+| `collisions()` | how many collisions (mergers, bounces, impacts) have happened |
+| `fragments()` | how many bodies collisions have made |
 
 Body names may be written bare, `max_e(Inner)`, or quoted, `max_e("Inner")`. A
 variable of the same name wins over the bare body name.

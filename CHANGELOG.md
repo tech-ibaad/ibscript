@@ -19,8 +19,17 @@ running under every later 1.x.
 - `hybrid` (and `bs`) at a tolerance near 1e-13 no longer stalls in a deep
   encounter: differences at rounding level no longer count as error, and a
   step at the rounding floor is accepted.
+- IAS15 no longer stalls on a body pulled equally every way (the remnant at
+  the centre of a ring of debris): a body whose acceleration is 1e10 times
+  below the strongest no longer sets the step.
 
 ### Added
+- Collision outcomes: `collisions bounce [restitution E]` for hard spheres,
+  and `collisions fragment [min_fragment M]` for the impact scaling laws of
+  Leinhardt & Stewart (2012): merger, graze-and-merge, hit-and-run, partial
+  accretion, erosion and super-catastrophic disruption, with the debris as
+  new bodies (`Earth_f1`, ...) that conserve mass, momentum and the centre of
+  mass. `fragments()` counts them. `examples/25_giant_impacts.ibs`.
 - Gas discs: `gas_disc { }` in a system gives Type I migration with
   eccentricity and inclination damping (Cresswell & Nelson 2008), slower
   migration for gap-opening planets (Kanagawa et al. 2018), an inner edge,

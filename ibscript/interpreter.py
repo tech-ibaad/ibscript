@@ -818,7 +818,7 @@ class Interpreter(WorldsMixin):
                        "min_separation, max_separation, stopped, stop_time; "
                        "the current state: time, separation, distance, speed, "
                        "eccentricity, semimajor, inclination, bound, unbound, "
-                       "energy_error, collisions; if(c, a, b); planets: radius_of, "
+                       "energy_error, collisions, fragments; if(c, a, b); planets: radius_of, "
                        "gravity_of, density_of, surface_temperature_of, j2_of, k2_of, "
                        "inertia_of, core_radius_of, central_pressure_of, ...")
 
@@ -1229,19 +1229,21 @@ class Interpreter(WorldsMixin):
     LIVE_FUNCS = {"time", "separation", "distance", "speed", "eccentricity", "ecc",
                   "semimajor", "sma", "inclination", "inc", "bound", "unbound",
                   "escaped", "energy_error", "collisions", "mass", "altitude",
-                  "air_density", "sunlit", "longitude", "latitude", "date", "jd"}
+                  "air_density", "sunlit", "longitude", "latitude", "date", "jd",
+                  "fragments"}
 
     def live_function(self, name, args, node):
         """Read the latest snapshot: the one a running `until` is checking, or
         the end of the last run."""
         traj = self.live or self.run
         if traj is None and self.system is not None and name not in (
-                "energy_error", "collisions"):
+                "energy_error", "collisions", "fragments"):
             traj = _DeclaredState(self.system)
         if traj is None:
             self.fail("`%s()` needs a simulation first" % name, node,
                       hint="use it after `simulate`, or inside its `until` condition")
         nargs = {"time": (0, 0), "energy_error": (0, 0), "collisions": (0, 0),
+                 "fragments": (0, 0),
                  "date": (0, 0), "jd": (0, 0), "longitude": (1, 2), "latitude": (1, 2),
                  "separation": (2, 2), "distance": (1, 2), "speed": (1, 2),
                  "altitude": (1, 2), "eccentricity": (1, 2), "ecc": (1, 2),
@@ -1264,6 +1266,8 @@ class Interpreter(WorldsMixin):
             return timescales.format_utc(jd)
         if name == "collisions":
             return Quantity(float(len(traj.collisions)))
+        if name == "fragments":
+            return Quantity(float(len(getattr(traj, "born", ()))))
         if name == "energy_error":
             e0 = traj.energy[0]
             if traj.collisions:
@@ -2940,6 +2944,27 @@ class Interpreter(WorldsMixin):
         relativity = sysdef.relativity or bool(opts.get("relativity")) \
             or before.get("relativity", False)
         collide = bool(opts.get("collisions")) or before.get("collisions", False)
+        if collide:
+            prev = before.get("collisions") if isinstance(before.get("collisions"),
+                                                          dict) else {}
+            collide = {"mode": opts.get("collision_mode") or prev.get("mode", "merge"),
+                       "restitution": (self.q(opts["restitution"], DIMLESS,
+                                              "coefficient of restitution", node)
+                                       if "restitution" in opts
+                                       else prev.get("restitution", 1.0)),
+                       "min_fragment": (self.q(opts["min_fragment"], MASS,
+                                               "smallest fragment mass", node)
+                                        if "min_fragment" in opts
+                                        else prev.get("min_fragment"))}
+            if not 0.0 <= collide["restitution"] <= 1.0:
+                self.fail("the coefficient of restitution must be between 0 and 1",
+                          node, hint="1 is a perfectly elastic bounce, 0 a dead stop "
+                                     "along the line of centres")
+            if collide["min_fragment"] is not None and collide["min_fragment"] <= 0:
+                self.fail("the smallest fragment must have a positive mass", node)
+        elif "restitution" in opts or "min_fragment" in opts:
+            self.fail("`restitution` and `min_fragment` describe collisions", node,
+                      hint="add `collisions bounce` or `collisions fragment`")
         tree = bool(opts.get("tree")) or before.get("tree", False)
         stop = None
         stopped_by = []
@@ -3032,11 +3057,25 @@ class Interpreter(WorldsMixin):
             self.echo("  note: " + note)
         for th in thrusters:
             self._report_thrust(th, sysdef, traj, start)
+        bounces = {}
+        events = []
         for c in traj.collisions:
-            self.echo("  collision at t = %s yr: %s absorbed %s (now %s Msun, "
-                      "impact speed %s AU/yr)"
-                      % (_fmt(c["time"]), c["kept"], c["absorbed"],
-                         _fmt(c["mass"], 5), _fmt(c["speed"], 4)))
+            if c.get("type") == "bounce":
+                pair = (c["kept"], c["absorbed"])
+                if pair not in bounces:
+                    bounces[pair] = [c, 0]
+                    events.append(pair)
+                bounces[pair][1] += 1
+            else:
+                events.append(c)
+        for c in events[:20]:
+            if isinstance(c, tuple):
+                first, count = bounces[c]
+                self.echo("  " + _describe_collision(first, count))
+            else:
+                self.echo("  " + _describe_collision(c))
+        if len(events) > 20:
+            self.echo("  ... and %d more collisions" % (len(events) - 20))
         drift = traj.energy_drift()
         from .physics.spacecraft import Drag, Thrust
         from .physics.disc import GasDisc
@@ -4887,6 +4926,40 @@ def _cell(v):
     return v if isinstance(v, str) else "%.10g" % v
 
 
+_IMPACTS = {
+    "graze_merge": "grazed and merged with",
+    "partial_accretion": "accreted part of",
+    "erosion": "was eroded by",
+    "super_catastrophic": "was shattered by",
+    "hit_and_run": "was hit and run by",
+}
+
+
+def _describe_collision(c, bounces=1):
+    kind = c.get("type", "merge")
+    when = "at t = %s yr: " % _fmt(c["time"])
+    speed = "impact speed %s AU/yr" % _fmt(c["speed"], 4)
+    if kind == "merge":
+        return ("collision %s%s absorbed %s (now %s Msun, %s)"
+                % (when, c["kept"], c["absorbed"], _fmt(c["mass"], 5), speed))
+    if kind == "bounce":
+        if bounces > 1:
+            return ("%d bounces between %s and %s from t = %s yr, the first at %s"
+                    % (bounces, c["kept"], c["absorbed"], _fmt(c["time"]), speed))
+        return "bounce %s%s and %s, %s" % (when, c["kept"], c["absorbed"], speed)
+    bits = ["%s left with %s Msun" % (c["kept"], _fmt(c["mass"], 5))]
+    if c.get("second"):
+        bits.append("%s with %s" % (c["absorbed"], _fmt(c["second"], 5)))
+    if c.get("fragments"):
+        bits.append("%d fragments of %s Msun" % (c["fragments"],
+                                                 _fmt(c["fragment_mass"], 3)))
+    if "escape_speed" in c:
+        speed += " = %s v_esc" % _fmt(c["speed"] / c["escape_speed"], 3)
+    return ("collision %s%s %s %s (%s; %s)"
+            % (when, c["kept"], _IMPACTS.get(kind, kind), c["absorbed"],
+               ", ".join(bits), speed))
+
+
 def _append_run(traj, more):
     """Fold the run `more`, which started where `traj` ended, into `traj`.
 
@@ -4895,6 +4968,15 @@ def _append_run(traj, more):
     """
     off = len(traj.energy) - 1
     to_full = list(traj.active)                 # more's index -> traj's index
+    # bodies the new run made (collision fragments) join the end of the list,
+    # sitting on their parent in every snapshot from before they existed
+    for k in range(len(to_full), len(more.names)):
+        b = more.born[k]
+        full = traj.add_body(more.names[k], more.masses[k], more.radii[k],
+                             more.colors[k], to_full[b["from"]], b["time"])
+        traj.born[full]["snapshot"] = b["snapshot"] + off
+        traj.born[full]["from"] = to_full[b["from"]]
+        to_full.append(full)
 
     def widen(rows):
         full = [None] * len(traj.names)
@@ -4911,6 +4993,9 @@ def _append_run(traj, more):
     # measured it, in case the forces changed, and measure drift from there
     traj.energy[off] = more.energy[0]
     traj.energy_breaks.append(off)
+    traj.since.update({(to_full[k] if isinstance(k, int)
+                        else tuple(sorted((to_full[k[0]], to_full[k[1]])))): t
+                       for k, t in more.since.items()})
     for k, g in more.gone.items():              # mergers during the new run
         traj.gone[to_full[k]] = {"time": g["time"], "snapshot": g["snapshot"] + off,
                                  "into": to_full[g["into"]]}

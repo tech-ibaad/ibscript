@@ -270,6 +270,12 @@ class IAS15:
         near a planet that is itself an AU from the origin."""
         a0, b = self.a0, self.b
         best = float("inf")
+        # A body pulled equally every way (the remnant at the centre of a
+        # ring of collision debris) has an acceleration made of rounding
+        # error, whose wild derivatives would demand ever shorter steps; a
+        # body pulled 1e10 times less than the hardest-pulled one cannot set
+        # the step, so it is left out.
+        floor = 1e-20 * max(a0[k] * a0[k] for k in range(len(a0))) if a0 else 0.0
         for i in range(self.n):
             y2 = y3 = y4 = 0.0
             for k in range(3 * i, 3 * i + 3):
@@ -283,6 +289,8 @@ class IAS15:
                 y4 += d2 * d2
             if not (y4 > 0.0 and math.isfinite(y4)):
                 continue                   # no curvature: a body nothing pulls
+            if y2 + y3 + y4 < floor:
+                continue
             tau2 = 2.0 * y2 / (y3 + math.sqrt(y4 * y2))
             # where a body's acceleration passes through zero (the middle
             # body of the figure-eight, by symmetry) that ratio goes to zero

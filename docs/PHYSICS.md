@@ -363,6 +363,52 @@ linear in position. `report energy drift` measures the integration error
 *between* mergers and reports the merger bookkeeping separately, so the two are
 never confused.
 
+Before deciding what happens, the pair is wound back along its relative
+straight-line path to the moment of contact, so the outcome sees the impact
+geometry rather than however far the step carried them into each other.
+
+**Bounces** (`collisions bounce`) treat bodies as hard spheres: the
+approaching normal relative velocity v_n becomes -ε v_n, which conserves
+momentum and loses a fraction 1 - ε² of the normal kinetic energy. The pair is
+set just apart, so the same touch is not seen twice. A pair that keeps falling
+back onto itself is resting and is merged: when a bounce would lift the pair
+apart by less than 1% of their contact distance (ε v_n < 0.1 v_esc, since the
+rise is (ε v_n / v_esc)² of it), or after 100 bounces.
+
+**Fragmentation** (`collisions fragment`) follows Leinhardt & Stewart (2012,
+ApJ 745, 79) as Childs & Steffen (2022, MNRAS 511, 3814) implement it for
+N-body work. With M_tot the total mass, γ = M_p/M_t, μ the reduced mass, b the
+impact parameter (sine of the impact angle) and v_esc the mutual escape speed
+at contact:
+
+1. v ≤ v_esc: a **merger**.
+2. A grazing impact, b > R_t/(R_t+R_p), merges if it is slower than Genda et
+   al.'s (2012) critical speed (c₁Γ²Θ^2.5 + c₂Γ² + c₃Θ^2.5 + c₄) v_esc with
+   Γ = (M_t-M_p)/M_tot and Θ = 1-b. Faster, it is a **hit-and-run**: the target
+   keeps its mass, and the projectile loses what the reverse impact (the
+   projectile struck by the slice of target in its path) says it does.
+3. Otherwise the specific impact energy Q_R = μv²/(2M_tot) is compared with the
+   catastrophic disruption threshold
+
+       Q*_RD = c* (4/5) π ρ₁ G R_C1²     (c* = 1.9, ρ₁ = 1 g/cm³, R_C1 the radius of M_tot at ρ₁)
+
+   corrected by ((1+γ)²/4γ)^(2/3μ̄ - 1) for unequal masses and by
+   (μ/μ_α)^(2 - 3μ̄/2) for the fraction α of the projectile that actually
+   hits (μ̄ = 0.36). The largest remnant is M_lr = M_tot(1 - Q_R/2Q'*_RD), or
+   0.1 M_tot (Q_R/1.8Q'*_RD)^-1.5 beyond Q_R = 1.8Q'*_RD (**super-catastrophic**);
+   **partial accretion** if M_lr exceeds the target, **erosion** if not.
+
+The debris, M_tot - M_lr - M_slr, is cut into equal fragments no lighter than
+`min_fragment`, at most 30, placed evenly round a circle of four contact
+distances in the plane of the impact and moving straight out at 1.05 v_esc.
+The remnants take up whatever keeps the centre of mass and the total momentum
+exactly where they were; the energy change is reported with the mergers'.
+Remnants and fragments have the density of what they came from.
+
+Equal-mass bodies hitting head-on lose half their mass at about 2 v_esc.
+Fragments do not feel a gas disc's drag, and they are point masses for any
+J2 or tide their parent had.
+
 ## Speed: the compiled core
 
 IBScript runs without a compiler, but uses one when it can. On the first run it

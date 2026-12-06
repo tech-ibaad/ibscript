@@ -3939,6 +3939,124 @@ class TestGasDisc(unittest.TestCase):
                     "simulate 1 yr" % bad)
 
 
+class TestCollisionOutcomes(unittest.TestCase):
+    """Bounces and Leinhardt & Stewart (2012) impact outcomes."""
+
+    IMPACT = """system "S" {
+  body A { mass 1 Mearth; radius 6371 km; at (0 AU, 0 AU, 0 AU)
+           velocity (0 AU/yr, 0 AU/yr, 0 AU/yr) }
+  body B { mass %s; radius %s; at (0.0004 AU, %s km, 0 AU)
+           velocity (%s km/s, 0 km/s, 0 km/s) }
+}
+simulate 0.0005 yr using ias15 collisions %s sample 0.00001 yr
+"""
+
+    def impact(self, speed, offset=0, mode="fragment", mass="0.1 Mearth",
+               radius="3390 km"):
+        return run(self.IMPACT % (mass, radius, offset, -speed, mode))
+
+    @staticmethod
+    def totals(tr, snap):
+        m = tr.masses_at(snap)
+        mom = [sum(m[k] * tr.vel[snap][k][c] for k in range(len(m))) for c in range(3)]
+        return sum(m), mom
+
+    def test_scaling_law(self):
+        from ibscript.physics.collide import outcome
+        from ibscript.units import G
+        m, r = 1e-6, 3e-5
+        v_esc = math.sqrt(2 * G * 2 * m / (2 * r))
+        slow = outcome(m, m, r, r, [2 * r, 0, 0], [-0.9 * v_esc, 0, 0])
+        self.assertEqual(slow["type"], "merge")
+        # the speed at which Q_R = Q'*_RD leaves exactly half the mass
+        lo, hi = v_esc, 100 * v_esc
+        for _ in range(80):
+            mid = 0.5 * (lo + hi)
+            if outcome(m, m, r, r, [2 * r, 0, 0], [-mid, 0, 0])["m_lr"] > m:
+                lo = mid
+            else:
+                hi = mid
+        self.assertTrue(1.5 < lo / v_esc < 3.0)
+        # the super-catastrophic law joins the linear one at 1.8 Q*
+        a = outcome(m, m, r, r, [2 * r, 0, 0], [-lo * math.sqrt(1.8) * 0.999999, 0, 0])
+        b = outcome(m, m, r, r, [2 * r, 0, 0], [-lo * math.sqrt(1.8) * 1.000001, 0, 0])
+        self.assertAlmostEqual(a["m_lr"] / (2 * m), 0.1, places=4)
+        self.assertAlmostEqual(b["m_lr"] / (2 * m), 0.1, places=4)
+        self.assertEqual(b["type"], "super_catastrophic")
+        # a glancing blow: slow ones still merge, fast ones hit and run
+        reach = 2.6 * r
+        geo = [reach * math.sqrt(1 - 0.81), reach * 0.9, 0]     # b = 0.9
+        v_esc = math.sqrt(2 * G * 5 * m / reach)
+        graze = outcome(4 * m, m, 1.6 * r, r, geo, [-1.05 * v_esc, 0, 0])
+        self.assertAlmostEqual(graze["b"], 0.9)
+        self.assertEqual(graze["type"], "graze_merge")
+        hr = outcome(4 * m, m, 1.6 * r, r, geo, [-3 * v_esc, 0, 0])
+        self.assertEqual(hr["type"], "hit_and_run")
+        self.assertEqual(hr["m_lr"], 4 * m)
+
+    def test_fragments_conserve_mass_and_momentum(self):
+        for speed, offset, kind in ((40, 0, "erosion"), (40, 8500, "hit_and_run"),
+                                    (20, 5000, "partial_accretion")):
+            interp = self.impact(speed, offset)
+            tr = interp.run
+            self.assertEqual(tr.collisions[0]["type"], kind)
+            n = tr.collisions[0]["fragments"]
+            self.assertGreater(n, 0)
+            self.assertEqual(len(tr.names), 2 + n)
+            self.assertEqual(tr.names[2], "A_f1")
+            m0, p0 = self.totals(tr, 0)
+            m1, p1 = self.totals(tr, -1)
+            self.assertAlmostEqual(m1 / m0, 1.0, places=12)
+            for a, b in zip(p0, p1):
+                self.assertAlmostEqual(a, b, delta=1e-12 * m0)
+            # before it was made a fragment weighs nothing and sits on A
+            self.assertEqual(tr.masses_at(0)[2], 0.0)
+            self.assertEqual(tr.pos[0][2], tr.pos[0][0])
+            self.assertGreater(run_value(interp, "mass(A_f1)"), 0)
+
+    def test_super_catastrophic_impact_runs_on(self):
+        # the remnant sits at the centre of a symmetric ring of debris, where
+        # its acceleration is rounding error: IAS15 must not chase it
+        interp = self.impact(150, 0, mass="0.5 Mearth", radius="5000 km")
+        self.assertEqual(interp.run.collisions[0]["type"], "super_catastrophic")
+        self.assertAlmostEqual(interp.run.times[-1], 0.0005)
+
+    def test_fragments_survive_a_continue(self):
+        interp = run(self.IMPACT % ("0.1 Mearth", "3390 km", 0, -40, "fragment")
+                     + "continue for 0.001 yr\n")
+        tr = interp.run
+        n = tr.collisions[0]["fragments"]
+        self.assertEqual(len(tr.pos[-1]), 2 + n)
+        self.assertAlmostEqual(tr.times[-1], 0.0015)
+        self.assertGreater(run_value(interp, "distance(A_f1, A)"), 1e-4)
+
+    def test_bounce(self):
+        tr = self.impact(8, 3000, mode="bounce").run
+        self.assertEqual([c["type"] for c in tr.collisions], ["bounce"])
+        self.assertEqual(len(tr.names), 2)
+        self.assertLess(abs(tr.merger_energy_change), 1e-12)
+        sticky = self.impact(8, 3000, mode="bounce restitution 0.5").run
+        self.assertGreater(len(sticky.collisions), 1)
+        self.assertLess(sticky.merger_energy_change, 0.0)
+        m0, p0 = self.totals(sticky, 0)
+        m1, p1 = self.totals(sticky, -1)
+        for a, b in zip(p0, p1):
+            self.assertAlmostEqual(a, b, delta=1e-12 * m0)
+
+    def test_options_are_checked(self):
+        with self.assertRaises(IBScriptError) as cm:
+            self.impact(8, 0, mode="bounce restitution 1.5")
+        self.assertIn("restitution", str(cm.exception))
+        with self.assertRaises(IBScriptError) as cm:
+            run('system "S" { body A { mass 1 Msun } }\n'
+                "simulate 1 yr restitution 0.5\n")
+        self.assertIn("describe collisions", str(cm.exception))
+        # a fragment limit above the debris turns it back into the remnant
+        tr = self.impact(40, 0, mode="fragment min_fragment 1 Mearth").run
+        self.assertEqual(tr.collisions[0]["fragments"], 0)
+        self.assertEqual(len(tr.names), 2)
+
+
 def run_value(interp, expr):
     from ibscript.parser import Parser
     return interp.eval(Parser(expr).expression()).value

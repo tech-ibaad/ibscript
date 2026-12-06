@@ -1,0 +1,54 @@
+# When planets collide.
+#
+# The last stage of building rocky planets is a few dozen Moon-to-Mars-sized
+# embryos crashing into each other for a hundred million years. Not every
+# crash is a merger: hydrodynamical simulations (Leinhardt & Stewart 2012)
+# show that about half of them are grazing hit-and-runs that leave both bodies
+# intact, and fast head-on ones blast mass away as debris. `collisions
+# fragment` applies those results; `collisions bounce` makes hard spheres;
+# plain `collisions` merges every touch.
+
+# --- 1. one approach, three ways to end it ---------------------------------
+# A Mars-sized body comes in at 12 km/s on a slightly off-centre line.
+system "Approach" {
+  body Earth { mass 0.9 Mearth; radius 6200 km; color "#4a7ec4"
+               at (0 AU, 0 AU, 0 AU); velocity (0 km/s, 0 km/s, 0 km/s) }
+  body Theia { mass 0.1 Mearth; radius 3390 km; color "#e8590c"
+               at (0.0004 AU, 3000 km, 0 AU); velocity (-12 km/s, 0 km/s, 0 km/s) }
+}
+simulate 0.002 yr using ias15 collisions
+print "merge:    {collisions()} collision, Earth now {mass(Earth) in Mearth:.3f}"
+simulate 0.002 yr using ias15 collisions bounce restitution 0.3
+print "bounce:   {collisions()} contacts: bounces until the pair came to rest as one body"
+simulate 0.002 yr using ias15 collisions fragment
+print "fragment: Earth {mass(Earth) in Mearth:.3f}, {fragments()} fragments"
+
+# --- 2. faster and more head-on: from accretion to erosion ------------------
+# The same pair, head-on, at rising speeds. Up to about twice the escape
+# speed most of the projectile sticks; well beyond it the impact strips the
+# target, and the debris flies off as fragments (at least 0.005 Mearth each).
+for v in [12, 25, 40, 60] {
+  system "Head-on" {
+    body Earth { mass 0.9 Mearth; radius 6200 km
+                 at (0 AU, 0 AU, 0 AU); velocity (0 km/s, 0 km/s, 0 km/s) }
+    body Theia { mass 0.1 Mearth; radius 3390 km
+                 at (0.0004 AU, 0 km, 0 AU); velocity (-v * 1 km/s, 0 km/s, 0 km/s) }
+  }
+  simulate 0.0003 yr using ias15 collisions fragment min_fragment 0.005 Mearth
+  print "{v} km/s: Earth keeps {mass(Earth) in Mearth:.3f} of 1.000 Mearth, {fragments()} fragments"
+}
+
+# --- 3. a grazing blow -----------------------------------------------------
+# Hit off-centre and fast enough, the projectile skims the target and carries
+# on, stripped of part of its mantle: a hit-and-run, as Mercury may have been.
+system "Graze" {
+  body Earth { mass 0.9 Mearth; radius 6200 km
+               at (0 AU, 0 AU, 0 AU); velocity (0 km/s, 0 km/s, 0 km/s) }
+  body Theia { mass 0.1 Mearth; radius 3390 km
+               at (0.0004 AU, 8800 km, 0 AU); velocity (-20 km/s, 0 km/s, 0 km/s) }
+}
+simulate 0.002 yr using ias15 collisions fragment sample 0.00002 yr
+print "after the graze Theia is {distance(Theia, Earth) in km:.0f} away with {mass(Theia) in Mearth:.3f}"
+assert mass(Earth) > 0.89 Mearth, "a hit-and-run leaves the target whole"
+assert mass(Theia) > 0 Mearth and distance(Theia, Earth) > 50000 km, "and the projectile carries on"
+plot orbits into "out/graze.svg"

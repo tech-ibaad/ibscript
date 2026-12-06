@@ -18,10 +18,16 @@ fast = ["numpy>=1.20"]
 [project.scripts]
 ibs = "ibscript.cli:main"
 
-[tool.setuptools.packages.find]
-include = ["ibscript*"]
+[tool.setuptools]
+# the top-level examples/ folder ships inside the package as ibscript/examples,
+# so `ibs examples` works after a pip install without moving it in the repo
+packages = ["ibscript", "ibscript.physics", "ibscript.data", "ibscript.examples"]
+
+[tool.setuptools.package-dir]
+"ibscript.examples" = "examples"
 
 [tool.setuptools.package-data]
+"ibscript.examples" = ["*.ibs"]
 ibscript = [
   "data/*.py",
   "data/textures/*.jpg",

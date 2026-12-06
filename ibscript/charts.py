@@ -20,6 +20,38 @@ GRID = "#e4e9f0"
 BG = "#ffffff"
 
 
+# A single-hue sequential ramp, light (low) to dark (high), for heatmaps.
+SEQUENTIAL = ["#cce3fd", "#9dc8f7", "#6aabf1", "#338ced", "#2370cd", "#1757ac",
+              "#0f4a96", "#0e3d7e"]
+MISSING = "#eef1f5"
+
+
+def _hex(c):
+    return [int(c[i:i + 2], 16) for i in (1, 3, 5)]
+
+
+def sequential_color(f):
+    """Colour for a value at fraction f in [0, 1] of the scale."""
+    if not (f == f):
+        return MISSING
+    f = min(1.0, max(0.0, f))
+    x = f * (len(SEQUENTIAL) - 1)
+    k = min(int(x), len(SEQUENTIAL) - 2)
+    t = x - k
+    a, b = _hex(SEQUENTIAL[k]), _hex(SEQUENTIAL[k + 1])
+    return "#%02x%02x%02x" % tuple(int(round(a[i] + (b[i] - a[i]) * t)) for i in range(3))
+
+
+def _edges(centres):
+    """Cell edges around sorted, possibly uneven, cell centres."""
+    if len(centres) == 1:
+        half = abs(centres[0]) * 0.05 or 0.5
+        return [centres[0] - half, centres[0] + half]
+    mids = [(a + b) / 2 for a, b in zip(centres, centres[1:])]
+    return [centres[0] - (mids[0] - centres[0])] + mids + \
+        [centres[-1] + (centres[-1] - mids[-1])]
+
+
 def _esc(s):
     return (str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
 
@@ -86,6 +118,7 @@ class Figure:
         self.invert_x = invert_x
         self.legend = legend
         self.series = []
+        self.colorbar = None
 
     # -- series -------------------------------------------------------
     def _color(self, color):
@@ -117,6 +150,36 @@ class Figure:
                                 color=self._color(color), size=size, alpha=1.0))
         return self
 
+    def heatmap(self, xs, ys, values, label="", log=False):
+        """Colour a grid of cells: one (x, y, value) triple per cell. The grid
+        need not be complete or evenly spaced; a missing or nan value is grey."""
+        xu = sorted(set(xs))
+        yu = sorted(set(ys))
+        xe, ye = _edges(xu), _edges(yu)
+        xi = {v: k for k, v in enumerate(xu)}
+        yi = {v: k for k, v in enumerate(yu)}
+        finite = [v for v in values if v == v and math.isfinite(v) and (v > 0 or not log)]
+        if not finite:
+            lo, hi = 0.0, 1.0
+        else:
+            lo, hi = min(finite), max(finite)
+        if log and finite:
+            lo, hi = math.log10(lo), math.log10(hi)
+        span = (hi - lo) or 1.0
+        cells = []
+        for x, y, v in zip(xs, ys, values):
+            ok = v == v and math.isfinite(v) and (v > 0 or not log)
+            f = ((math.log10(v) if log else v) - lo) / span if ok else float("nan")
+            if ok and hi == lo:
+                f = 0.5
+            cells.append((xe[xi[x]], xe[xi[x] + 1], ye[yi[y]], ye[yi[y] + 1],
+                          sequential_color(f), x, y, v))
+        self.series.append(dict(kind="cells", xs=[xe[0], xe[-1]], ys=[ye[0], ye[-1]],
+                                cells=cells, label=None, color=None, alpha=1.0))
+        self.colorbar = dict(lo=lo, hi=hi, label=label, log=log)
+        self.legend = False
+        return self
+
     def hline(self, y, color=MUTED, dash="4 4"):
         self.series.append(dict(kind="hline", xs=[], ys=[y], label=None,
                                 color=color, width=1.2, dash=dash, alpha=1.0))
@@ -142,6 +205,8 @@ class Figure:
                 ys.append(y)
         if not xs:
             return 0.0, 1.0, 0.0, 1.0
+        if any(s["kind"] == "cells" for s in self.series):
+            return min(xs), max(xs), min(ys), max(ys)      # cells fill the frame
         x0, x1 = min(xs), max(xs)
         y0, y1 = min(ys), max(ys)
         if self.equal:
@@ -177,7 +242,7 @@ class Figure:
     def to_svg(self):
         W, H = self.width, self.height
         ml = 86 if self.ylabel else 70
-        mr = 26
+        mr = 120 if self.colorbar else 26
         mt = 54 if self.title else 24
         mb = 62
         pw, ph = W - ml - mr, H - mt - mb
@@ -255,11 +320,26 @@ class Figure:
             add('<text transform="translate(%d,%.1f) rotate(-90)" font-size="12" fill="%s" '
                 'text-anchor="middle">%s</text>' % (20, mt + ph / 2, FG, _esc(self.ylabel)))
 
+        if self.colorbar:
+            self._svg_colorbar(add, ml + pw + 22, mt, ph)
+
         clip = "plotclip%x" % (id(self) & 0xffffff)
         add('<clipPath id="%s"><rect x="%d" y="%d" width="%d" height="%d"/></clipPath>'
             % (clip, ml, mt, pw, ph))
         add('<g clip-path="url(#%s)">' % clip)
         for s in self.series:
+            if s["kind"] == "cells":
+                for (a, b, c, d, col, x, y, v) in s["cells"]:
+                    X0, X1 = sorted((tx(a), tx(b)))
+                    Y0, Y1 = sorted((ty(c), ty(d)))
+                    w, h = X1 - X0, Y1 - Y0
+                    gap = 1.0 if w > 6 and h > 6 else 0.0
+                    add('<rect x="%.2f" y="%.2f" width="%.2f" height="%.2f" fill="%s">'
+                        '<title>%s, %s: %s</title></rect>'
+                        % (X0 + gap / 2, Y0 + gap / 2, max(w - gap, 0.5),
+                           max(h - gap, 0.5), col, _esc(fmt_tick(x)), _esc(fmt_tick(y)),
+                           _esc("%.4g" % v if v == v else "no data")))
+                continue
             if s["kind"] == "vline":
                 X = tx(s["xs"][0])
                 add('<line x1="%.2f" y1="%d" x2="%.2f" y2="%d" stroke="%s" stroke-width="%.1f" '
@@ -318,6 +398,30 @@ class Figure:
         add("</svg>")
         return "\n".join(out)
 
+    def _svg_colorbar(self, add, x, top, height):
+        cb = self.colorbar
+        gid = "cbar%x" % (id(self) & 0xffffff)
+        add('<linearGradient id="%s" x1="0" y1="1" x2="0" y2="0">' % gid)
+        for k, c in enumerate(SEQUENTIAL):
+            add('<stop offset="%.3f" stop-color="%s"/>' % (k / (len(SEQUENTIAL) - 1.0), c))
+        add('</linearGradient>')
+        add('<rect x="%.1f" y="%d" width="14" height="%d" rx="3" fill="url(#%s)"/>'
+            % (x, top, height, gid))
+        lo, hi = cb["lo"], cb["hi"]
+        for v in nice_ticks(lo, hi, 5):
+            if v < lo - 1e-12 or v > hi + 1e-12:
+                continue
+            Y = top + height - (v - lo) / ((hi - lo) or 1.0) * height
+            label = fmt_tick(10.0 ** v) if cb["log"] else fmt_tick(v)
+            add('<line x1="%.1f" y1="%.1f" x2="%.1f" y2="%.1f" stroke="%s"/>'
+                % (x + 14, Y, x + 18, Y, MUTED))
+            add('<text x="%.1f" y="%.1f" font-size="11" fill="%s">%s</text>'
+                % (x + 21, Y + 4, MUTED, _esc(label)))
+        if cb["label"]:
+            add('<text transform="translate(%.1f,%.1f) rotate(-90)" font-size="12" '
+                'fill="%s" text-anchor="middle">%s</text>'
+                % (x + 84, top + height / 2, FG, _esc(cb["label"])))
+
     def _save_matplotlib(self, path):
         try:
             import matplotlib
@@ -342,6 +446,23 @@ class Figure:
                         mec="white", label=s["label"])
             elif s["kind"] == "hline":
                 ax.axhline(s["ys"][0], color=s["color"], ls="--", lw=1.0)
+            elif s["kind"] == "cells":
+                from matplotlib.patches import Rectangle
+                for (a, b, c, d, col, _x, _y, _v) in s["cells"]:
+                    ax.add_patch(Rectangle((a, c), b - a, d - c, facecolor=col,
+                                           edgecolor="white", linewidth=0.5))
+                ax.set_xlim(s["xs"][0], s["xs"][1])
+                ax.set_ylim(s["ys"][0], s["ys"][1])
+        if self.colorbar:
+            from matplotlib.colors import LinearSegmentedColormap, Normalize
+            import matplotlib.cm as cm
+            cmap = LinearSegmentedColormap.from_list("ibs_seq", SEQUENTIAL)
+            sm = cm.ScalarMappable(norm=Normalize(self.colorbar["lo"], self.colorbar["hi"]),
+                                   cmap=cmap)
+            sm.set_array([])
+            bar = fig.colorbar(sm, ax=ax)
+            bar.set_label(self.colorbar["label"] +
+                          (" (log10)" if self.colorbar["log"] else ""))
         if self.xlog:
             ax.set_xscale("log")
         if self.ylog:

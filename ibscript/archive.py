@@ -72,8 +72,10 @@ def fetch(host, timeout=60, offline=False):
                 return json.load(fh), True
         except Exception:
             pass
-    if offline:
-        raise RuntimeError_("no cached archive data for %r" % host)
+    if offline or os.environ.get("IBSCRIPT_OFFLINE"):
+        raise RuntimeError_("no cached archive data for %r" % host,
+                            hint="unset IBSCRIPT_OFFLINE to fetch it once; it is "
+                                 "cached after that")
 
     query = ("select %s from %s where hostname='%s' order by pl_orbper"
              % (COLUMNS, TABLE, host.replace("'", "''")))
@@ -115,6 +117,8 @@ def fetch(host, timeout=60, offline=False):
 
 def search(text, limit=20, timeout=60):
     """Host names matching a fragment, for when the exact spelling is unknown."""
+    if os.environ.get("IBSCRIPT_OFFLINE"):
+        return []
     query = ("select distinct hostname, sy_pnum from %s "
              "where upper(hostname) like upper('%%%s%%') order by hostname"
              % (TABLE, text.replace("'", "''")))

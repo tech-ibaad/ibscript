@@ -9,11 +9,12 @@ from . import ast_nodes as A
 from . import catalog
 from . import archive as _archive
 from . import horizons as _horizons
-from .charts import PALETTE, Figure, animated_orbits_svg
+from .charts import MUTED as MUTED_MARK, PALETTE, Figure, animated_orbits_svg
 from .render3d import build_scene, has_texture as render_has_texture, write_scene_html
 from .scene3d import Scene3D, animated_scene3d_svg
 from .errors import IBScriptError, PhysicsError, RuntimeError_, UnitError
 from .parser import parse
+from .physics.observe import project as _project, sky_basis as _sky_basis
 from .physics import analysis as anal
 from .physics import kepler, nbody, observe as obsmod, potentials as pots, stellar
 from .worlds import WorldsMixin
@@ -22,6 +23,7 @@ from .units import (ANGLE, DIMLESS, G, LENGTH, LSUN, LUMINOSITY, MASS, RSUN, TEM
                     quantity, AU_M, YR_S)
 
 DEG = math.pi / 180.0
+MAS = DEG / 3.6e6
 
 
 # --- runtime objects -------------------------------------------------------
@@ -108,6 +110,12 @@ class SystemDef:
                 continue
             if best is None or b.mass > best.mass:
                 best = b
+        if best is None:
+            if exclude:
+                raise RuntimeError_(
+                    "%s has nothing to orbit: orbital elements need a second body"
+                    % exclude)
+            raise RuntimeError_("the system %r has no bodies" % self.name)
         return best
 
 
@@ -175,9 +183,21 @@ def _table(rows, headers, indent="  "):
 
 
 class Interpreter(WorldsMixin):
-    def __init__(self, source="", filename=None, out_dir=None, quiet=False):
+    def __init__(self, source="", filename=None, out_dir=None, quiet=False,
+                 overrides=None):
         self.source = source
         self.filename = filename
+        self.functions = {}
+        self.current = None           # the statement running now, for crash reports
+        self.trial_failed = False     # writing the row of a sweep trial that blew up
+        self.scopes = []              # parameter bindings of user functions
+        self.call_depth = 0
+        self.including = []           # absolute paths of files being included
+        self.live = None              # the trajectory a stop condition is watching
+        self.last_collect = None      # path of the most recent collect file
+        # `ibs run --set a=1.2AU`: these win over the script's own `let`
+        self.overrides = dict(overrides or {})
+        self.overrides_used = set()
         self.out_dir = out_dir or (os.path.dirname(os.path.abspath(filename)) if filename else os.getcwd())
         self.quiet = quiet
         self.env = {}
@@ -195,6 +215,7 @@ class Interpreter(WorldsMixin):
         self.collect_buffer = None
         self.collectors = {}
         self._metric_cache = {}
+        self.env.update(self.overrides)
 
     # -- console -------------------------------------------------------
     def echo(self, text="", force=False):
@@ -216,9 +237,18 @@ class Interpreter(WorldsMixin):
 
     # -- entry point ---------------------------------------------------
     def execute(self, program):
-        for stmt in program.statements:
-            self.exec_stmt(stmt)
+        try:
+            for stmt in program.statements:
+                self.exec_stmt(stmt)
+        finally:
+            self.close_collectors()
         return self
+
+    def close_collectors(self):
+        """`collect` outside a sweep leaves its file open for more rows; the
+        end of the program is where it is finished."""
+        for path in list(self.collectors):
+            self.collectors.pop(path).close()
 
     def exec_stmt(self, node):
         handler = {
@@ -238,11 +268,24 @@ class Interpreter(WorldsMixin):
             A.PrintStmt: self.do_print,
             A.ForStmt: self.do_for,
             A.CollectStmt: self.do_collect,
+            A.IfStmt: self.do_if,
+            A.FunctionDef: self.do_function,
+            A.IncludeStmt: self.do_include,
         }.get(type(node))
         if handler is None:
             self.fail("cannot execute %s" % type(node).__name__, node)
+        self.current = node
         try:
             return handler(node)
+        except OSError as exc:
+            where = exc.filename or "a file"
+            self.fail("could not %s %s: %s"
+                      % ("read" if isinstance(exc, FileNotFoundError) and
+                         isinstance(node, A.IncludeStmt) else "write", where,
+                         exc.strerror or exc), node,
+                      hint="check that the directory exists and you can write to it")
+        except RecursionError:
+            self.fail("this statement is nested too deeply to evaluate", node)
         except IBScriptError as exc:
             if exc.line is None:
                 exc.line, exc.col = getattr(node, "line", None), getattr(node, "col", None)
@@ -267,6 +310,12 @@ class Interpreter(WorldsMixin):
             return node.value
         if t is A.Name:
             key = node.name
+            if self.scopes:
+                scope = self.scopes[-1]
+                if key in scope:
+                    return scope[key]
+            if key in self.overrides:
+                self.overrides_used.add(key)
             if key in self.env:
                 return self.env[key]
             if key.lower() in self.env:
@@ -282,14 +331,35 @@ class Interpreter(WorldsMixin):
             return self.make_vector([self.eval(p) for p in node.parts], node)
         if t is A.Unary:
             v = self.eval(node.operand)
+            if not isinstance(v, Quantity):
+                self.fail("cannot negate %s" % _kind(v), node)
             return -v if node.op == "-" else v
         if t is A.Binary:
             return self.eval_binary(node)
+        if t is A.Logical:
+            if node.op == "not":
+                return Quantity(0.0 if self.truth(self.eval(node.left), node) else 1.0)
+            left = self.truth(self.eval(node.left), node)
+            if node.op == "and" and not left:
+                return Quantity(0.0)
+            if node.op == "or" and left:
+                return Quantity(1.0)
+            return Quantity(1.0 if self.truth(self.eval(node.right), node) else 0.0)
         if t is A.Call:
             return self.eval_call(node)
         if t is A.Attribute:
             self.fail("%r cannot be used as a value here" % ".".join(node.path), node)
         self.fail("cannot evaluate %s" % t.__name__, node)
+
+    def truth(self, v, node=None):
+        """What counts as true: a non-zero number, a non-empty string."""
+        if isinstance(v, Quantity):
+            if v.is_vector:
+                return any(c != 0 for c in v.value)
+            return v.value != 0 and v.value == v.value
+        if isinstance(v, str):
+            return bool(v)
+        self.fail("cannot use %r as a condition" % (v,), node)
 
     def make_vector(self, parts, node):
         if len(parts) != 3:
@@ -318,23 +388,69 @@ class Interpreter(WorldsMixin):
         left = self.eval(node.left)
         right = self.eval(node.right)
         op = node.op
-        try:
-            if op == "+":
+        lt, rt = isinstance(left, str), isinstance(right, str)
+        if lt or rt:
+            if lt and rt and op == "+":
                 return left + right
-            if op == "-":
-                return left - right
-            if op == "*":
-                return left * right
-            if op == "/":
-                return left / right
-            if op == "^":
-                return left ** right
-            cmpmap = {"<": lambda a, b: a < b, ">": lambda a, b: b < a,
-                      "<=": lambda a, b: not (b < a), ">=": lambda a, b: not (a < b),
-                      "==": lambda a, b: a == b, "!=": lambda a, b: not (a == b)}
-            return Quantity(1.0 if cmpmap[op](left, right) else 0.0)
+            if op in ("==", "!="):
+                same = lt and rt and left == right
+                return Quantity(1.0 if same == (op == "==") else 0.0)
+            self.fail("cannot use %s between %s and %s"
+                      % (op, _kind(left), _kind(right)), node,
+                      hint="text can be joined with + and compared with == or !=")
+        if not (isinstance(left, Quantity) and isinstance(right, Quantity)):
+            self.fail("cannot use %s between %s and %s"
+                      % (op, _kind(left), _kind(right)), node)
+        if op in ("<", ">", "<=", ">=") and (left.is_vector or right.is_vector):
+            self.fail("cannot order vectors with %s" % op, node,
+                      hint="compare their lengths instead: mag(v) %s ..." % op)
+        if op == "^" and right.is_vector:
+            self.fail("a power must be a plain number, not a vector", node)
+        try:
+            result = self._binary(op, left, right)
         except UnitError as exc:
             self.fail(exc.message, node, cls=UnitError)
+        except ZeroDivisionError:
+            self.fail("division by zero", node)
+        except (OverflowError, ValueError, TypeError) as exc:
+            self.fail("%s %s %s is not defined (%s)"
+                      % (left.display(), op, right.display(), _reason(exc)), node)
+        self.check_finite(result, node, (left, right))
+        return result
+
+    def check_finite(self, result, node, inputs):
+        """Numbers that overflow, or a nan made from ordinary inputs, are
+        errors at the point they appear, not a silent `inf` in the output."""
+        if not isinstance(result, Quantity):
+            return
+        vals = result.value if result.is_vector else (result.value,)
+        if all(math.isfinite(v) for v in vals):
+            return
+        for q in inputs:
+            if isinstance(q, Quantity):
+                iv = q.value if q.is_vector else (q.value,)
+                if not all(math.isfinite(v) for v in iv):
+                    return            # already infinite or nan: let it travel
+        bad = next(v for v in vals if not math.isfinite(v))
+        self.fail("this calculation %s" % ("overflowed to infinity" if bad == bad
+                                            else "has no numeric value (nan)"), node)
+
+    @staticmethod
+    def _binary(op, left, right):
+        if op == "+":
+            return left + right
+        if op == "-":
+            return left - right
+        if op == "*":
+            return left * right
+        if op == "/":
+            return left / right
+        if op == "^":
+            return left ** right
+        cmpmap = {"<": lambda a, b: a < b, ">": lambda a, b: b < a,
+                  "<=": lambda a, b: not (b < a), ">=": lambda a, b: not (a < b),
+                  "==": lambda a, b: a == b, "!=": lambda a, b: not (a == b)}
+        return Quantity(1.0 if cmpmap[op](left, right) else 0.0)
 
     FUNCS1 = {
         "sqrt": math.sqrt, "exp": math.exp, "log": math.log, "ln": math.log,
@@ -342,9 +458,76 @@ class Interpreter(WorldsMixin):
         "sinh": math.sinh, "cosh": math.cosh, "tanh": math.tanh,
     }
 
+    # functions whose arguments are body names, so `max_e(Inner)` works
+    # without quotes as long as Inner is a body and not a variable
+    BODY_FUNCS = {"max_e", "min_e", "final_e", "max_a", "min_a", "final_a", "max_i",
+                  "final_i", "min_separation", "max_separation", "separation",
+                  "distance", "speed", "eccentricity", "ecc", "semimajor", "sma",
+                  "inclination", "inc", "bound", "unbound", "escaped"}
+
+    def _body_names(self):
+        traj = self.live or self.run
+        if traj is not None:
+            key = (id(traj.system), len(traj.names), len(traj.system.bodies))
+            cached = getattr(self, "_names_cache", None)
+            if cached and cached[0] == key:
+                return cached[1]
+            names = {n.lower() for n in traj.names} | \
+                {b.name.lower() for b in traj.system.bodies}
+            self._names_cache = (key, names)
+            return names
+        if self.system is not None:
+            return {b.name.lower() for b in self.system.bodies}
+        return set()
+
+    def _arg(self, a, bodies):
+        if isinstance(a, A.Name) and a.name.lower() in bodies and not (
+                (self.scopes and a.name in self.scopes[-1]) or a.name in self.env):
+            return a.name
+        return self.eval(a)
+
     def eval_call(self, node):
+        try:
+            result = self._eval_call(node)
+        except ZeroDivisionError:
+            self.fail("%s(): division by zero" % node.func, node)
+        except (ValueError, OverflowError) as exc:
+            self.fail("%s() is not defined for that input (%s)"
+                      % (node.func, _reason(exc)), node)
+        except (TypeError, AttributeError):
+            args = getattr(self, "_call_args", None) or []
+            if any(isinstance(a, str) for a in args):
+                self.fail("%s() expects a number here, not text" % node.func, node,
+                          hint="only the measurement functions take body names")
+            self.fail("%s() was given the wrong kind of value" % node.func, node,
+                      hint="check the number of arguments and that each is a number, "
+                           "a vector or a body name as the function expects")
+        if node.func in self.FUNCS1 or node.func in self.MATH_FUNCS:
+            self.check_finite(result, node, [])
+        return result
+
+    MATH_FUNCS = {"vec", "vector", "mag", "norm", "length", "abs", "dot", "cross",
+                  "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "deg",
+                  "degrees", "rad", "radians", "round"}
+
+    def _eval_call(self, node):
         name = node.func
-        args = [self.eval(a) for a in node.args]
+        if name in ("if", "choose", "ifelse"):
+            # lazy, so a recursive function can stop
+            if len(node.args) != 3:
+                self.fail("%s() takes a condition and two values: "
+                          "%s(cond, if_true, if_false)" % (name, name), node)
+            chosen = node.args[1] if self.truth(self.eval(node.args[0]), node) \
+                else node.args[2]
+            return self.eval(chosen)
+        if name in self.functions:
+            return self.call_function(name, node)
+        if name in self.BODY_FUNCS:
+            bodies = self._body_names()
+            args = [self._arg(a, bodies) for a in node.args]
+        else:
+            args = [self.eval(a) for a in node.args]
+        self._call_args = args
 
         def need(k):
             if len(args) != k:
@@ -407,6 +590,8 @@ class Interpreter(WorldsMixin):
             return Quantity(self.run.energy_drift())
         if name == "survived":
             need(0)
+            if self.run is None and self.trial_failed:
+                return Quantity(0.0)     # a trial that blew up did not survive
             return Quantity(self.survived())
         if name in ("steps", "evaluations", "wall"):
             need(0)
@@ -451,6 +636,19 @@ class Interpreter(WorldsMixin):
             seps = [math.sqrt(sum((p[ka][k] - p[kb][k]) ** 2 for k in range(3)))
                     for p in traj.pos]
             return Quantity(min(seps) if name.startswith("min") else max(seps), LENGTH)
+        if name in self.LIVE_FUNCS:
+            return self.live_function(name, args, node)
+        if name in ("angular", "angular_size", "subtends"):
+            need(1)
+            dist = self.need_distance(node, "`%s()`" % name)
+            return Quantity(args[0].check(LENGTH, "argument of %s()" % name) / dist, ANGLE)
+        if name in ("stopped", "stop_time"):
+            need(0)
+            if self.run is None:
+                self.fail("`%s()` needs a simulation first" % name, node)
+            if name == "stopped":
+                return Quantity(1.0 if self.run.stopped_at is not None else 0.0)
+            return Quantity(self.run.duration, TIME)
         if name in self.PLANET_FUNCS:
             return self.planet_function(name, args, node)
         if name in ("luminosity_of", "ms_luminosity"):
@@ -471,9 +669,117 @@ class Interpreter(WorldsMixin):
                        "measurements of the last run: drift, survived, megno, "
                        "lyapunov_time, steps, evaluations, wall, max_e, min_e, "
                        "final_e, max_a, min_a, final_a, max_i, final_i, "
-                       "min_separation, max_separation; planets: radius_of, "
+                       "min_separation, max_separation, stopped, stop_time; "
+                       "the current state: time, separation, distance, speed, "
+                       "eccentricity, semimajor, inclination, bound, unbound, "
+                       "energy_error, collisions; if(c, a, b); planets: radius_of, "
                        "gravity_of, density_of, surface_temperature_of, j2_of, k2_of, "
                        "inertia_of, core_radius_of, central_pressure_of, ...")
+
+    # -- user functions ------------------------------------------------
+    def do_function(self, node):
+        builtin = node.name in self.BODY_FUNCS or node.name in self.LIVE_FUNCS \
+            or node.name in self.FUNCS1 or node.name in self.PLANET_FUNCS
+        if builtin and not self.loop_depth:
+            self.echo("note: fn %s() replaces the built-in function of that name"
+                      % node.name)
+        self.functions[node.name] = node
+
+    def call_function(self, name, node):
+        fn = self.functions[name]
+        if len(node.args) != len(fn.params):
+            self.fail("%s() takes %d argument%s, got %d"
+                      % (name, len(fn.params), "" if len(fn.params) == 1 else "s",
+                         len(node.args)), node)
+        if self.call_depth >= 100:
+            self.fail("%s() called itself more than 100 deep - is a base case "
+                      "missing?" % name, node,
+                      hint="stop the recursion with if(cond, value, recursive call)")
+        args = [self.eval(a) for a in node.args]
+        self.scopes.append(dict(zip(fn.params, args)))
+        self.call_depth += 1
+        try:
+            return self.eval(fn.body)
+        except IBScriptError as exc:
+            if exc.line is None:
+                exc.line, exc.col = node.line, node.col
+            raise
+        finally:
+            self.call_depth -= 1
+            self.scopes.pop()
+
+    # -- the current state: what a stop condition can ask about ----------
+    LIVE_FUNCS = {"time", "separation", "distance", "speed", "eccentricity", "ecc",
+                  "semimajor", "sma", "inclination", "inc", "bound", "unbound",
+                  "escaped", "energy_error", "collisions"}
+
+    def live_function(self, name, args, node):
+        """Read the latest snapshot: the one a running `until` is checking, or
+        the end of the last run."""
+        traj = self.live or self.run
+        if traj is None:
+            self.fail("`%s()` needs a simulation first" % name, node,
+                      hint="use it after `simulate`, or inside its `until` condition")
+        nargs = {"time": (0, 0), "energy_error": (0, 0), "collisions": (0, 0),
+                 "separation": (2, 2), "distance": (1, 2), "speed": (1, 2)}.get(name, (1, 1))
+        if not nargs[0] <= len(args) <= nargs[1]:
+            self.fail("%s() takes %s" % (name, {
+                (0, 0): "no arguments", (1, 1): "one body name",
+                (2, 2): "two body names", (1, 2): "one or two body names"}[nargs]), node)
+        for a in args:
+            if not isinstance(a, str):
+                self.fail("%s() takes body names, e.g. %s(\"Earth\")" % (name, name), node)
+        if name == "time":
+            return Quantity(traj.times[-1], TIME)
+        if name == "collisions":
+            return Quantity(float(len(traj.collisions)))
+        if name == "energy_error":
+            e0 = traj.energy[0]
+            if traj.collisions:
+                k = traj.collisions[-1].get("snapshot") or 0
+                e0 = traj.energy[min(k, len(traj.energy) - 1)]
+            e1 = traj.current_energy() if hasattr(traj, "current_energy") \
+                else traj.energy[-1]
+            return Quantity(abs(e1 - e0) / (abs(e0) or 1.0))
+        pos, vel = traj.pos[-1], traj.vel[-1]
+        if len(pos) != len(traj.names):
+            self.fail("the state changed shape after a collision", node)
+
+        def index(who):
+            try:
+                return traj.body_index(who)
+            except PhysicsError as exc:
+                self.fail(exc.message, node)
+
+        k = index(args[0])
+        if len(args) == 2:
+            ref = index(args[1])
+        else:
+            try:
+                ref = index(traj.system.primary(exclude=traj.names[k]).name)
+            except Exception:
+                self.fail("%s() needs a second body to measure from" % name, node)
+        r = tuple(pos[k][j] - pos[ref][j] for j in range(3))
+        v = tuple(vel[k][j] - vel[ref][j] for j in range(3))
+        if name in ("separation", "distance"):
+            return Quantity(math.sqrt(sum(c * c for c in r)), LENGTH)
+        if name == "speed":
+            return Quantity(math.sqrt(sum(c * c for c in v)), VELOCITY)
+        mu = G * (traj.masses[k] + traj.masses[ref])
+        try:
+            el = kepler.state_to_elements(mu, r, v)
+        except PhysicsError as exc:
+            self.fail(exc.message, node)
+        is_bound = el["e"] < 1.0 and 0 < el["a"] < float("inf")
+        if name == "bound":
+            return Quantity(1.0 if is_bound else 0.0)
+        if name in ("unbound", "escaped"):
+            return Quantity(0.0 if is_bound else 1.0)
+        if name in ("eccentricity", "ecc"):
+            return Quantity(el["e"])
+        if name in ("semimajor", "sma"):
+            return Quantity(el["a"], LENGTH)
+        return Quantity(el["i"], ANGLE)
 
     # -- quantity extraction -------------------------------------------
     def q(self, node_value, dims, what, node=None):
@@ -511,7 +817,55 @@ class Interpreter(WorldsMixin):
 
     # -- statements ----------------------------------------------------
     def do_let(self, node):
+        if node.name in self.overrides and not self.scopes and not self.loop_depth:
+            self.overrides_used.add(node.name)
+            if not self.including:
+                self.echo("%s = %s  (set on the command line)"
+                          % (node.name, self.overrides[node.name].display()
+                             if isinstance(self.overrides[node.name], Quantity)
+                             else self.overrides[node.name]))
+            self.env[node.name] = self.overrides[node.name]
+            return
         self.env[node.name] = self.eval(node.value)
+
+    def do_if(self, node):
+        for cond, body in node.branches:
+            if self.truth(self.eval(cond), cond):
+                for stmt in body:
+                    self.exec_stmt(stmt)
+                return
+        if node.otherwise:
+            for stmt in node.otherwise:
+                self.exec_stmt(stmt)
+
+    def do_include(self, node):
+        base = os.path.dirname(os.path.abspath(self.filename)) if self.filename \
+            else os.getcwd()
+        path = node.path if os.path.isabs(node.path) else os.path.join(base, node.path)
+        path = os.path.normpath(path)
+        if not os.path.exists(path) and not path.endswith(".ibs") \
+                and os.path.exists(path + ".ibs"):
+            path += ".ibs"
+        if not os.path.exists(path):
+            self.fail("cannot include %r: no such file" % node.path, node,
+                      hint="paths are relative to the file that includes them (%s)" % base)
+        if path in self.including or (self.filename and
+                                      os.path.abspath(self.filename) == path):
+            self.fail("%r includes itself (through %s)"
+                      % (node.path, " -> ".join(os.path.basename(p)
+                                               for p in self.including + [path])), node)
+        with open(path, "r", encoding="utf-8") as fh:
+            text = fh.read()
+        program = parse(text, path)
+        saved = self.source, self.filename
+        self.source, self.filename = text, path
+        self.including.append(path)
+        try:
+            for stmt in program.statements:
+                self.exec_stmt(stmt)
+        finally:
+            self.including.pop()
+            self.source, self.filename = saved
 
     def do_print(self, node):
         parts = []
@@ -533,49 +887,85 @@ class Interpreter(WorldsMixin):
             parts.append(v.display() if isinstance(v, Quantity) else str(v))
         self.echo(" ".join(parts), force=True)
 
-    def do_for(self, node):
+    def _range_values(self, node):
         if node.values:
-            values = [self.eval(v) for v in node.values]
-        else:
-            start = self.eval(node.start)
-            stop = self.eval(node.stop)
-            if not isinstance(start, Quantity) or not isinstance(stop, Quantity):
-                self.fail("a for range needs numbers", node)
-            if not start.same_dims(stop):
-                self.fail("the ends of the range have different units: %s and %s"
-                          % (start.display(), stop.display()), node, cls=UnitError)
-            if node.count is not None:
-                n = int(self.q(node.count, DIMLESS, "number of steps", node))
-                if n < 1:
-                    self.fail("a sweep needs at least one step", node)
-                span = stop.value - start.value
-                values = [Quantity(start.value + span * k / (n - 1 if n > 1 else 1),
-                                   start.dims) for k in range(n)]
-            else:
-                step = self.eval(node.step)
-                if step.value == 0:
-                    self.fail("the sweep step cannot be zero", node)
-                values, v = [], start.value
-                sign = 1.0 if step.value > 0 else -1.0
-                guard = 0
-                while sign * (v - stop.value) <= 1e-9 * max(abs(stop.value), 1.0):
-                    values.append(Quantity(v, start.dims))
-                    v += step.value
-                    guard += 1
-                    if guard > 200000:
-                        self.fail("that sweep would run more than 200000 times", node)
-        if not values:
-            self.fail("the sweep range is empty", node)
+            return [self.eval(v) for v in node.values]
+        start = self.eval(node.start)
+        stop = self.eval(node.stop)
+        if not isinstance(start, Quantity) or not isinstance(stop, Quantity):
+            self.fail("a for range needs numbers", node)
+        if not start.same_dims(stop):
+            self.fail("the ends of the range have different units: %s and %s"
+                      % (start.display(), stop.display()), node, cls=UnitError)
+        if node.count is not None:
+            n = int(self.q(node.count, DIMLESS, "number of steps", node))
+            if n < 1:
+                self.fail("a sweep needs at least one step", node)
+            span = stop.value - start.value
+            return [Quantity(start.value + span * k / (n - 1 if n > 1 else 1),
+                             start.dims) for k in range(n)]
+        step = self.eval(node.step)
+        if step.value == 0:
+            self.fail("the sweep step cannot be zero", node)
+        values, v = [], start.value
+        sign = 1.0 if step.value > 0 else -1.0
+        guard = 0
+        while sign * (v - stop.value) <= 1e-9 * max(abs(stop.value), 1.0):
+            values.append(Quantity(v, start.dims))
+            v += step.value
+            guard += 1
+            if guard > 200000:
+                self.fail("that sweep would run more than 200000 times", node)
+        return values
 
+    @staticmethod
+    def _loop_names(node):
+        return [node.name] + [m.name for m in node.more]
+
+    def _assign(self, node, value):
+        """Bind one trial's value(s): a Quantity, or a tuple for a grid."""
+        names = self._loop_names(node)
+        vals = value if len(names) > 1 else (value,)
+        for nm, v in zip(names, vals):
+            self.env[nm] = v
+
+    @staticmethod
+    def _show(node, value):
+        names = Interpreter._loop_names(node)
+        vals = value if len(names) > 1 else (value,)
+        return ", ".join("%s = %s" % (nm, v.display() if isinstance(v, Quantity) else v)
+                         for nm, v in zip(names, vals))
+
+    def do_for(self, node):
+        axes = [self._range_values(node)] + [self._range_values(m) for m in node.more]
+        for spec, vals in zip([node] + node.more, axes):
+            if not vals:
+                self.fail("the sweep range of %s is empty" % spec.name, spec)
+        if len(axes) == 1:
+            values = axes[0]
+        else:
+            import itertools
+            values = list(itertools.product(*axes))
+            if len(values) > 200000:
+                self.fail("that grid would run %d times; the limit is 200000"
+                          % len(values), node)
+        names = self._loop_names(node)
+        if len(set(n.lower() for n in names)) != len(names):
+            self.fail("a grid sweep uses the same variable twice", node)
         workers = 1
         if node.parallel is not None:
             workers = int(self.q(node.parallel, DIMLESS, "worker count", node))
-        saved = self.env.get(node.name)
-        had = node.name in self.env
+        saved = {n: self.env[n] for n in names if n in self.env}
+        had = None
         if not self.loop_depth:
-            self.echo("sweep %s: %d runs from %s to %s"
-                      % (node.name, len(values), values[0].display(),
-                         values[-1].display()), force=True)
+            if len(axes) == 1:
+                self.echo("sweep %s: %d runs from %s to %s"
+                          % (node.name, len(values), values[0].display(),
+                             values[-1].display()), force=True)
+            else:
+                self.echo("sweep %s: a %s grid, %d runs"
+                          % (" x ".join(names), " x ".join(str(len(a)) for a in axes),
+                             len(values)), force=True)
         if workers > 1 and not self.loop_depth:
             try:
                 return self._sweep_parallel(node, values, workers, saved, had)
@@ -585,7 +975,7 @@ class Interpreter(WorldsMixin):
         failures = 0
         try:
             for k, value in enumerate(values):
-                self.env[node.name] = value
+                self._assign(node, value)
                 self._metric_cache = {}
                 try:
                     for stmt in node.body:
@@ -593,8 +983,7 @@ class Interpreter(WorldsMixin):
                 except IBScriptError as exc:
                     failures += 1
                     if failures <= 3:
-                        self.echo("  %s = %s failed: %s"
-                                  % (node.name, value.display(), exc.message),
+                        self.echo("  %s failed: %s" % (self._show(node, value), exc.message),
                                   force=True)
                     # A run that blew up is still a data point: record it as
                     # "did not survive" rather than leaving a hole in the map.
@@ -605,10 +994,7 @@ class Interpreter(WorldsMixin):
                     self._collect_failure(node.body)
         finally:
             self.loop_depth -= 1
-            if had:
-                self.env[node.name] = saved
-            else:
-                self.env.pop(node.name, None)
+            self._restore(names, saved)
         if self.loop_depth:
             return                       # an inner loop of a nested sweep
         done = len(values) - failures
@@ -640,10 +1026,7 @@ class Interpreter(WorldsMixin):
             raise NotImplementedError("could not start worker processes (%s)" % exc)
         finally:
             _SWEEP_JOB = None
-        if had:
-            self.env[node.name] = saved
-        else:
-            self.env.pop(node.name, None)
+        self._restore(self._loop_names(node), saved)
         failures = 0
         for _index, rows, lines, error in results:
             if error:
@@ -663,8 +1046,37 @@ class Interpreter(WorldsMixin):
             fh.close()
             self.echo("  wrote %s" % os.path.basename(path), force=True)
 
+    def _restore(self, names, saved):
+        for nm in names:
+            if nm in saved:
+                self.env[nm] = saved[nm]
+            else:
+                self.env.pop(nm, None)
+
     def _collect_failure(self, body):
+        """Write the rows a failed trial would have written. `survived()` is 0;
+        a condition that needs the lost run counts as false."""
+        self.trial_failed = True
+        try:
+            self._failure_rows(body)
+        finally:
+            self.trial_failed = False
+
+    def _failure_rows(self, body):
         for stmt in body:
+            if isinstance(stmt, A.IfStmt):
+                chosen = stmt.otherwise
+                for cond, branch in stmt.branches:
+                    try:
+                        hit = self.truth(self.eval(cond), cond)
+                    except IBScriptError:
+                        hit = False
+                    if hit:
+                        chosen = branch
+                        break
+                if chosen:
+                    self._failure_rows(chosen)
+                continue
             if not isinstance(stmt, A.CollectStmt):
                 continue
             labels, values = [], []
@@ -680,6 +1092,7 @@ class Interpreter(WorldsMixin):
             self._write_row(stmt, labels, values)
 
     def _write_row(self, node, labels, values):
+        self.last_collect = node.path
         if self.collect_buffer is not None:
             self.collect_buffer.append((node.path, labels, values))
             return
@@ -1107,6 +1520,8 @@ class Interpreter(WorldsMixin):
                 kw[key] = self.q(expr, LENGTH, "orbital element %r" % key, node)
             elif key == "period":
                 kw["period"] = self.q(expr, TIME, "orbital period", node)
+            elif key == "since_periapsis":
+                kw["since_periapsis"] = self.q(expr, TIME, "time since periapsis", node)
             elif key == "e":
                 kw["e"] = self.q(expr, DIMLESS, "eccentricity", node)
             elif key == "phase":
@@ -1349,6 +1764,16 @@ class Interpreter(WorldsMixin):
         theta = self.q(opts["theta"], DIMLESS, "opening angle", node) \
             if "theta" in opts else 0.5
         relativity = sysdef.relativity or bool(opts.get("relativity"))
+        stop = None
+        if node.until is not None:
+            def stop_when(t):
+                self.live = t
+                self._metric_cache = {}
+                try:
+                    return self.truth(self.eval(node.until), node.until)
+                finally:
+                    self.live = None
+            stop = stop_when
         try:
             traj = nbody.simulate(
                 sysdef, duration, dt, node.integrator, sample, soft,
@@ -1361,7 +1786,9 @@ class Interpreter(WorldsMixin):
                 checkpoint_every=(self.q(opts["checkpoint_every"], TIME,
                                          "checkpoint interval", node)
                                   if "checkpoint_every" in opts else None),
-                resume=bool(opts.get("resume")))
+                resume=bool(opts.get("resume")), stop=stop,
+                check_every=(self.q(opts["check_every"], TIME, "check interval", node)
+                             if "check_every" in opts else None))
         except PhysicsError as exc:
             self.fail(exc.message, node, hint=exc.hint, cls=PhysicsError)
         self.run = traj
@@ -1377,6 +1804,9 @@ class Interpreter(WorldsMixin):
         desc = traj.force.describe() if traj.force else ""
         if desc and desc != "Newtonian point masses":
             self.echo("  forces: " + desc)
+        if traj.stopped_at is not None:
+            self.echo("  stopped at t = %s %s: the `until` condition became true"
+                      % (_fmt(Quantity(traj.stopped_at, TIME).to(tu)), tu))
         if traj.resumed_from:
             self.echo("  resumed from a checkpoint at t = %s yr"
                       % _fmt(traj.resumed_from))
@@ -1630,8 +2060,57 @@ class Interpreter(WorldsMixin):
                                ["time[yr]", "longitude[deg]", "latitude[deg]", "distance[AU]"],
                                [["%.10g" % t, "%.6f" % (a / DEG), "%.6f" % (b / DEG),
                                  "%.8g" % d] for t, a, b, d in zip(times, lon, lat, dist)])
+        elif kind == "separation" and not node.around:
+            # seen from far away: the projected separation, as a direct image shows it
+            dist = self.need_distance(node, "`observe separation` without `from`")
+            if not node.subjects:
+                self.fail("`observe separation` needs a target: observe separation of "
+                          "Planet_b  (from the star), or of A, B from C", node)
+            a = node.subjects[0]
+            b = node.subjects[1] if len(node.subjects) > 1 else \
+                traj.system.primary(exclude=a).name
+            ia, ib = traj.body_index(a), traj.body_index(b)
+            basis = _sky_basis(direction)
+            times, sep, pa = list(traj.times), [], []
+            for snap in traj.pos:
+                d = tuple(snap[ia][k] - snap[ib][k] for k in range(3))
+                x, y, _ = _project(d, basis)
+                sep.append(math.hypot(x, y) / dist)
+                pa.append(math.degrees(math.atan2(x, y)) % 360.0)
+            self.obs["separation"] = (times, sep, [a, b], None)
+            self.echo("projected separation of %s from %s at %s pc: %s to %s mas"
+                      % (a, b, _fmt(dist / 206264.806, 4), _fmt(min(sep) / MAS, 4),
+                         _fmt(max(sep) / MAS, 4)))
+            if node.path:
+                self.write_csv(node.path, ["time[yr]", "separation[mas]",
+                                           "position_angle[deg]"],
+                               [["%.10g" % t, "%.6g" % (s_ / MAS), "%.3f" % p_]
+                                for t, s_, p_ in zip(times, sep, pa)])
+        elif kind == "astrometry":
+            dist = self.need_distance(node, "`observe astrometry`")
+            body = node.subjects[0] if node.subjects else traj.system.primary().name
+            k = traj.body_index(body)
+            basis = _sky_basis(direction)
+            times, xs, ys = list(traj.times), [], []
+            for snap in traj.pos:
+                mtot = sum(traj.masses[:len(snap)])
+                bary = [sum(m * p[j] for m, p in zip(traj.masses, snap)) / mtot
+                        for j in range(3)]
+                d = tuple(snap[k][j] - bary[j] for j in range(3))
+                x, y, _ = _project(d, basis)
+                xs.append(x / dist / MAS)
+                ys.append(y / dist / MAS)
+            self.obs["astrometry"] = (times, xs, ys, body, dist)
+            amp = max(math.hypot(x, y) for x, y in zip(xs, ys))
+            self.echo("astrometric wobble of %s at %s pc: up to %s mas (%s uas) from "
+                      "the barycentre" % (body, _fmt(dist / 206264.806, 4), _fmt(amp, 4),
+                                          _fmt(amp * 1000, 4)))
+            if node.path:
+                self.write_csv(node.path, ["time[yr]", "x[mas]", "y[mas]"],
+                               [["%.10g" % t, "%.8g" % x, "%.8g" % y]
+                                for t, x, y in zip(times, xs, ys)])
         elif kind == "separation":
-            if len(node.subjects) < 2 or not node.around:
+            if len(node.subjects) < 2:
                 self.fail("`observe separation` needs two targets and an observer: "
                           "observe separation of Venus, Mars from Earth", node)
             times, sep = obsmod.angular_separation(traj, node.subjects[0], node.subjects[1],
@@ -1646,7 +2125,15 @@ class Interpreter(WorldsMixin):
         else:
             self.fail("don't know how to observe %r" % kind, node,
                       hint="observe transits | transit timing | light curve | "
-                           "radial velocity | periodogram | sky track | separation")
+                           "radial velocity | periodogram | sky track | separation | "
+                           "astrometry")
+
+    def need_distance(self, node, what):
+        d = self.observer.distance
+        if not d:
+            self.fail("%s needs to know how far away you are" % what, node,
+                      hint="add  observer { distance 10 pc }")
+        return d
 
     def write_csv(self, name, header, rows):
         path = self.path_for(name)
@@ -1683,6 +2170,8 @@ class Interpreter(WorldsMixin):
         kind = node.kind
         opts = node.options
         title = opts.get("title")
+        if kind == "heatmap":
+            return self.heatmap_figure(node)
         if kind in ("interior", "structure", "mass_radius") or (
                 kind == "atmosphere" and (self.planets or not self.run)):
             return self.planet_figure(node)
@@ -1843,6 +2332,18 @@ class Interpreter(WorldsMixin):
                          subtitle="transiting: " + ", ".join(planets))
             fig.line([t * 365.25 for t in times], flux, color=PALETTE[0], width=1.4)
             return fig
+        if kind == "astrometry":
+            if "astrometry" not in self.obs:
+                self.fail("`plot astrometry` needs an `observe astrometry` first", node)
+            times, xs, ys, body, dist = self.obs["astrometry"]
+            fig = Figure(title=title or "Astrometric wobble of %s" % body,
+                         xlabel="offset on the sky [mas]", ylabel="offset on the sky [mas]",
+                         equal=True, legend=False,
+                         subtitle="seen from %s pc, relative to the barycentre"
+                         % _fmt(dist / 206264.806, 4))
+            fig.line(xs, ys, color=PALETTE[0], width=1.4)
+            fig.marker(0.0, 0.0, color=MUTED_MARK)
+            return fig
         if kind == "rv":
             if "rv" not in self.obs:
                 self.fail("`plot radial velocity` needs an `observe radial velocity` first",
@@ -1944,6 +2445,67 @@ class Interpreter(WorldsMixin):
                        "radial velocity | periodogram | megno | rotation curve | "
                        "sky | hr diagram | mass function | cluster | evolution | "
                        "eccentricity | inclination | node | periapsis | semimajor")
+
+    def heatmap_figure(self, node):
+        """A map of a swept quantity over two swept parameters, from a CSV."""
+        opts = node.options
+        source = opts.get("source") or self.last_collect
+        if not source:
+            self.fail("`plot heatmap` needs data: run a two-variable sweep with "
+                      "`collect` first, or name a CSV", node,
+                      hint='plot heatmap of "map.csv" x a y e value survived into "map.svg"')
+        path = self.path_for(source)
+        if path in self.collectors:            # still open inside a sweep
+            self.collectors[path].flush()
+        if not os.path.exists(path):
+            self.fail("no such file %r" % source, node)
+        with open(path, newline="", encoding="utf-8") as fh:
+            rows = list(csv.reader(fh))
+        if len(rows) < 2 or len(rows[0]) < 3:
+            self.fail("%s needs a header and at least three columns (x, y, value)"
+                      % source, node)
+        header = rows[0]
+
+        def column(key, default):
+            if key not in opts:
+                return default
+            want = opts[key]
+            for k, h in enumerate(header):
+                if h == want:
+                    return k
+            for k, h in enumerate(header):
+                if h.lower() == want.lower() or h.split("[")[0].lower() == want.lower():
+                    return k
+            self.fail("%s has no column %r (it has: %s)"
+                      % (source, want, ", ".join(header)), node)
+
+        cx, cy = column("x", 0), column("y", 1)
+        cv = column("value", next(k for k in range(len(header)) if k not in (cx, cy)))
+
+        def num(text):
+            try:
+                return float(text)
+            except ValueError:
+                return float("nan")
+
+        xs, ys, vs = [], [], []
+        for r in rows[1:]:
+            if len(r) <= max(cx, cy, cv):
+                continue
+            x, y = num(r[cx]), num(r[cy])
+            if not (math.isfinite(x) and math.isfinite(y)):
+                continue
+            xs.append(x)
+            ys.append(y)
+            vs.append(num(r[cv]))
+        if not xs:
+            self.fail("%s has no rows with numeric x and y" % source, node)
+        fig = Figure(title=opts.get("title") or "%s over %s and %s"
+                     % (header[cv], header[cx], header[cy]),
+                     xlabel=header[cx], ylabel=header[cy],
+                     subtitle="%d cells from %s" % (len(xs), os.path.basename(source)))
+        fig.heatmap(xs, ys, vs, label=header[cv], log=bool(opts.get("log")))
+        return fig
 
     def camera_opts(self, node, default_az=45.0, default_el=25.0):
         o = node.options
@@ -2259,6 +2821,10 @@ class Interpreter(WorldsMixin):
             o = self.observer
             self.echo("observer: direction (%s), limb darkening u1=%s u2=%s"
                       % (", ".join(_fmt(c, 4) for c in o.direction), _fmt(o.u1), _fmt(o.u2)))
+            if o.distance:
+                self.echo("  distance %s pc (%s ly): 1 AU subtends %s mas"
+                          % (_fmt(o.distance / 206264.806, 5),
+                             _fmt(o.distance / 63241.077, 5), _fmt(1.0 / o.distance / MAS, 5)))
         else:
             self.fail("don't know how to report %r" % kind, node,
                       hint="report summary | energy drift | momentum | elements | "
@@ -2685,12 +3251,13 @@ def _sweep_worker(item):
     """One trial, in a forked child. Returns rows rather than writing files."""
     index, value = item
     interp, node = _SWEEP_JOB
-    interp.env[node.name] = value
+    interp._assign(node, value)
     interp.run = None
     interp.obs = {}
     interp._metric_cache = {}
     interp.collect_buffer = []
     interp.loop_depth = 1
+    interp.quiet = True          # the parent prints what the trial printed
     lines_before = len(interp.lines)
     error = None
     try:
@@ -2705,6 +3272,20 @@ def _sweep_worker(item):
         error = str(exc)
     printed = [ln for ln in interp.lines[lines_before:]]
     return index, list(interp.collect_buffer), printed, error
+
+
+def _kind(v):
+    if isinstance(v, str):
+        return "text (%r)" % v
+    if isinstance(v, Quantity):
+        return "a vector" if v.is_vector else "a number"
+    return "a %s" % type(v).__name__
+
+
+def _reason(exc):
+    text = str(exc)
+    return {"math domain error": "outside the function's domain",
+            "math range error": "the result is too large"}.get(text, text)
 
 
 def _expr_label(node):
@@ -2749,19 +3330,66 @@ def _ensure_dir(path):
 
 
 # --- public API ------------------------------------------------------------
-def run_source(source, filename=None, out_dir=None, quiet=False):
+def parse_override(text):
+    """`a=1.2 AU` -> ("a", Quantity). The value is an IBScript expression; a
+    bare word that is not a known name is taken as a string."""
+    from .parser import Parser
+    if "=" not in text:
+        raise RuntimeError_("--set needs NAME=VALUE, e.g. --set a=1.2AU (got %r)" % text)
+    name, value = text.split("=", 1)
+    name, value = name.strip(), value.strip()
+    if not name.replace("_", "a").isalnum() or name[0].isdigit():
+        raise RuntimeError_("--set: %r is not a valid variable name" % name)
+    try:
+        p = Parser(value, "--set %s" % name)
+        expr = p.expression()
+        if p.peek().kind not in ("NEWLINE", "EOF"):
+            raise RuntimeError_("--set %s: could not read %r as one value" % (name, value))
+        return name, Interpreter(value, "--set %s" % name).eval(expr)
+    except IBScriptError:
+        if value and all(c.isalnum() or c in "_-. " for c in value):
+            return name, value
+        raise
+
+
+def run_source(source, filename=None, out_dir=None, quiet=False, overrides=None):
     program = parse(source, filename)
-    interp = Interpreter(source, filename, out_dir, quiet)
+    interp = Interpreter(source, filename, out_dir, quiet, overrides=overrides)
     interp.execute(program)
+    for name in sorted(set(interp.overrides) - interp.overrides_used):
+        interp.echo("note: --set %s was never used by the script" % name, force=True)
     return interp
 
 
-def run_file(path, out_dir=None, quiet=False):
+def run_file(path, out_dir=None, quiet=False, overrides=None):
     with open(path, "r", encoding="utf-8") as fh:
         source = fh.read()
-    return run_source(source, path, out_dir, quiet)
+    return run_source(source, path, out_dir, quiet, overrides=overrides)
 
 
 def check_source(source, filename=None):
-    """Parse only - returns the AST, raises IBScriptError on a syntax problem."""
-    return parse(source, filename)
+    """Parse only - returns the AST, raises IBScriptError on a syntax problem.
+    Files pulled in with `include` are parsed too, when they can be found."""
+    program = parse(source, filename)
+    _check_includes(program.statements, filename, [])
+    return program
+
+
+def _check_includes(statements, filename, stack):
+    base = os.path.dirname(os.path.abspath(filename)) if filename and \
+        not filename.startswith("<") else os.getcwd()
+    for stmt in statements:
+        if isinstance(stmt, A.IncludeStmt):
+            path = os.path.normpath(os.path.join(base, stmt.path))
+            if not os.path.exists(path) and os.path.exists(path + ".ibs"):
+                path += ".ibs"
+            if not os.path.exists(path) or path in stack:
+                continue                   # reported properly when it runs
+            with open(path, encoding="utf-8") as fh:
+                inner = parse(fh.read(), path)
+            _check_includes(inner.statements, path, stack + [path])
+        for child in ([b for _, b in getattr(stmt, "branches", [])] +
+                      [getattr(stmt, "otherwise", None) or [],
+                       getattr(stmt, "body", None) if isinstance(stmt, A.ForStmt) else []]):
+            if child:
+                _check_includes(child, filename, stack)

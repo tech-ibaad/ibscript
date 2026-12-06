@@ -93,6 +93,8 @@ class Trajectory:
         self.megno = None
         self.lyapunov = None
         self.notes = []
+        self.stopped_at = None       # set when an `until` condition ended the run
+        self.requested_duration = duration
 
     def __len__(self):
         return len(self.times)
@@ -158,6 +160,38 @@ class Trajectory:
         if out and out[-1] != len(self.times) - 1:
             out.append(len(self.times) - 1)
         return out
+
+
+class LiveState:
+    """The system as it stands mid-run, shaped like a one-snapshot Trajectory so
+    a stop condition can measure it with the same code as a finished run."""
+
+    def __init__(self, traj, stepper, force):
+        self._traj = traj
+        self._stepper = stepper
+        self._force = force
+        self._state = None
+        self.times = [stepper.t]
+
+    def _get(self):
+        if self._state is None:          # only pay for it if the condition asks
+            p, v = self._stepper.state()
+            self._state = ([p], [v])
+        return self._state
+
+    @property
+    def pos(self):
+        return self._get()[0]
+
+    @property
+    def vel(self):
+        return self._get()[1]
+
+    def __getattr__(self, name):
+        return getattr(self._traj, name)
+
+    def current_energy(self):
+        return self._force.energy(self.pos[0], self.vel[0])
 
 
 # --- the driver -----------------------------------------------------------
@@ -283,8 +317,15 @@ def simulate(system, duration, dt=None, integrator="leapfrog", sample_dt=None,
              softening=0.0, max_snapshots=4000, tolerance=None,
              relativity=False, potentials=(), collisions=False,
              collision_factor=1.0, use_tree=False, theta=0.5, megno=False,
-             progress=None, checkpoint=None, checkpoint_every=None, resume=False):
-    """Integrate `system` forward and return a :class:`Trajectory`."""
+             progress=None, checkpoint=None, checkpoint_every=None, resume=False,
+             stop=None, check_every=None):
+    """Integrate `system` forward and return a :class:`Trajectory`.
+
+    `stop`, if given, is called with a :class:`LiveState` after every step; when
+    it returns true the run ends there, that moment is stored as a final
+    snapshot, and `traj.stopped_at` records the time. `check_every` spaces the
+    checks out in time, for conditions too costly to test every step.
+    """
     bodies = system.bodies
     n = len(bodies)
     if n == 0:
@@ -311,6 +352,21 @@ def simulate(system, duration, dt=None, integrator="leapfrog", sample_dt=None,
             raise PhysicsError("time step (%g yr) is longer than the run (%g yr)"
                                % (dt, duration))
 
+    for b in bodies:
+        values = [b.mass] + list(b.position) + list(b.velocity)
+        if not all(math.isfinite(x) for x in values):
+            raise PhysicsError("%s has a mass, position or velocity that is infinite "
+                               "or undefined" % b.name)
+        if b.mass < 0:
+            raise PhysicsError("%s has a negative mass" % b.name)
+        if getattr(b, "j2", None) and b.mass <= 0:
+            raise PhysicsError("%s has a `j2` but no mass; oblateness needs a massive "
+                               "body" % b.name)
+        if (b.radius or 0.0) < 0 or not math.isfinite(b.radius or 0.0):
+            raise PhysicsError("%s has a negative or undefined radius" % b.name)
+    if not sum(b.mass for b in bodies) > 0:
+        raise PhysicsError("every body is massless, so there is no gravity to follow",
+                           hint="give at least one body a mass")
     if not softening:
         _check_distinct(bodies)
     start_t = 0.0
@@ -356,11 +412,33 @@ def simulate(system, duration, dt=None, integrator="leapfrog", sample_dt=None,
         p, v = stepper.state()
         p = tuple(tuple(float(c) for c in row) for row in p)
         v = tuple(tuple(float(c) for c in row) for row in v)
+        energy = force.energy(p, v)
+        if not math.isfinite(energy):
+            raise PhysicsError(
+                "the integration broke down at t = %g yr: positions or velocities "
+                "became infinite or undefined" % stepper.t,
+                hint="usually a close encounter the step cannot resolve; use a "
+                     "smaller `step`, `softening`, or `using bs tolerance 1e-12`")
         traj.times.append(stepper.t)
         traj.pos.append(p)
         traj.vel.append(v)
-        traj.energy.append(force.energy(p, v))
+        traj.energy.append(energy)
 
+    try:
+        return _integrate(traj, stepper, force, system, duration, dt, adaptive,
+                          start_t, sample, collisions, collision_factor, progress,
+                          checkpoint, checkpoint_every, key, stop, check_every,
+                          snapshot)
+    except (OverflowError, ZeroDivisionError, ValueError) as exc:
+        raise PhysicsError(
+            "the integration broke down at t = %g yr (%s)" % (stepper.t, exc),
+            hint="usually two bodies got too close for the step; use a smaller "
+                 "`step`, `softening`, or `using bs tolerance 1e-12`") from None
+
+
+def _integrate(traj, stepper, force, system, duration, dt, adaptive, start_t, sample,
+               collisions, collision_factor, progress, checkpoint, checkpoint_every,
+               key, stop, check_every, snapshot):
     t0 = _time.time()
     snapshot()
     eps = 1e-12 * max(duration, 1.0)
@@ -369,6 +447,21 @@ def simulate(system, duration, dt=None, integrator="leapfrog", sample_dt=None,
     steps = 0
     next_checkpoint = (start_t + checkpoint_every) if (checkpoint and checkpoint_every) \
         else None
+
+    next_check = start_t
+
+    def should_stop():
+        nonlocal next_check
+        if check_every:
+            if stepper.t < next_check - eps:
+                return False
+            next_check += check_every
+        if not stop(LiveState(traj, stepper, force)):
+            return False
+        traj.stopped_at = stepper.t
+        if traj.times[-1] < stepper.t:
+            snapshot()
+        return True
 
     def maybe_checkpoint():
         nonlocal next_checkpoint
@@ -397,6 +490,8 @@ def simulate(system, duration, dt=None, integrator="leapfrog", sample_dt=None,
             if stepper.t >= next_sample - eps:
                 snapshot()
                 next_sample += sample
+            if stop is not None and should_stop():
+                break
             maybe_checkpoint()
             if progress and steps % 512 == 0:
                 progress(stepper.t / duration)
@@ -415,11 +510,15 @@ def simulate(system, duration, dt=None, integrator="leapfrog", sample_dt=None,
                 _resolve(traj, stepper, force, collision_factor, dt)
             if step % every == 0 or step == nsteps:
                 snapshot()
+            if stop is not None and should_stop():
+                break
             maybe_checkpoint()
             if progress and step % 4096 == 0:
                 progress(step / nsteps)
 
     traj.steps = steps
+    if traj.stopped_at is not None:
+        traj.duration = traj.stopped_at
     closest = getattr(stepper, "closest_hill", float("inf"))
     if closest < 3.0:
         traj.notes.append(

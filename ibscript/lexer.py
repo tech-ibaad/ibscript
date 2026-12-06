@@ -15,9 +15,9 @@ OP = "OP"
 NEWLINE = "NEWLINE"
 EOF = "EOF"
 
-_OPS = ("**", "<=", ">=", "==", "!=", "->",
+_OPS = ("**", "<=", ">=", "==", "!=", "->", "&&", "||",
         "{", "}", "(", ")", "[", "]", ",", ":", ";", "=", "+", "-", "*", "/", "^",
-        ".", "<", ">", "%")
+        ".", "<", ">", "%", "!")
 
 
 class Token:
@@ -163,6 +163,9 @@ def tokenize(source, filename=None):
                 val = float(text)
             except ValueError:
                 err("malformed number %r" % text)
+            if val in (float("inf"), float("-inf")):
+                err("the number %s is too large to represent" % text,
+                    hint="the largest is about 1.8e308")
             toks.append(Token(NUMBER, text, val, start_line, start_col))
             col += j - i
             i = j

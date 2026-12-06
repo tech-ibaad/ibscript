@@ -27,6 +27,11 @@ uses them as initial conditions. Replies are cached in `~/.cache/ibscript`
 runs offline. If JPL cannot be reached and nothing is cached, IBScript says so
 and falls back to the mean elements rather than failing.
 
+Set `IBSCRIPT_OFFLINE=1` to forbid the network entirely, for CI or a machine
+without access: cached replies are still used, Horizons falls back to the mean
+elements as above, and `from archive` stops with a message naming the missing
+system instead of waiting on a timeout.
+
 Integrating the real 2026-01-01 vectors forward and reading the osculating
 elements back out gives a = 0.38709, 0.72331, 1.00050, 1.52362, 5.2035, 9.5242,
 19.2249, 30.0084 AU for Mercury to Neptune — the real values.

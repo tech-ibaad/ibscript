@@ -1,0 +1,66 @@
+# Changelog
+
+All notable changes to IBScript. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
+[Semantic Versioning](https://semver.org/): a script that runs under 1.x keeps
+running under every later 1.x.
+
+## [Unreleased]
+
+### Added
+- `simulate ... until COND` (also `stop when COND`): end a run the moment a
+  condition holds, checked after every step; `checking every DT` to test it
+  less often. `stopped()` and `stop_time()` report what happened.
+- Functions that read the current state, inside `until` or after a run:
+  `time`, `separation`, `distance`, `speed`, `eccentricity`, `semimajor`,
+  `inclination`, `bound`, `unbound`, `energy_error`, `collisions`.
+- `fn name(params) = expression` for user-defined functions, and a lazy
+  `if(cond, a, b)` that makes recursion possible.
+- `if / else if / else` blocks; `and`, `or`, `not` (also `&&`, `||`, `!`).
+- `include "file.ibs"` (also `import`, `use`), checked by `ibs check` too.
+- Grid sweeps: `for a = ..., e = ... parallel N { }` runs every combination as
+  one sweep.
+- `plot heatmap` draws a collected CSV as a colour map with a colour bar and
+  per-cell tooltips.
+- Parabolic orbits (`e 1` with `q`), `q` for hyperbolic orbits, and the
+  `since_periapsis` element for setting up flybys.
+- The observer's `distance` is now used: `observe astrometry`,
+  `observe separation of Planet` (direct-imaging separation in mas),
+  `plot astrometry`, `angular()`, and the angular scale in `report observer`.
+- `ibs run --set NAME=VALUE` overrides a `let` from the command line.
+- `ibs --debug` shows Python's traceback when IBScript itself fails.
+- `ibs examples --copy DIR` copies the bundled examples somewhere writable.
+- `IBSCRIPT_OFFLINE=1` now forbids the network in every data fetcher.
+- Body names may be written without quotes in measurement functions:
+  `max_e(Inner)`.
+- `plot`, `record`, `observe`, `report`, `animate`, `view` and `collect` may
+  continue onto the next line when it begins with one of their clause words.
+- Example `20_instability_map.ibs`.
+
+### Changed
+- Errors that used to escape as Python tracebacks are now IBScript errors
+  with a line number: maths outside a function's domain (`sqrt(-1)`,
+  `log(0)`), text used as a number, ordering vectors, results that overflow to
+  infinity, numbers too large to write, unit powers out of range, deeply
+  nested brackets, unwritable output paths, orbital elements of a body with
+  nothing to orbit, closed orbits with a non-positive `a`, massless systems,
+  negative masses or radii, a `j2` on a massless body, and numerical
+  breakdown during an integration.
+- An integration whose state becomes infinite or NaN stops with a physics
+  error at that time instead of writing NaN into the output.
+- Anything else that goes wrong inside IBScript prints a one-line "internal
+  error while running line N" report and exits with status 70.
+- A failed sweep trial now writes its row for `collect` statements inside
+  `if` blocks too, with `survived()` as 0.
+- User functions may recurse at most 100 deep.
+
+### Fixed
+- Parallel sweeps printed every `print` line twice.
+- A close encounter under `whfast` could crash with `OverflowError` instead
+  of the usual advice to switch integrators.
+- A `collect` outside a sweep never closed its file.
+- `pip install` did not include the examples, so `ibs examples` found none.
+
+## [1.0.0]
+
+First release.

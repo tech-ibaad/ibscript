@@ -87,8 +87,13 @@ def fetch(command, epoch, centre=SUN_CENTRE, timeout=45, offline=False):
                     d.get("jd"), True)
         except Exception:
             pass
-    if offline:
-        raise RuntimeError_("no cached Horizons data for %s at %s" % (command, epoch))
+    if offline or os.environ.get("IBSCRIPT_OFFLINE"):
+        raise RuntimeError_("no cached Horizons data for %s at %s, and the network "
+                            "is off (IBSCRIPT_OFFLINE is set)" % (command, epoch)
+                            if not offline else
+                            "no cached Horizons data for %s at %s" % (command, epoch),
+                            hint="unset IBSCRIPT_OFFLINE to fetch it once; it is "
+                                 "cached after that")
 
     stop = epoch + " 01:00" if len(epoch) <= 10 else epoch
     query = [

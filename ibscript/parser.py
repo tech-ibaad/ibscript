@@ -24,7 +24,25 @@ SIM_CLAUSES = {
     "snapshots", "softening", "soften", "tolerance", "tol", "accuracy", "theta",
     "opening", "collisions", "merging", "merge", "tree", "barnes_hut", "octree",
     "relativity", "relativistic", "gr", "checkpoint", "checkpointing", "every",
-    "resume", "continue", "restart",
+    "resume", "continue", "restart", "until", "stop", "checking", "check",
+}
+
+# words that start a statement; a line beginning with one of these is never a
+# continuation of the line before
+STATEMENT_WORDS = {
+    "let", "set", "define", "system", "star", "planet", "world", "population",
+    "cluster", "observer", "simulate", "run", "record", "save", "plot", "animate",
+    "report", "show", "view", "observe", "print", "say", "for", "scan", "sweep",
+    "collect", "row", "if", "else", "elif", "otherwise", "fn", "function", "def",
+    "include", "import", "use",
+}
+
+# clauses that may carry a plot/animate/view/report/observe onto the next line
+OUTPUT_CLAUSES = {
+    "of", "into", "to", "from", "around", "across", "title", "projection", "style",
+    "using", "with", "frames", "fps", "trail", "width", "height", "limit", "samples",
+    "resolution", "seed", "scale", "azimuth", "elevation", "zoom", "at", "until",
+    "over", "after", "step", "bins", "log", "loop", "equal", "grid",
 }
 
 INTEGRATORS = {"euler", "leapfrog", "verlet", "kdk", "yoshida", "yoshida4", "rk4",
@@ -48,6 +66,7 @@ PLOT_KINDS = {
     "planet": "planet", "world": "planet", "globe": "planet",
     "atmosphere": "atmosphere", "profile": "interior",
     "rotation": "rotation", "power": "periodogram",
+    "heatmap": "heatmap", "map": "heatmap", "astrometry": "astrometry", "wobble": "astrometry",
 }
 
 TWO_WORD = {
@@ -77,6 +96,7 @@ class Parser:
         self.filename = filename
         self.toks = tokenize(source, filename)
         self.i = 0
+        self.no_and = False        # inside `between X and Y`, `and` is not logical
 
     # -- token helpers -------------------------------------------------
     def peek(self, k=0):
@@ -125,6 +145,24 @@ class Parser:
         t = self.peek(k)
         return t.text.lower() if t.kind == IDENT else None
 
+    def continues(self, words):
+        """A statement may wrap onto the next line when that line begins with
+        one of its own clause words. If it does, step over the line break."""
+        if self.peek().kind != NEWLINE:
+            return False
+        k = 0
+        while self.peek(k).kind == NEWLINE:
+            k += 1
+        nxt = self.peek(k)
+        if nxt.kind != IDENT:
+            return False
+        w = nxt.text.lower()
+        if w not in words or w in STATEMENT_WORDS:
+            return False
+        for _ in range(k):
+            self.next()
+        return True
+
     def eat_word(self, *words):
         if self.word() in words:
             return self.next()
@@ -163,13 +201,18 @@ class Parser:
             "print": self.print_stmt, "say": self.print_stmt,
             "for": self.for_stmt, "scan": self.for_stmt, "sweep": self.for_stmt,
             "collect": self.collect_stmt, "row": self.collect_stmt,
+            "if": self.if_stmt,
+            "fn": self.function_def, "function": self.function_def,
+            "def": self.function_def,
+            "include": self.include_stmt, "import": self.include_stmt,
+            "use": self.include_stmt,
         }
         fn = table.get(w)
         if fn is None:
             self.error("unknown statement %r" % t.text,
-                       hint="statements are: let, system, planet, star, population, observer, "
-                            "simulate, record, observe, plot, animate, view, "
-                            "report, print, for, collect")
+                       hint="statements are: let, fn, include, system, planet, star, "
+                            "population, observer, simulate, record, observe, plot, "
+                            "animate, view, report, print, if, for, collect")
         return fn()
 
     # -- blocks --------------------------------------------------------
@@ -397,10 +440,13 @@ class Parser:
             "true_anomaly": "true_anomaly", "nu": "true_anomaly",
             "period": "period", "p": "period", "phase": "phase", "epoch": "epoch",
             "periapsis_distance": "q", "q": "q", "apo": "apo", "apoapsis": "apo", "apoapsis_distance": "apo",
+            "since_periapsis": "since_periapsis", "since_peri": "since_periapsis",
+            "time_from_periapsis": "since_periapsis", "tp": "since_periapsis",
         }
         if key not in aliases:
             self.error("unknown orbital element %r" % t.text, t,
-                       hint="use a, e, i, node, periapsis, anomaly, period, phase, q")
+                       hint="use a, e, i, node, periapsis, anomaly, true_anomaly, "
+                            "period, phase, q, apo, since_periapsis")
         if self.peek().is_op("=") or self.peek().is_op(":"):
             self.next()
         return A.Prop(line=t.line, col=t.col, key=aliases[key], value=self.expression())
@@ -552,7 +598,11 @@ class Parser:
             which = self.expect_ident("an IMF name (salpeter, kroupa, chabrier, flat)")
             extra = {"name": which.text.lower()}
             if self.eat_word("between", "from"):
-                extra["min"] = self.expression()
+                self.no_and = True
+                try:
+                    extra["min"] = self.expression()
+                finally:
+                    self.no_and = False
                 if not (self.eat_word("and", "to")):
                     self.error("expected 'and' between the IMF mass limits")
                 extra["max"] = self.expression()
@@ -658,6 +708,18 @@ class Parser:
             elif w in ("resume", "continue", "restart"):
                 self.next()
                 node.options["resume"] = True
+            elif w in ("checking", "check"):
+                self.next()
+                self.eat_word("every")
+                node.options["check_every"] = self.expression()
+            elif w in ("until", "stop"):
+                tok = self.next()
+                if w == "stop" and not self.eat_word("when", "if"):
+                    self.error("expected `stop when <condition>`")
+                if node.until is not None:
+                    self.error("a simulate statement takes one stop condition; "
+                               "join them with `or`", tok)
+                node.until = self.expression()
             else:
                 break
         return node
@@ -670,8 +732,10 @@ class Parser:
             self.next()
             self.skip_newlines()
             node.targets.append(self.target())
+        self.continues({"every", "sampled", "into", "to", "as"})
         if self.eat_word("every", "sampled"):
             node.every = self.expression()
+        self.continues({"into", "to", "as"})
         if not self.eat_word("into", "to", "as"):
             self.error("expected 'into \"file.csv\"' at the end of a record statement")
         node.path = self.expect_string("an output file name").value
@@ -717,6 +781,7 @@ class Parser:
         path = None
         around = None
         while True:
+            self.continues(OUTPUT_CLAUSES)
             w = self.word()
             if w is None:
                 break
@@ -765,11 +830,43 @@ class Parser:
         t = self.next()
         kind, ktok = self.kind_words(PLOT_KINDS)
         node = A.PlotStmt(line=t.line, col=t.col, kind=kind)
+        if kind == "heatmap":
+            return self.heatmap_clauses(node, ktok)
         pre = self.name_list() if (self.word() and self.word() not in CLAUSE_WORDS) else []
         subjects, path, _ = self.clauses(node.options, {"of", "into", "from"})
         node.subjects = subjects or pre
         if not path:
             self.error("expected 'into \"file.svg\"' in a plot statement", ktok)
+        node.path = path
+        return node
+
+    def heatmap_clauses(self, node, ktok):
+        """plot heatmap [of "sweep.csv"] [x COL] [y COL] [value COL] into "map.svg"."""
+        def column():
+            tok = self.next()
+            if tok.kind not in (IDENT, STRING):
+                self.error("expected a column name from the CSV", tok)
+            return tok.value if tok.kind == STRING else tok.text
+        while True:
+            self.continues(OUTPUT_CLAUSES | {"x", "y", "value", "values", "z", "color",
+                                             "colour", "showing"})
+            w = self.word()
+            if w in ("of", "from") and self.peek(1).kind == STRING:
+                self.next()
+                node.options["source"] = self.next().value
+            elif self.peek().kind == STRING and "source" not in node.options:
+                node.options["source"] = self.next().value
+            elif w in ("x", "y"):
+                self.next()
+                node.options[w] = column()
+            elif w in ("value", "values", "z", "color", "colour", "showing"):
+                self.next()
+                node.options["value"] = column()
+            else:
+                break
+        _, path, _ = self.clauses(node.options, {"into"})
+        if not path:
+            self.error("expected 'into \"map.svg\"' in a plot statement", ktok)
         node.path = path
         return node
 
@@ -812,7 +909,8 @@ class Parser:
         t = self.next()
         kind, _ = self.kind_words({"rv": "rv", "transits": "transits", "transit": "transits",
                                   "lightcurve": "lightcurve", "sky": "sky",
-                                  "separation": "separation", "separations": "separation"})
+                                  "separation": "separation", "separations": "separation",
+                                  "astrometry": "astrometry", "wobble": "astrometry"})
         node = A.ObserveStmt(line=t.line, col=t.col, kind=kind)
         pre = self.name_list() if (self.word() and self.word() not in CLAUSE_WORDS) else []
         subjects, path, around = self.clauses(node.options, {"of", "into", "from"})
@@ -823,6 +921,24 @@ class Parser:
 
     def for_stmt(self):
         t = self.next()
+        node = self.for_spec(t)
+        while self.peek().is_op(","):
+            self.next()
+            self.skip_newlines()
+            node.more.append(self.for_spec(self.peek()))
+        if self.eat_word("parallel", "across", "workers"):
+            node.parallel = self.expression()
+        self.skip_newlines()
+        node.body = self.block(self.statement)
+        return node
+
+    def _starts_loop_var(self):
+        """After a comma: `name =` or `name in` begins another grid variable."""
+        return (self.peek().kind == IDENT and
+                (self.peek(1).is_op("=") or
+                 (self.peek(1).kind == IDENT and self.peek(1).text.lower() in ("in", "over"))))
+
+    def for_spec(self, t):
         name = self.expect_ident("a variable name")
         node = A.ForStmt(line=t.line, col=t.col, name=name.text)
         if self.peek().is_op("="):
@@ -841,15 +957,73 @@ class Parser:
         elif self.eat_word("in", "over"):
             node.values.append(self.expression())
             while self.peek().is_op(","):
+                save = self.i
                 self.next()
+                self.skip_newlines()
+                if self._starts_loop_var():
+                    self.i = save          # the comma belongs to the grid
+                    break
                 node.values.append(self.expression())
         else:
             self.error("expected `=` or `in` after the loop variable")
-        if self.eat_word("parallel", "across", "workers"):
-            node.parallel = self.expression()
-        self.skip_newlines()
-        node.body = self.block(self.statement)
         return node
+
+    def if_stmt(self):
+        t = self.next()
+        node = A.IfStmt(line=t.line, col=t.col)
+        cond = self.expression()
+        self.skip_newlines()
+        node.branches.append((cond, self.block(self.statement)))
+        while True:
+            k = 0
+            while self.peek(k).kind == NEWLINE or self.peek(k).is_op(";"):
+                k += 1
+            if not (self.peek(k).kind == IDENT and
+                    self.peek(k).text.lower() in ("else", "elif", "otherwise")):
+                break
+            for _ in range(k):
+                self.next()
+            w = self.next().text.lower()
+            if w == "elif" or self.eat_word("if"):
+                cond = self.expression()
+                self.skip_newlines()
+                node.branches.append((cond, self.block(self.statement)))
+                continue
+            self.skip_newlines()
+            node.otherwise = self.block(self.statement)
+            break
+        return node
+
+    def function_def(self):
+        t = self.next()
+        name = self.expect_ident("a function name")
+        self.expect_op("(")
+        params = []
+        self.skip_newlines()
+        if not self.peek().is_op(")"):
+            params.append(self.expect_ident("a parameter name").text)
+            while self.peek().is_op(","):
+                self.next()
+                self.skip_newlines()
+                params.append(self.expect_ident("a parameter name").text)
+        self.skip_newlines()
+        self.expect_op(")")
+        if len(set(params)) != len(params):
+            self.error("a parameter name is repeated in %s()" % name.text, name)
+        if not (self.peek().is_op("=") or self.eat_word("is")):
+            self.error("expected `=` and an expression: fn %s(%s) = ..."
+                       % (name.text, ", ".join(params)))
+        if self.peek().is_op("="):
+            self.next()
+        self.skip_newlines()
+        body = self.expression()
+        return A.FunctionDef(line=t.line, col=t.col, name=name.text.lower(),
+                             params=params, body=body)
+
+    def include_stmt(self):
+        t = self.next()
+        tok = self.expect_string("a quoted file name, e.g. include \"common.ibs\"")
+        return A.IncludeStmt(line=t.line, col=t.col, path=tok.value)
 
     def collect_stmt(self):
         t = self.next()
@@ -865,6 +1039,7 @@ class Parser:
                 self.skip_newlines()
                 continue
             break
+        self.continues({"into", "to"})
         if not self.eat_word("into", "to"):
             self.error("expected 'into \"file.csv\"' at the end of a collect statement")
         node.path = self.expect_string("an output file name").value
@@ -895,6 +1070,31 @@ class Parser:
 
     # -- expressions ---------------------------------------------------
     def expression(self):
+        return self.logic_or()
+
+    def logic_or(self):
+        left = self.logic_and()
+        while self.word() == "or" or self.peek().is_op("||"):
+            op = self.next()
+            right = self.logic_and()
+            left = A.Logical(line=op.line, col=op.col, op="or", left=left, right=right)
+        return left
+
+    def logic_and(self):
+        left = self.logic_not()
+        while (self.word() == "and" and not self.no_and) or self.peek().is_op("&&"):
+            op = self.next()
+            right = self.logic_not()
+            left = A.Logical(line=op.line, col=op.col, op="and", left=left, right=right)
+        return left
+
+    def logic_not(self):
+        t = self.peek()
+        nxt = self.peek(1)
+        if (t.is_word("not") and nxt.kind in (IDENT, NUMBER, STRING) or
+                t.is_word("not") and nxt.is_op("(", "-", "+")) or t.is_op("!"):
+            self.next()
+            return A.Logical(line=t.line, col=t.col, op="not", left=self.logic_not())
         return self.comparison()
 
     def comparison(self):
@@ -1011,10 +1211,23 @@ class Parser:
     def _unit_power(self, factor, dims):
         if self.peek().is_op("^", "**") and self.peek(1).kind == NUMBER:
             self.next()
-            n = self.next().value
-            return factor ** n, pow_dims(dims, n)
+            tok = self.next()
+            n = tok.value
+            try:
+                f = factor ** n
+            except OverflowError:
+                f = float("inf")
+            if not (0.0 < f < float("inf")) or abs(n) > 12:
+                self.error("a unit raised to the power %s is out of range" % tok.text, tok,
+                           hint="unit powers are small numbers, as in m/s^2 or AU^3")
+            return f, pow_dims(dims, n)
         return factor, dims
 
 
 def parse(source, filename=None):
-    return Parser(source, filename).parse()
+    try:
+        return Parser(source, filename).parse()
+    except RecursionError:
+        raise ParseError("this script is nested too deeply to read: simplify the "
+                         "brackets or blocks", source=source,
+                         filename=filename) from None

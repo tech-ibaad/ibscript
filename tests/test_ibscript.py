@@ -2036,5 +2036,526 @@ class TestExamples(unittest.TestCase):
                 ibscript.check_source(fh.read(), f)
 
 
+PAIR = """
+system "pair" {
+  body Star  { mass 1 Msun }
+  body Inner { mass 1e-3 Msun; orbit Star { a 1.0 AU; e 0.02 } }
+  body Outer { mass 1e-3 Msun; orbit Star { a %s; e 0.02; anomaly 40 deg } }
+}
+"""
+
+
+class TestControlFlow(unittest.TestCase):
+    def test_if_else_chain(self):
+        i = run('let x = 3\n'
+                'if x < 0 { let r = 1 }\n'
+                'else if x == 3 { let r = 2 }\n'
+                'else { let r = 3 }')
+        self.assertEqual(i.env["r"].value, 2.0)
+        i = run('let x = 9\nif x < 0 { let r = 1 } else { let r = 3 }')
+        self.assertEqual(i.env["r"].value, 3.0)
+
+    def test_logic_short_circuits(self):
+        # the right-hand side would fail: no simulation has run
+        i = run('let a = 0 and drift() > 1\nlet b = 1 or drift() > 1\n'
+                'let c = not (1 > 2)\nlet d = 1 && 0 || 1')
+        self.assertEqual([i.env[k].value for k in "abcd"], [0.0, 1.0, 1.0, 1.0])
+
+    def test_between_and_is_not_logical(self):
+        i = run('population P { count 50; imf kroupa between 0.2 Msun and 10 Msun; seed 1 }')
+        self.assertIn("p", i.populations)
+
+    def test_user_functions(self):
+        i = run('fn hill(a, m, M) = a * (m / (3 * M))^(1/3)\n'
+                'fn fact(n) = if(n <= 1, 1, n * fact(n - 1))\n'
+                'let h = hill(1 AU, 1e-3 Msun, 1 Msun)\nlet f = fact(6)')
+        self.assertAlmostEqual(i.env["h"].to("AU"), (1e-3 / 3) ** (1 / 3), places=12)
+        self.assertEqual(i.env["f"].value, 720.0)
+
+    def test_function_parameters_do_not_leak(self):
+        i = run('let x = 5\nfn f(x) = x * 2\nlet y = f(1)')
+        self.assertEqual((i.env["x"].value, i.env["y"].value), (5.0, 2.0))
+
+    def test_runaway_recursion_is_an_error(self):
+        with self.assertRaises(IBScriptError) as ctx:
+            run('fn f(n) = f(n + 1)\nlet y = f(1)')
+        self.assertIn("100", ctx.exception.message)
+
+    def test_wrong_arity(self):
+        with self.assertRaises(IBScriptError):
+            run('fn f(a, b) = a + b\nlet y = f(1)')
+
+    def test_include(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "lib.ibs"), "w") as fh:
+                fh.write('fn double(x) = 2 * x\nlet base = 21\n')
+            main = os.path.join(d, "main.ibs")
+            with open(main, "w") as fh:
+                fh.write('include "lib.ibs"\nlet y = double(base)\n')
+            i = ibscript.run_file(main, quiet=True)
+            self.assertEqual(i.env["y"].value, 42.0)
+
+    def test_include_cycle_and_missing(self):
+        with tempfile.TemporaryDirectory() as d:
+            a, b = os.path.join(d, "a.ibs"), os.path.join(d, "b.ibs")
+            with open(a, "w") as fh:
+                fh.write('include "b.ibs"\n')
+            with open(b, "w") as fh:
+                fh.write('include "a.ibs"\n')
+            with self.assertRaises(IBScriptError) as ctx:
+                ibscript.run_file(a, quiet=True)
+            self.assertIn("includes itself", ctx.exception.message)
+            with open(a, "w") as fh:
+                fh.write('include "nope.ibs"\n')
+            with self.assertRaises(IBScriptError):
+                ibscript.run_file(a, quiet=True)
+
+    def test_errors_in_included_files_name_that_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "lib.ibs"), "w") as fh:
+                fh.write('let ok = 1\nlet bad = nonesuch\n')
+            main = os.path.join(d, "main.ibs")
+            with open(main, "w") as fh:
+                fh.write('include "lib.ibs"\n')
+            with self.assertRaises(IBScriptError) as ctx:
+                ibscript.run_file(main, quiet=True)
+            self.assertTrue(ctx.exception.filename.endswith("lib.ibs"))
+            self.assertEqual(ctx.exception.line, 2)
+
+
+class TestStopConditions(unittest.TestCase):
+    def test_until_stops_at_the_encounter(self):
+        i = run(PAIR % "1.15 AU" +
+                'simulate 3000 yr step 1 day using hybrid until separation(Inner, Outer) < 0.05 AU')
+        traj = i.run
+        self.assertIsNotNone(traj.stopped_at)
+        self.assertLess(traj.stopped_at, 3000)
+        self.assertAlmostEqual(traj.times[-1], traj.stopped_at)
+        # stopped on the first step that crossed the line
+        k = traj.body_index("Inner"), traj.body_index("Outer")
+        p = traj.pos[-1]
+        self.assertLess(math.dist(p[k[0]], p[k[1]]), 0.05)
+        self.assertEqual(run_value(i, "stopped()"), 1.0)
+        self.assertAlmostEqual(run_value(i, "stop_time()"), traj.stopped_at)
+
+    def test_until_never_true_runs_to_the_end(self):
+        i = run(PAIR % "2 AU" + 'simulate 20 yr step 2 day using whfast '
+                'until unbound(Outer) or energy_error() > 0.1')
+        self.assertIsNone(i.run.stopped_at)
+        self.assertAlmostEqual(run_value(i, "stop_time()"), 20.0)
+        self.assertEqual(run_value(i, "stopped()"), 0.0)
+
+    def test_stop_when_and_time(self):
+        i = run(PAIR % "2 AU" + 'simulate 20 yr step 1 day\n  stop when time() >= 5 yr')
+        self.assertAlmostEqual(i.run.stopped_at, 5.0, delta=1.5 / 365.25)
+
+    def test_checking_every(self):
+        i = run(PAIR % "2 AU" + 'simulate 20 yr step 1 day stop when time() > 5 yr '
+                'checking every 2 yr')
+        self.assertAlmostEqual(i.run.stopped_at, 6.0, delta=2 / 365.25)
+
+    def test_state_functions_after_a_run(self):
+        i = run(PAIR % "2 AU" + 'simulate 1 yr step 1 day using whfast')
+        self.assertAlmostEqual(run_value(i, "semimajor(Inner)"), 1.0, delta=0.01)
+        self.assertAlmostEqual(run_value(i, 'eccentricity("Inner")'), 0.02, delta=0.01)
+        self.assertEqual(run_value(i, "bound(Outer)"), 1.0)
+        self.assertGreater(run_value(i, "distance(Outer)"), 1.5)
+        self.assertAlmostEqual(run_value(i, "speed(Inner)"), 2 * math.pi, delta=0.2)
+        self.assertEqual(run_value(i, "time()"), i.run.times[-1])
+
+    def test_a_variable_wins_over_a_body_name(self):
+        i = run(PAIR % "2 AU" + 'simulate 1 yr step 1 day\nlet Inner = "Outer"\n'
+                'let d = distance(Inner)')
+        self.assertGreater(i.env["d"].to("AU"), 1.5)
+
+    def test_failed_trial_takes_the_else_branch(self):
+        with tempfile.TemporaryDirectory() as d:
+            run('for a = 1.02 AU to 2 AU in 3 steps {\n'
+                'system "t" { body Star { mass 1 Msun }\n'
+                '  body Inner { mass 1e-3 Msun; orbit Star { a 1.0 AU } }\n'
+                '  body Outer { mass 1e-3 Msun; orbit Star { a a } } }\n'
+                'simulate 50 yr step 5 day using whfast\n'
+                'if survived() { collect a, max_e(Inner) into "ok.csv" }\n'
+                'else { collect a, survived() into "lost.csv" }\n}', out_dir=d)
+            with open(os.path.join(d, "lost.csv")) as fh:
+                lost = list(csv_reader(fh))
+            with open(os.path.join(d, "ok.csv")) as fh:
+                ok = list(csv_reader(fh))
+        self.assertEqual(lost[1:], [["1.02", "0"]])       # WHFast cannot survive this
+        self.assertEqual(len(ok), 3)
+
+    def test_stop_time_sweep_marks_the_unstable_corner(self):
+        with tempfile.TemporaryDirectory() as d:
+            run('for a = 1.1 AU to 2 AU in 3 steps {\n' + PAIR % "a" +
+                'simulate 200 yr step 1 day using hybrid until separation(Inner, Outer) < 0.05 AU\n'
+                'collect a, stop_time(), stopped() into "t.csv"\n}', out_dir=d)
+            with open(os.path.join(d, "t.csv")) as fh:
+                rows = list(csv_reader(fh))[1:]
+        self.assertEqual(float(rows[0][2]), 1.0)          # 1.1 AU: inside 2*sqrt(3) Hill
+        self.assertEqual(float(rows[-1][2]), 0.0)         # 2 AU: stable
+        self.assertEqual(float(rows[-1][1]), 200.0)
+
+
+class TestLineContinuation(unittest.TestCase):
+    SYS = ('system "two" {\n  body Sun { mass 1 Msun }\n'
+           '  body Earth { mass 3e-6 Msun; orbit Sun { a 1 AU } }\n}\n'
+           'simulate 2 yr step 1 day\n')
+
+    def test_output_statements_wrap(self):
+        prog = ibscript.check_source(
+            self.SYS + 'record Earth.position\n  every 0.1 yr\n  into "e.csv"\n'
+            'plot orbits\n  title "t"\n\n  into "o.svg"\n'
+            'observe radial velocity of Sun\n  into "rv.csv"\n'
+            'collect drift()\n  into "d.csv"\n'
+            'plot heatmap\n  x a\n  into "m.svg"\n')
+        self.assertEqual(len(prog.statements), 7)
+        self.assertEqual(prog.statements[3].options["title"], "t")
+        self.assertEqual(prog.statements[3].path, "o.svg")
+        self.assertEqual(prog.statements[6].options["x"], "a")
+
+    def test_a_statement_word_is_never_a_continuation(self):
+        prog = ibscript.check_source(self.SYS + 'report energy\nplot orbits into "o.svg"')
+        self.assertEqual(len(prog.statements), 4)
+
+
+class TestGridSweeps(unittest.TestCase):
+    SRC = ('for a = 1 to 3 in 3 steps, b in 10, 20 {\n'
+           '  collect a, b, a * b as "ab" into "g.csv"\n}\n')
+
+    def _rows(self, src):
+        with tempfile.TemporaryDirectory() as d:
+            i = run(src, out_dir=d)
+            with open(os.path.join(d, "g.csv")) as fh:
+                return i, list(csv_reader(fh))
+
+    def test_grid_is_the_full_product(self):
+        i, rows = self._rows(self.SRC)
+        self.assertEqual(rows[0], ["a", "b", "ab"])
+        self.assertEqual([r[:2] for r in rows[1:]],
+                         [["1", "10"], ["1", "20"], ["2", "10"], ["2", "20"],
+                          ["3", "10"], ["3", "20"]])
+        self.assertNotIn("a", i.env)                       # loop variables restored
+
+    def test_parallel_grid_matches_serial(self):
+        _, serial = self._rows(self.SRC)
+        _, par = self._rows(self.SRC.replace("{", "parallel 3 {", 1))
+        self.assertEqual(serial, par)
+
+    def test_parallel_prints_once(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "p.ibs")
+            with open(path, "w") as fh:
+                fh.write('for k = 1 to 6 in 6 steps parallel 3 {\n  print "trial", k\n}\n')
+            here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            out = subprocess.run([sys.executable, "-m", "ibscript.cli", "run", path],
+                                 cwd=here, capture_output=True, text=True).stdout
+        self.assertEqual(sum(1 for ln in out.splitlines() if ln.startswith("trial")), 6)
+
+    def test_value_list_then_range(self):
+        _, rows = self._rows('for b in 10, 20, a = 1 to 2 step 1 {\n'
+                             '  collect a, b into "g.csv"\n}\n')
+        self.assertEqual(len(rows), 5)
+
+    def test_heatmap(self):
+        with tempfile.TemporaryDirectory() as d:
+            run(self.SRC + 'plot heatmap x a y b value ab into "m.svg"\n'
+                'plot heatmap of "g.csv" log into "m2.svg"', out_dir=d)
+            with open(os.path.join(d, "m.svg")) as fh:
+                svg = fh.read()
+            self.assertEqual(svg.count("<title>"), 6)
+            self.assertIn("linearGradient", svg)
+            self.assertTrue(os.path.exists(os.path.join(d, "m2.svg")))
+
+    def test_heatmap_unknown_column(self):
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(IBScriptError) as ctx:
+                run(self.SRC + 'plot heatmap value nope into "m.svg"', out_dir=d)
+            self.assertIn("has no column", ctx.exception.message)
+
+
+class TestCommandLineOverrides(unittest.TestCase):
+    def test_set_overrides_let(self):
+        from ibscript.interpreter import parse_override
+        ov = dict([parse_override("a=2.5 AU"), parse_override("tag=hello")])
+        i = run('let a = 1 AU\nlet tag = 3\nlet b = a * 2', overrides=ov)
+        self.assertAlmostEqual(i.env["b"].to("AU"), 5.0)
+        self.assertEqual(i.env["tag"], "hello")
+
+    def test_bad_override(self):
+        from ibscript.interpreter import parse_override
+        with self.assertRaises(IBScriptError):
+            parse_override("no_equals_sign")
+        with self.assertRaises(IBScriptError):
+            parse_override("a=(1 AU")
+
+    def test_cli(self):
+        from ibscript import cli
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "m.ibs")
+            with open(path, "w") as fh:
+                fh.write('let n = 1\ncollect n into "o.csv"\n')
+            self.assertEqual(cli.main(["run", path, "-q", "--set", "n=7"]), 0)
+            with open(os.path.join(d, "o.csv")) as fh:
+                self.assertEqual(fh.read().split()[1], "7")
+
+
+class TestUnboundOrbits(unittest.TestCase):
+    MU = 4 * math.pi ** 2
+
+    def test_parabola(self):
+        r, v = kepler.elements_to_state(self.MU, e=1.0, q=0.5, true_anomaly=math.radians(60))
+        energy = 0.5 * sum(c * c for c in v) - self.MU / math.sqrt(sum(c * c for c in r))
+        self.assertAlmostEqual(energy, 0.0, places=10)
+        el = kepler.state_to_elements(self.MU, r, v)
+        self.assertAlmostEqual(el["q"], 0.5, places=10)
+
+    def test_barker_matches_propagation(self):
+        t = 0.3
+        r1, _ = kepler.elements_to_state(self.MU, e=1.0, q=0.5, since_periapsis=t)
+        nu = kepler.parabolic_true_anomaly(math.sqrt(self.MU / (2 * 0.5 ** 3)) * t)
+        r2, _ = kepler.elements_to_state(self.MU, e=1.0, q=0.5, true_anomaly=nu)
+        for a, b in zip(r1, r2):
+            self.assertAlmostEqual(a, b, places=12)
+
+    def test_since_periapsis_matches_mean_anomaly(self):
+        r1, _ = kepler.elements_to_state(self.MU, a=1.0, e=0.3, since_periapsis=0.25)
+        r2, _ = kepler.elements_to_state(self.MU, a=1.0, e=0.3, anomaly=math.pi / 2)
+        for a, b in zip(r1, r2):
+            self.assertAlmostEqual(a, b, places=12)
+
+    def test_hyperbola_from_q(self):
+        r, v = kepler.elements_to_state(self.MU, e=1.5, q=1.0)
+        self.assertAlmostEqual(kepler.state_to_elements(self.MU, r, v)["q"], 1.0, places=12)
+
+    def test_parabola_needs_q(self):
+        with self.assertRaises(IBScriptError):
+            kepler.elements_to_state(self.MU, a=1.0, e=1.0)
+
+    def test_comet_flyby_in_a_script(self):
+        i = run('system "flyby" {\n  body Sun { mass 1 Msun }\n'
+                '  body Comet { mass 0; orbit Sun { e 1; q 0.3 AU; since_periapsis -60 day } }\n}\n'
+                'simulate 120 day step 0.05 day using bs\n'
+                'let q = min_separation(Sun, Comet)')
+        self.assertAlmostEqual(i.env["q"].to("AU"), 0.3, delta=2e-4)
+
+    def test_kepler_overflow_is_a_physics_error(self):
+        from ibscript.errors import PhysicsError
+        with self.assertRaises(PhysicsError):
+            kepler.kepler_step(self.MU, (1e-9, 0, 0), (1e9, 0, 0), -1e6)
+
+
+class TestObserverDistance(unittest.TestCase):
+    SRC = ('system "SJ" {\n  body Sun { mass 1 Msun }\n'
+           '  body Jupiter { mass 1 Mjup; orbit Sun { a 5.2 AU } }\n}\n'
+           'observer { distance 10 pc }\nsimulate 12 yr step 5 day\n')
+
+    def test_astrometric_wobble(self):
+        i = run(self.SRC + 'observe astrometry of Sun')
+        times, xs, ys, body, dist = i.obs["astrometry"]
+        amp = max(math.hypot(x, y) for x, y in zip(xs, ys))
+        m = units.quantity(1, "Mjup").value
+        expected = 5.2 * m / (1 + m) * 100.0      # 1 AU subtends 100 mas at 10 pc
+        self.assertAlmostEqual(amp, expected, delta=expected * 0.01)
+
+    def test_imaging_separation_and_angular(self):
+        i = run(self.SRC + 'observe separation of Jupiter\nlet s = angular(1 AU)')
+        sep = i.obs["separation"][1]
+        self.assertAlmostEqual(sep[0] / (math.pi / 180 / 3.6e6), 520.0, delta=1.0)
+        self.assertAlmostEqual(i.env["s"].to("mas"), 100.0, places=3)
+
+    def test_needs_a_distance(self):
+        with self.assertRaises(IBScriptError):
+            run(self.SRC.replace("observer { distance 10 pc }\n", "") +
+                'observe astrometry')
+
+
+class TestRobustness(unittest.TestCase):
+    """Anything a script can do ends in an IBScript error, never a traceback."""
+
+    BAD = {
+        "sqrt of a negative": ('let x = sqrt(-1)', "not defined"),
+        "log of zero": ('let x = log(0)', "not defined"),
+        "text plus number": ('let x = "a" + 1', "between text"),
+        "ordering vectors": ('let x = (1,2,3) < 2', "cannot order vectors"),
+        "overflow": ('let x = 1e308 * 1e308', "overflowed"),
+        "exp overflow": ('let x = exp(1000)', "too large"),
+        "huge literal": ('let x = 1e999', "too large"),
+        "text into sin": ('let x = sin("a")', "not text"),
+        "negating text": ('let x = -"s"', "cannot negate"),
+        "vector power": ('let x = 2 ^ (1,2,3)', "plain number"),
+        "deep brackets": ('let x = ' + '(' * 3000 + '1' + ')' * 3000, "nested too deeply"),
+        "silly unit power": ('let x = 30 km/s ^ 90', "out of range"),
+        "nothing to orbit": ('system "one" { body Lone { mass 1 Msun } }\n'
+                             'simulate 0.1 yr step 1 day\nreport elements of Lone',
+                             "nothing to orbit"),
+        "negative a": ('system "s" { body S { mass 1 Msun }\n'
+                       '  body P { mass 1e-3 Msun; orbit S { a -1 AU } } }', "positive"),
+        "massless system": ('system "s" { body A { mass 0 }\n'
+                            '  body B { mass 0; at (1 AU, 0, 0) } }\n'
+                            'simulate 1 yr step 1 day using whfast', "massless"),
+        "negative mass": ('system "s" { body A { mass 1 Msun }\n'
+                          '  body B { mass -1 Msun; at (1 AU, 0, 0) } }\n'
+                          'simulate 1 yr step 1 day', "negative mass"),
+        "negative radius": ('system "s" { body A { mass 1 Msun; radius 1 Rsun }\n'
+                            '  body B { mass 1e-3 Msun; radius -1 Rjup; orbit A { a 1 AU } } }\n'
+                            'simulate 1 yr step 1 day collisions', "negative or undefined radius"),
+        "massless oblate body": ('system "s" { body E { mass 0; radius 1 Rearth; j2 1e-3 }\n'
+                                 '  body S { mass 1e-20 Msun; orbit E { a 1e-4 AU } } }\n'
+                                 'simulate 1 day step 1 h', "no mass"),
+        "unwritable output": ('system "s" { body S { mass 1 Msun } }\nsimulate 1 yr step 1 day\n'
+                              'record S.position into "/proc/no/such/dir/x.csv"', "could not write"),
+    }
+
+    def test_bad_scripts_give_clean_errors(self):
+        for name, (src, needle) in self.BAD.items():
+            with self.subTest(name):
+                with self.assertRaises(IBScriptError) as ctx:
+                    with tempfile.TemporaryDirectory() as d:
+                        run(src, out_dir=d)
+                self.assertIn(needle, ctx.exception.message)
+
+    def test_text_still_works_where_it_should(self):
+        i = run('let a = "ab" + "cd"\nlet b = "x" == "x"\nlet c = "x" != "y"')
+        self.assertEqual((i.env["a"], i.env["b"].value, i.env["c"].value), ("abcd", 1.0, 1.0))
+
+    def test_fuzzed_expressions_never_crash(self):
+        import random
+        from ibscript.interpreter import Interpreter
+        funcs = sorted(set(Interpreter.FUNCS1) | Interpreter.MATH_FUNCS | Interpreter.LIVE_FUNCS) + [
+            "min", "max", "period_of", "drift", "survived", "max_e", "stop_time", "if"]
+        atoms = ["0", "1", "-2.5", "3 AU", "1 Msun", "2 yr", "30 km/s", "90 deg", "1e300",
+                 "1e-300", '"Earth"', '"x"', "Earth", "pi", "origin", "(1 AU, 0, 0)",
+                 "(1,2,3)", "nosuch"]
+        ops = ["+", "-", "*", "/", "^", "<", "==", "and", "or"]
+        rng = random.Random(20261206)
+
+        def expr(d=0):
+            r = rng.random()
+            if d > 3 or r < 0.3:
+                return rng.choice(atoms)
+            if r < 0.65:
+                return "(%s %s %s)" % (expr(d + 1), rng.choice(ops), expr(d + 1))
+            if r < 0.72:
+                return "not " + expr(d + 1)
+            return "%s(%s)" % (rng.choice(funcs),
+                               ", ".join(expr(d + 1) for _ in range(rng.randint(0, 3))))
+        interp = run('system "s" { body Sun { mass 1 Msun }\n'
+                     '  body Earth { mass 3e-6 Msun; orbit Sun { a 1 AU } } }\n'
+                     'simulate 0.05 yr step 1 day\nobserver { distance 10 pc }')
+        for _ in range(1500):
+            src = "let z = " + expr()
+            try:
+                for st in ibscript.parse(src).statements:
+                    interp.exec_stmt(st)
+            except IBScriptError:
+                pass
+            except Exception as exc:                    # pragma: no cover
+                self.fail("%s crashed with %s: %s" % (src, type(exc).__name__, exc))
+
+    def test_cli_reports_internal_errors_without_a_traceback(self):
+        import contextlib
+        import io
+        from ibscript import cli
+        from ibscript.interpreter import Interpreter
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "m.ibs")
+            with open(path, "w") as fh:
+                fh.write("let a = 1\nprint a\n")
+            original = Interpreter.do_print
+            Interpreter.do_print = lambda self, node: [][1]       # a planted bug
+            err = io.StringIO()
+            try:
+                with contextlib.redirect_stderr(err):
+                    code = cli.main(["run", path, "-q"])
+            finally:
+                Interpreter.do_print = original
+        self.assertEqual(code, 70)
+        self.assertIn("internal error while running line 2", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+
+    SRC = ('system "s" { body A { mass 1 Msun }\n'
+           '  body B { mass 1e-3 Msun; orbit A { a 1 AU } } }\n'
+           'simulate 1 yr step 1 day using leapfrog')
+
+    def _with_planted(self, name, replacement):
+        from ibscript.errors import PhysicsError
+        from ibscript.physics import integrators
+        original = getattr(integrators.Symplectic, name)
+        setattr(integrators.Symplectic, name, replacement(original))
+        try:
+            with self.assertRaises(PhysicsError) as ctx:
+                run(self.SRC)
+        finally:
+            setattr(integrators.Symplectic, name, original)
+        return ctx.exception.message
+
+    def test_arithmetic_failure_mid_run_is_a_physics_error(self):
+        def step(original):
+            def broken(self, dt):
+                if self.t > 0.5:
+                    raise OverflowError("math range error")
+                return original(self, dt)
+            return broken
+        self.assertIn("broke down at t = 0.5", self._with_planted("step", step))
+
+    def test_nan_state_is_a_physics_error(self):
+        def state(original):
+            def broken(self):
+                p, v = original(self)
+                if self.t > 0.5:
+                    p = [[float("nan")] * 3 for _ in p]
+                return p, v
+            return broken
+        self.assertIn("infinite or undefined", self._with_planted("state", state))
+
+
+class TestPackaging(unittest.TestCase):
+    def test_examples_ship_with_the_package(self):
+        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(here, "pyproject.toml")) as fh:
+            text = fh.read()
+        self.assertIn('"ibscript.examples" = "examples"', text)
+        self.assertIn('"ibscript.examples" = ["*.ibs"]', text)
+
+    def test_examples_copy(self):
+        import contextlib
+        import io
+        from ibscript import cli
+        with tempfile.TemporaryDirectory() as d:
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.main(["examples", "--copy", d, "figure"]), 0)
+            self.assertEqual(os.listdir(d), ["04_figure_eight.ibs"])
+
+    def test_offline_mode_refuses_the_network(self):
+        from ibscript import archive, horizons
+        old = {k: os.environ.get(k) for k in ("IBSCRIPT_OFFLINE", "IBSCRIPT_CACHE")}
+        with tempfile.TemporaryDirectory() as d:
+            os.environ["IBSCRIPT_OFFLINE"] = "1"
+            os.environ["IBSCRIPT_CACHE"] = d
+            try:
+                with self.assertRaises(IBScriptError):
+                    archive.fetch("NoSuchHost-1")
+                with self.assertRaises(IBScriptError):
+                    horizons.fetch("499", "2026-01-01")
+                self.assertEqual(archive.search("TRAPPIST"), [])
+            finally:
+                for k, v in old.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+
+def run_value(interp, expr):
+    from ibscript.parser import Parser
+    return interp.eval(Parser(expr).expression()).value
+
+
+def csv_reader(fh):
+    import csv
+    return csv.reader(fh)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

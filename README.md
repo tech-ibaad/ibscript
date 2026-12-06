@@ -74,13 +74,15 @@ written as SVG by the built-in renderer, so figures work in a bare Python.
 | **Gravity** | direct N-body in full 3D or Barnes–Hut; nine integrators including Wisdom–Holman, a close-encounter hybrid, and two adaptive schemes; softening, collisions and merging |
 | **Forces** | J2 oblateness with an arbitrary spin pole, 1PN relativity, equilibrium tides with spin evolution, radiation pressure with Poynting–Robertson drag, and smooth external potentials up to a full Milky Way |
 | **Long runs** | `checkpoint "run.ckpt" every 1 Myr resume` — atomic saves, and re-running the script continues instead of starting over |
-| **Sweeps** | `for` runs a grid of initial conditions and `collect` writes one row each, so a stability map is a dozen lines; add `parallel 8` and it uses your cores |
+| **Sweeps** | `for a = ..., e = ...` runs a grid of initial conditions and `collect` writes one row each; `plot heatmap` draws the map; add `parallel 8` and it uses your cores |
+| **Stopping early** | `simulate 1 Myr ... until separation(A, B) < 0.05 AU` checks every step and ends the run there, so `stop_time()` gives a time-to-instability map |
+| **Scripting** | `fn` for your own functions, `if`/`else`, `and`/`or`/`not`, and `include "common.ibs"` to share systems between scripts |
 | **Analysis** | MEGNO chaos indicator and Lyapunov times, resonance identification with libration amplitudes, Hill and AMD stability, transit timing variations, Lomb–Scargle periodograms, cluster virial and segregation statistics |
 | **Planets** | design a world by its layers, air and surface — `interior { core alloy 32 percent; mantle silicate rest }` — and get its radius, pressures and temperatures to the centre, C/MR², k2, J2, atmosphere structure and escape, ice caps, magnetosphere and habitability; fit a composition to a measured radius; the model feeds the N-body run and the renderer |
-| **Orbits** | full Keplerian elements in, osculating elements out, `period`/`a`/`q` interchangeable, `velocity circular around X` |
+| **Orbits** | full Keplerian elements in, osculating elements out, `period`/`a`/`q` interchangeable, parabolic and hyperbolic flybys with `since_periapsis`, `velocity circular around X` |
 | **Presets** | every solar-system planet at J2000 — elements, masses, radii, IAU rotation poles and rates, rings, atmospheres, real surface maps — plus Moon, Ceres, Halley and a handful of stars |
 | **Real data** | JPL Horizons state vectors, the NASA Exoplanet Archive (~6000 planets by host name), IAU/WGCCRE rotation elements, the Yale Bright Star Catalogue, IAU constellation figures, NASA and Solar System Scope surface maps — see [docs/DATA.md](docs/DATA.md) |
-| **Observation** | transits, limb-darkened light curves, radial velocities, sky tracks, angular separations |
+| **Observation** | transits, limb-darkened light curves, radial velocities, sky tracks, angular separations; give the observer a `distance` for astrometric wobble and direct-imaging separations in mas |
 | **Stars** | main-sequence fits, giant branch, remnants, evolutionary tracks |
 | **Populations** | Salpeter / Kroupa / Chabrier IMFs, Plummer and uniform spheres, handed straight to the N-body integrator |
 | **Output** | CSV via `record` and `observe`, SVG (always) or PNG (with matplotlib) via `plot`, animated SVG via `animate` |
@@ -91,6 +93,7 @@ written as SVG by the built-in renderer, so figures work in a bare Python.
 ```bash
 ibs run model.ibs          # run it; files land next to the script
 ibs run model.ibs -o out/  # ...or wherever you like
+ibs run model.ibs --set a=1.3AU   # override a `let` without editing
 ibs check model.ibs        # parse only
 ibs examples               # list the bundled examples
 ibs examples transit       # print one
@@ -120,6 +123,7 @@ ibs repl                   # try statements interactively
 | `17_tides.ibs` | the Moon receding at 3.87 cm/yr, and a hot Jupiter circularising |
 | `18_real_exoplanets.ibs` | TRAPPIST-1 pulled from the NASA archive, its resonant chain and its transit timing |
 | `19_planet_designer.ibs` | an ocean world designed layer by layer — interior, air, magnetosphere — placed in orbit, rendered, and compared with every known exoplanet |
+| `20_instability_map.ibs` | a 10 × 7 grid where every run stops the moment the planets meet; `fn`, `until`, `if` and a heatmap of the survival time |
 
 ## Three dimensions
 

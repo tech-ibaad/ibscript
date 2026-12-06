@@ -124,6 +124,7 @@ class SimulateStmt(Node):
     integrator: str = "leapfrog"
     sample: Any = None
     softening: Any = None
+    until: Any = None            # stop condition, checked at every snapshot
     options: Dict[str, Any] = field(default_factory=dict)
 
 
@@ -184,6 +185,33 @@ class ForStmt(Node):
     values: List[Any] = field(default_factory=list)
     body: List[Any] = field(default_factory=list)
     parallel: Any = None
+    more: List[Any] = field(default_factory=list)   # further ForStmt specs: a grid
+
+
+@dataclass
+class IfStmt(Node):
+    branches: List[Any] = field(default_factory=list)  # (condition, [statements])
+    otherwise: Optional[List[Any]] = None
+
+
+@dataclass
+class FunctionDef(Node):
+    name: str = ""
+    params: List[str] = field(default_factory=list)
+    body: Any = None             # an expression
+
+
+@dataclass
+class IncludeStmt(Node):
+    path: str = ""
+
+
+@dataclass
+class Logical(Node):
+    """`a and b`, `a or b`, `not a` - short-circuiting."""
+    op: str = ""
+    left: Any = None
+    right: Any = None
 
 
 @dataclass

@@ -15,6 +15,9 @@ A complete reference. Everything here is implemented; nothing is aspirational.
 - [`report` — printing to the terminal](#report--printing-to-the-terminal)
 - [`for` and `collect` — parameter sweeps](#for-and-collect--parameter-sweeps)
 - [`let` and `print`](#let-and-print)
+- [`fn` — your own functions](#fn--your-own-functions)
+- [`if` — conditions](#if--conditions)
+- [`include` — sharing definitions between scripts](#include--sharing-definitions-between-scripts)
 - [Reference tables](#reference-tables)
 
 ---
@@ -24,6 +27,20 @@ A complete reference. Everything here is implemented; nothing is aspirational.
 A program is a list of statements, one per line. Newlines and `;` both separate
 statements; inside `{ }` blocks, `,` works too. Comments are `#` or `//` to the
 end of the line, or `/* ... */` across lines. Nothing is indentation-sensitive.
+
+A statement may continue onto the next line when that line begins with one of
+its own clause words — `into`, `every`, `title`, `of`, `projection` and so on
+for `record`, `plot`, `animate`, `view`, `observe`, `report` and `collect`, and
+`step`, `using`, `until` and the rest for `simulate`:
+
+```ibscript
+plot heatmap x a_outer y e_outer value survival_yr log
+  title "Years until the planets meet"
+  into "map.svg"
+```
+
+A line that begins with a statement word (`plot`, `let`, `if`...) always starts
+a new statement. A `\` at the end of a line joins it to the next one anywhere.
 
 There are no reserved words: `body`, `mass` and `simulate` are ordinary
 identifiers, so a body may be called `Step` or `Energy` without trouble.
@@ -59,14 +76,21 @@ Vectors are three components in parentheses: `(1 AU, 0, 0)`. They must share a
 unit (zeros excepted).
 
 Arithmetic works as expected, with `+ - * /`, `^` for powers, comparisons, and
-parentheses. A bare unit name in an expression means one of that unit, so
+parentheses. Comparisons give 1 or 0, and combine with `and`, `or` and `not`
+(or `&&`, `||`, `!`), which short-circuit: `0 and drift() > 1` never asks for
+`drift()`. Any non-zero number counts as true. A bare unit name in an expression means one of that unit, so
 `2 * pi * AU/yr` is a velocity.
 
 **Constants:** `pi`, `tau`, `e`, `origin` (the zero vector), `g_const`,
 `c_light`.
 
 **Functions:** `sqrt abs mag norm dot cross sin cos tan asin acos atan atan2
-deg rad exp log log10 min max round vec period_of ms_luminosity ms_lifetime`.
+deg rad exp log log10 min max round vec period_of ms_luminosity ms_lifetime`,
+plus `if(cond, a, b)`, which evaluates only the branch it picks, and
+`angular(L)`, the angle a length subtends at the observer's `distance`. The
+functions that measure a simulation are listed under
+[Measuring a run](#measuring-a-run), and you can write your own with
+[`fn`](#fn--your-own-functions).
 
 Angles: `sin`/`cos`/`tan` take an angle (or a plain number as radians);
 `asin`/`acos`/`atan`/`atan2` return angles. `deg(x)` and `rad(x)` convert.
@@ -149,17 +173,27 @@ Inside `orbit Parent { ... }`:
 |---|---|---|
 | `a` | `semimajor`, `sma`, `axis` | semi-major axis |
 | `period` | `p` | use instead of `a` |
-| `q` | `periapsis_distance` | use instead of `a`, with `e` |
+| `q` | `periapsis_distance` | use instead of `a`, with `e`; the only choice for `e 1` |
 | `apo` | `apoapsis` | use instead of `a`, with `e` |
-| `e` | `eccentricity`, `ecc` | 0 by default; `e > 1` gives a hyperbolic orbit |
+| `e` | `eccentricity`, `ecc` | 0 by default; `e 1` is a parabola, `e > 1` a hyperbola |
 | `i` | `inc`, `inclination` | measured from the *x–y plane*, which is the plane of the sky |
 | `node` | `raan` | longitude of the ascending node |
 | `periapsis` | `peri`, `omega`, `argument` | argument of periapsis |
 | `anomaly` | `M`, `mean_anomaly` | mean anomaly at t = 0 |
 | `true_anomaly` | `nu` | use instead of `anomaly` |
 | `phase` | | fraction of an orbit, 0 to 1 — sugar for `anomaly` |
+| `since_periapsis` | `tp`, `time_from_periapsis` | where the body is that long after periapsis; negative means still on its way in. Use instead of `anomaly`; works for any `e` |
 
 `mu = G(M_parent + m_body)`, so the elements are the usual osculating ones.
+
+**Unbound orbits.** A hyperbola takes `a` (either sign) or `q` with `e > 1`. A
+parabola, `e 1`, has no semi-major axis, so it takes `q`; its `anomaly` is the
+parabolic mean anomaly of Barker's equation, √(μ/2q³)·(t − T). For flybys,
+`since_periapsis` is usually what you want:
+
+```ibscript
+body Comet { mass 0; orbit Sun { e 1; q 0.3 AU; i 40; since_periapsis -60 day } }
+```
 
 > **Geometry convention.** The x–y plane is the plane of the sky and **+z points
 > at the observer**. An orbit with `i 90 deg` is edge-on and transits; `i 0 deg`
@@ -413,13 +447,19 @@ observer {
   inclination 87 deg   # alternative: tilt the line of sight off +z
   u1 0.39              # quadratic limb darkening
   u2 0.26
-  distance 40 pc       # recorded, not yet used in the geometry
+  distance 40 pc       # for angles on the sky: astrometry, imaging, angular()
 }
 ```
 
 `toward` is the direction from the system to you. With `u1 = u2 = 0` the star is
 a uniform disk and transit depths are exactly the area ratio; with limb
 darkening the overlap is integrated numerically.
+
+`distance` turns lengths in the system into angles on your sky. It is what
+`observe astrometry`, `observe separation` without `from`, and `angular()` use,
+and `report observer` prints the scale (1 AU subtends 100 mas at 10 pc). The
+system is treated as far away, so every body is seen along the same line of
+sight.
 
 ---
 
@@ -445,12 +485,48 @@ simulate system Pleiades 10 Myr step 1000 yr
 | `relativity` | 1PN correction for this run only |
 | `checkpoint "run.ckpt" every 1 Myr` | save the state periodically; the file is replaced atomically, so a kill mid-write cannot corrupt it |
 | `resume` | if that checkpoint exists, start from it and integrate only what is left |
+| `until COND` | stop as soon as COND is true. Also spelled `stop when COND` |
+| `checking every DT` | test the `until` condition at this interval instead of every step |
 
-Which integrator? `leapfrog` and `yoshida` are symplectic: their energy error
+### Stopping early
+
+```ibscript
+simulate 1 Myr step 2 day using hybrid
+  until separation(Inner, Outer) < 0.05 AU or unbound(Outer)
+```
+
+The condition is checked after **every step**, so a fast close encounter cannot
+slip between two checks, and the run ends on the first step where it holds.
+That moment is kept as the last snapshot, the trajectory's length becomes the
+time it stopped, and `simulate` says so. Inside the condition, the functions
+that read the current state (`separation`, `distance`, `speed`, `eccentricity`,
+`semimajor`, `inclination`, `bound`, `unbound`, `energy_error`, `collisions`,
+`time`) see the system as it stands at that step. See
+[Measuring a run](#measuring-a-run).
+
+Evaluating the condition costs about as much as a step of a small WHFast run,
+so for a few bodies it can nearly double the run time. If that matters, add
+`checking every 10 day`: the condition is then tested at that interval instead.
+
+In a sweep, `stop_time()` turns this into a time-to-instability map:
+
+```ibscript
+for a = 1.1 AU to 1.6 AU in 30 steps parallel 8 {
+  system "trial" { ... }
+  simulate 100 kyr step 1 day using hybrid until separation(Inner, Outer) < 0.05 AU
+  collect a, stop_time(), stopped() into "instability.csv"
+}
+```
+
+Which integrator? For planetary systems, `whfast`; if planets may come close
+to each other, `hybrid`; for close encounters or very high eccentricity where
+you want a guaranteed accuracy, `bs` with a `tolerance`. Away from planetary
+systems, `leapfrog` and `yoshida` are symplectic: their energy error
 oscillates but does not grow, which is what you want for long orbital runs.
 `rk4` is more accurate per step over short spans but drifts secularly.
 `euler` is there to show you why the others exist — `examples/06_integrators.ibs`
-runs the same eccentric orbit through all four.
+runs the same eccentric orbit through several of them. The full list is in
+[Integrators](#integrators).
 
 After the run, `simulate` prints a one-line summary and warns if the energy
 drifted by more than 0.1%.
@@ -499,6 +575,8 @@ observe light curve into "lc.csv"
 observe radial velocity of Star into "rv.csv"
 observe sky track of Mars from Earth into "sky.csv"
 observe separation of Mars, Sun from Earth into "elongation.csv"
+observe separation of Planet_b into "imaging.csv"      # needs an observer distance
+observe astrometry of Star into "wobble.csv"           # needs an observer distance
 ```
 
 | form | produces | needs |
@@ -508,6 +586,8 @@ observe separation of Mars, Sun from Earth into "elongation.csv"
 | `observe radial velocity [of BODY]` | line-of-sight velocity in m/s, relative to the barycentre, positive = receding | — |
 | `observe sky track of TARGET [from BODY]` | longitude, latitude and distance seen from another body | — |
 | `observe separation of A, B from OBSERVER` | angular separation in degrees | — |
+| `observe separation of A [, B]` | projected angular separation of A from B (default: the body A orbits) and its position angle, in mas — what a direct image shows | observer `distance` |
+| `observe astrometry [of BODY]` | the body's offset on the sky from the system's barycentre, in mas — the astrometric wobble | observer `distance` |
 | `observe periodogram [of BODY]` | Lomb–Scargle search of the radial velocities, with a false-alarm probability | — |
 | `observe transit timing [of P...]` | fits T(n) = T₀ + nP to the transits and reports the O−C residuals — the variations caused by the other planets | radii |
 
@@ -532,6 +612,8 @@ plot evolution of Sun, Rigel into "tracks.svg" until 13 Gyr
 plot eccentricity of Planet into "e.svg"
 plot inclination of Planet into "i.svg"
 plot node of Satellite into "node.svg"
+plot astrometry into "wobble.svg"
+plot heatmap x a_outer y e_outer value survived into "map.svg"
 
 plot orbits into "scene.svg" projection 3d azimuth 55 deg elevation 24 deg
 animate orbits into "movie.svg" frames 400
@@ -561,10 +643,29 @@ view orbits into "scene.html" trail 400
 | `inclination` | | osculating element against time |
 | `node` | | longitude of the ascending node, unwrapped so precession is a straight line |
 | `periapsis` | | argument of periapsis, unwrapped |
+| `astrometry` | `wobble` | last `observe astrometry` |
+| `heatmap` | `map` | a CSV, normally the one a two-variable sweep collected — see below |
 
 Options: `title "..."`, `projection xy|xz|yz|3d`, `width N`, `height N`,
 `until T` (evolution), `limit N` (mass-function bins). `animate` also takes
 `frames N`.
+
+### Heatmaps
+
+`plot heatmap` colours a grid of cells from a CSV, which is what a
+[two-variable sweep](#grids) writes:
+
+```ibscript
+plot heatmap into "map.svg"                                   # last collected file
+plot heatmap x a_outer y e_outer value t_stop log into "map.svg"
+plot heatmap of "old_run.csv" x a y e value "max_e(Inner)" into "map.svg"
+```
+
+With no columns named it uses the first two as x and y and the third as the
+value. Columns are matched by name; quote one whose name has punctuation in
+it. `log` puts the colour scale on a logarithmic axis. The grid need not be
+complete or evenly spaced; a cell whose value is `nan` is drawn grey, and every
+cell has a tooltip with its numbers.
 
 ### Three dimensions
 
@@ -704,6 +805,25 @@ for a = 1 AU to 2 AU step 0.05 AU { ... }
 for m in 1 Mearth, 10 Mearth, 1 Mjup   { ... }
 ```
 
+### Grids
+
+Separate loop variables with commas and the sweep runs every combination,
+first variable outermost:
+
+```ibscript
+for a = 1.1 AU to 1.6 AU in 25 steps, e = 0 to 0.3 in 13 steps parallel 8 {
+  ...
+  collect a as "a_outer", e as "e_outer", stop_time() as "t_stop" into "map.csv"
+}
+plot heatmap value t_stop log into "map.svg"
+```
+
+Each variable takes any of the three forms. A grid is one sweep of
+25 × 13 = 325 trials, so `parallel` spreads all of them across the processes.
+`for` loops can also be nested, but then only the outer one runs in parallel.
+
+### Parallel
+
 Add `parallel N` and the trials run in N processes. They are independent, so it
 is close to linear in the number of cores, and the rows come out in the same
 order with the same values as a serial run:
@@ -715,7 +835,10 @@ for a = 1.1 AU to 1.6 AU in 200 steps parallel 8 { ... }
 Output inside a sweep is suppressed so it does not drown you — only `print`,
 the sweep header and the final tally come through. A run that blows up (a close
 encounter under `whfast`, say) is still written as a row, marked as not
-surviving, so the map has no holes in it.
+surviving, so the map has no holes in it. That includes a `collect` inside an
+`if`: for a failed trial `survived()` is 0, and any other condition that needs
+the lost run counts as false, so `if survived() { ... } else { ... }` writes the
+`else` branch's row.
 
 ### Measuring a run
 
@@ -732,6 +855,24 @@ a `collect` row worth having:
 | `min_separation(A, B)`, `max_separation(A, B)` | closest and furthest approach |
 | `megno()`, `lyapunov_time()` | after a `report chaos` |
 | `steps()`, `evaluations()`, `wall()` | how much work the integrator did |
+| `stopped()` | 1 if an `until` condition ended the run early |
+| `stop_time()` | when the run ended: the moment `until` fired, or the full duration if it never did |
+
+These read the **current state**: the last step of the finished run, or, inside
+an `until` condition, the step being checked:
+
+| function | gives |
+|---|---|
+| `time()` | the time |
+| `separation(A, B)` | distance between two bodies |
+| `distance(A [, B])`, `speed(A [, B])` | distance and speed relative to B, by default the body A orbits |
+| `eccentricity(A)`, `semimajor(A)`, `inclination(A)` | osculating elements about the body A orbits (aliases `ecc`, `sma`, `inc`) |
+| `bound(A)`, `unbound(A)` | whether that orbit is closed (`escaped` = `unbound`) |
+| `energy_error()` | relative energy error so far |
+| `collisions()` | how many mergers have happened |
+
+Body names may be written bare, `max_e(Inner)`, or quoted, `max_e("Inner")`. A
+variable of the same name wins over the bare body name.
 
 ## `let` and `print`
 
@@ -749,6 +890,71 @@ quantity or vector. `print` (also `say`) writes them out with their units;
 ```ibscript
 print v_esc in km/s, 1 AU in km
 ```
+
+A `let` can be overridden from the command line without editing the script,
+which makes the script's own value a default:
+
+```bash
+ibs run model.ibs --set a=1.3AU --set "m=2 Mjup"
+```
+
+The value is an IBScript expression, so it carries its unit and is checked like
+anything else. A bare word that is not a known name becomes a string. A `--set`
+that the script never uses is reported at the end.
+
+---
+
+## `fn` — your own functions
+
+```ibscript
+fn hill(a, m, M) = a * (m / (3 * M))^(1/3)
+fn mutual_hill(a1, a2, m1, m2, M) = (a1 + a2) / 2 * ((m1 + m2) / (3 * M))^(1/3)
+fn fact(n) = if(n <= 1, 1, n * fact(n - 1))
+
+print hill(1 AU, 1 Mjup, 1 Msun) in AU
+```
+
+A function is one expression. Its parameters are local and hide any variable of
+the same name; everything else it mentions is looked up when it is called, so it
+sees the latest `let`s and the last simulation. Units flow through as usual.
+`fn` is also spelled `function` or `def`, and the `=` may be `is`.
+
+`if(cond, a, b)` evaluates only the branch it picks, which is what lets a
+function call itself. Recursion deeper than 100 calls is reported as an error.
+A function with the same name as a built-in replaces it, and says so once.
+
+---
+
+## `if` — conditions
+
+```ibscript
+if survived() and max_e("Inner") < 0.3 {
+  report resonances
+  collect a, megno() into "stable.csv"
+} else if survived() {
+  print "survived, but eccentric:", a
+} else {
+  print "lost at", a
+}
+```
+
+`else if` may also be spelled `elif`, and `else` may start a new line. Blocks
+hold any statements, including `simulate`, `for` and other `if`s.
+
+---
+
+## `include` — sharing definitions between scripts
+
+```ibscript
+include "systems/common.ibs"
+```
+
+Runs another file's statements as though they were written here: its systems,
+functions, `let`s and `planet`s become available. The path is relative to the
+file that includes it, and `.ibs` may be left off. `import` and `use` are
+synonyms. Errors point at the line in the included file, a file that ends up
+including itself is reported rather than looping, and `ibs check` checks the
+included files too. Output files still land next to the main script.
 
 ---
 
@@ -785,13 +991,23 @@ alpha_centauri_b`.
 
 ### Integrators
 
-| name | order | symplectic | force evaluations per step |
-|---|---|---|---|
-| `euler` | 1 | yes (semi-implicit) | 1 |
-| `leapfrog` | 2 | yes | 1 |
-| `yoshida` | 4 | yes | 3 |
-| `pefrl` | 4 | yes | 4 |
-| `rk4` | 4 | no | 4 |
+| name | aliases | order | symplectic | step | use it for |
+|---|---|---|---|---|---|
+| `euler` | | 1 | yes (semi-implicit) | fixed | showing why the others exist |
+| `leapfrog` | `verlet`, `kdk` | 2 | yes | fixed | the cheap default |
+| `yoshida` | `yoshida4` | 4 | yes | fixed | long runs that need more accuracy |
+| `pefrl` | | 4 | yes | fixed | the most accurate fixed-step symplectic scheme here |
+| `rk4` | | 4 | no | fixed | short, smooth problems |
+| `whfast` | `wh` | 2 | yes | fixed | **planetary systems**, million-year spans |
+| `hybrid` | `mercurius` | 2 | yes | fixed | planetary systems **with close encounters** |
+| `bs` | `bulirsch` | adaptive | no | adaptive | close encounters, high eccentricity, guaranteed accuracy |
+| `dp54` | `rk45` | 5(4) | no | adaptive | general-purpose tolerance control |
+
+The adaptive two take `tolerance` instead of `step`. `whfast` and `hybrid`
+split the motion into Kepler orbits about the dominant mass plus the small
+interactions between the others, which is why they need one body much more
+massive than the rest. `docs/PHYSICS.md` gives each one's measured error on a
+test orbit and the reasoning behind it.
 
 ### Physical model
 

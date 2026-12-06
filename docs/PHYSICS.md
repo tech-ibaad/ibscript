@@ -11,6 +11,9 @@ says so here and in the report that uses it.
 | Mercury's perihelion advance (1PN) | **42.99 ″/century** | 42.98 ″/century (Einstein 1915) |
 | ...with relativity off | 0.000 ″/century | exactly zero in Newtonian gravity |
 | Universal Kepler propagation, e = 0 → 4 | rel. error < 1e-13 | exact two-body solution |
+| Parabolic comet started 60 d before periapsis, `bs` | q = 0.3000000 AU, e = 1 − 1e-15 | q = 0.3 AU, e = 1 |
+| Barker's equation vs universal propagation | 2e-16 AU | identical |
+| Sun's astrometric wobble from Jupiter at 10 pc | 0.496 mas | 5.2 AU · M_J/M_☉ = 0.4956 mas |
 | Integrator convergence orders | 2.00, 3.99, 4.00, 4.75 | leapfrog 2, yoshida 4, PEFRL 4, RK4 4 |
 | Barnes–Hut at θ = 0 | 5e-16 force error | identical to direct summation |
 | Poynting–Robertson decay | da/dt within 12% | −2βGM/(ca), i.e. 400a²/β yr |

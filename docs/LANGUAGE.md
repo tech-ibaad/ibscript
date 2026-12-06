@@ -1100,6 +1100,59 @@ a million values.
 
 ---
 
+## Randomness and Monte Carlo
+
+```ibscript
+seed 42
+
+repeat 500 parallel 8 {
+  let a2 = uniform(1.5 AU, 4 AU)
+  let e2 = loguniform(0.001, 0.3)
+  system {
+    body Star  { mass 1 Msun }
+    body Inner { mass 1 Mjup; orbit Star { a 1 AU; e 0.05 } }
+    body Outer { mass 1 Mjup; orbit Star { a a2; e e2; i uniform(0 deg, 3 deg) } }
+  }
+  simulate 10000 yr using hybrid until unbound(Outer)
+  collect trial, a2, e2, survived() into "mc.csv"
+}
+```
+
+| function | draws |
+|---|---|
+| `random()` | a number in [0, 1) |
+| `uniform(low, high)` | evenly between two values in the same units |
+| `normal(mean, sigma)` | from a Gaussian (also `gaussian`) |
+| `loguniform(low, high)` | evenly in the logarithm, for quantities spread over decades |
+| `lognormal(median, sigma)` | a positive value whose logarithm is Gaussian; `sigma` is a plain number |
+| `randint(low, high)` | a whole number, both ends included |
+| `choice(list)` | one element of a list |
+| `shuffle(list)` | the list in a random order |
+
+Every one but `choice` and `shuffle` takes an optional last argument, how many,
+and then returns a list: `normal(0, 1, 1000)`.
+
+`repeat N { }` runs its block N times with `trial` set to 1, 2, …, N; write
+`repeat N as k` to use another name. It is a sweep, so it takes `parallel`,
+`collect` and everything else that works in a `for`.
+
+**Repeating a run exactly.** `seed N` fixes every random number that follows.
+Without one, the script picks a seed the first time it needs a random number
+and prints it, so a surprising result can always be reproduced:
+
+```
+random seed 2254444676 (add `seed 2254444676` to repeat this run exactly)
+```
+
+Each sweep trial draws from its own stream, worked out from the seed and the
+trial number. A trial therefore gets the same numbers whether the sweep runs in
+one process or in many, whatever order the trials finish in, and however many
+random numbers the trials before it used. Randomness inside a sweep does not
+disturb the numbers drawn after it. A `population` with no `seed` of its own
+takes one from the script's seed, if there is one.
+
+---
+
 ## Reference tables
 
 ### Units

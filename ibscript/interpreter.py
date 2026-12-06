@@ -191,6 +191,11 @@ class Interpreter(WorldsMixin):
         self.filename = filename
         self.functions = {}
         self.asserts_passed = 0
+        self.seed = None             # the script's seed, once known
+        self._rng = None             # the random stream in use
+        self.trial_key = None        # the sweep trial being run, if any
+        self.random_used = False
+        self.seed_announced = False
         self._interp_cache = {}
         self.current = None           # the statement running now, for crash reports
         self.trial_failed = False     # writing the row of a sweep trial that blew up
@@ -279,6 +284,7 @@ class Interpreter(WorldsMixin):
             A.CollectStmt: self.do_collect,
             A.IfStmt: self.do_if,
             A.AssertStmt: self.do_assert,
+            A.SeedStmt: self.do_seed,
             A.FunctionDef: self.do_function,
             A.IncludeStmt: self.do_include,
         }.get(type(node))
@@ -596,6 +602,8 @@ class Interpreter(WorldsMixin):
         self._call_args = args
         if name in self.LIST_FUNCS:
             return self.list_function(name, args, node)
+        if name in self.RANDOM_FUNCS:
+            return self.random_function(name, args, node)
         if name in ("min", "max") and len(args) == 1 and isinstance(args[0], list):
             if not args[0]:
                 self.fail("%s() of an empty list" % name, node)
@@ -771,6 +779,132 @@ class Interpreter(WorldsMixin):
                       % (k, "list" if isinstance(base, list) else "value", len(items)), node,
                       hint="indices count from 0; -1 is the last")
         return items[k]
+
+    # -- randomness -----------------------------------------------------
+    RANDOM_FUNCS = {"random", "uniform", "normal", "gaussian", "loguniform", "choice",
+                    "randint", "shuffle", "lognormal"}
+
+    def do_seed(self, node):
+        v = self.eval(node.value)
+        if not isinstance(v, Quantity) or v.is_vector or not v.dimensionless \
+                or v.value != int(v.value) or v.value < 0:
+            self.fail("seed needs a whole number >= 0, e.g. seed 42", node)
+        self.seed = int(v.value)
+        self.seed_announced = True
+        self._rng = None
+
+    def _base_seed(self):
+        if self.seed is None:
+            import os as _os
+            self.seed = int.from_bytes(_os.urandom(4), "big")
+        return self.seed
+
+    def _announce_seed(self):
+        if not self.seed_announced:
+            self.seed_announced = True
+            self.echo("random seed %d (add `seed %d` to repeat this run exactly)"
+                      % (self.seed, self.seed), force=True)
+
+    def rng(self):
+        """The random stream: one for the script, and one per sweep trial worked
+        out from (seed, trial), so a sweep gives the same numbers whether it runs
+        in one process or many, and whatever order the trials finish in."""
+        import random as _random
+        if getattr(self, "probing", 0):
+            return _random.Random(0)          # trying a fn body: leave the stream alone
+        if self._rng is None:
+            base = self._base_seed()
+            key = "ibscript:%d" % base if self.trial_key is None \
+                else "ibscript:%d:trial:%d" % (base, self.trial_key)
+            self._rng = _random.Random(key)
+        if not self.random_used:
+            self.random_used = True
+            if self.trial_key is None or not self.quiet:
+                self._announce_seed()
+        return self._rng
+
+    def random_function(self, name, args, node):
+        def num(v, what):
+            if not isinstance(v, Quantity) or v.is_vector:
+                self.fail("%s() needs numbers for %s, got %s" % (name, what, _describe(v)),
+                          node)
+            return v
+
+        def pair(lo_name, hi_name, same=True):
+            if len(args) not in (2, 3):
+                self.fail("%s() takes %s and %s, and optionally how many: "
+                          "%s(%s, %s [, n])" % (name, lo_name, hi_name, name, lo_name,
+                                                hi_name), node)
+            a, b = num(args[0], lo_name), num(args[1], hi_name)
+            if same and not a.same_dims(b):
+                self.fail("%s() needs %s and %s in the same units, got %s and %s"
+                          % (name, lo_name, hi_name, a.display(), b.display()), node,
+                          cls=UnitError)
+            return a, b
+
+        def many(draw, dims):
+            n = None
+            if name in ("random",) and args:
+                n = args[0]
+            elif name not in ("random", "choice", "shuffle") and len(args) == 3:
+                n = args[2]
+            if n is None:
+                return Quantity(draw(), dims)
+            n = num(n, "the count")
+            if not n.dimensionless or n.value != int(n.value) or n.value < 0:
+                self.fail("the count in %s() must be a whole number" % name, node)
+            if n.value > MAX_LIST:
+                self.fail("a list of %d values is too long; the limit is %d"
+                          % (n.value, MAX_LIST), node)
+            return [Quantity(draw(), dims) for _ in range(int(n.value))]
+
+        r = self.rng()
+        if name == "random":
+            if len(args) > 1:
+                self.fail("random() takes nothing, or how many: random(10)", node)
+            return many(r.random, DIMLESS)
+        if name == "uniform":
+            a, b = pair("low", "high")
+            if b.value < a.value:
+                self.fail("uniform(low, high) needs low <= high", node)
+            return many(lambda: r.uniform(a.value, b.value), a.dims)
+        if name in ("normal", "gaussian"):
+            m, s = pair("mean", "sigma")
+            if s.value < 0:
+                self.fail("%s() needs sigma >= 0, got %s" % (name, s.display()), node)
+            return many(lambda: r.gauss(m.value, s.value), m.dims)
+        if name == "lognormal":
+            m, s = pair("median", "sigma", same=False)
+            if m.value <= 0:
+                self.fail("lognormal(median, sigma) needs a positive median", node)
+            if not s.dimensionless or s.value < 0:
+                self.fail("lognormal(median, sigma): sigma is a plain number >= 0 "
+                          "(the scatter in ln)", node)
+            mu = math.log(m.value)
+            return many(lambda: math.exp(r.gauss(mu, s.value)), m.dims)
+        if name == "loguniform":
+            a, b = pair("low", "high")
+            if a.value <= 0 or b.value < a.value:
+                self.fail("loguniform(low, high) needs 0 < low <= high", node)
+            la, lb = math.log(a.value), math.log(b.value)
+            return many(lambda: math.exp(r.uniform(la, lb)), a.dims)
+        if name == "randint":
+            a, b = pair("low", "high")
+            if not a.dimensionless or a.value != int(a.value) or b.value != int(b.value) \
+                    or b.value < a.value:
+                self.fail("randint(low, high) needs whole numbers with low <= high", node)
+            return many(lambda: float(r.randint(int(a.value), int(b.value))), DIMLESS)
+        if name in ("choice", "shuffle"):
+            if len(args) != 1 or not isinstance(args[0], list):
+                self.fail("%s() takes one list: %s([1 AU, 2 AU, 5 AU])" % (name, name), node)
+            if name == "shuffle":
+                out = list(args[0])
+                r.shuffle(out)
+                return out
+            if not args[0]:
+                self.fail("choice() of an empty list", node)
+            return args[0][r.randrange(len(args[0]))]
+        self.fail("unknown function %s()" % name, node)          # pragma: no cover
 
     LIST_FUNCS = {"len", "sum", "mean", "median", "std", "sort", "reverse", "any", "all",
                   "linspace", "logspace", "range", "append", "concat", "list"}
@@ -1359,6 +1493,15 @@ class Interpreter(WorldsMixin):
                          for nm, v in zip(names, vals))
 
     def do_for(self, node):
+        if node.repeat:
+            n = self.eval(node.stop)
+            if not isinstance(n, Quantity) or n.is_vector or not n.dimensionless \
+                    or n.value != int(n.value) or n.value < 1:
+                self.fail("repeat needs a whole number of trials, at least 1, got %s"
+                          % _show_value(n), node)
+            if n.value > 200000:
+                self.fail("repeat %d is more than the limit of 200000 trials"
+                          % n.value, node)
         axes = [self._range_values(node)] + [self._range_values(m) for m in node.more]
         for spec, vals in zip([node] + node.more, axes):
             if not vals:
@@ -1380,7 +1523,9 @@ class Interpreter(WorldsMixin):
         saved = {n: self.env[n] for n in names if n in self.env}
         had = None
         if not self.loop_depth:
-            if len(axes) == 1:
+            if node.repeat:
+                self.echo("repeat: %d trials" % len(values), force=True)
+            elif len(axes) == 1:
                 self.echo("sweep %s: %d runs from %s to %s"
                           % (node.name, len(values), values[0].display(),
                              values[-1].display()), force=True)
@@ -1395,10 +1540,14 @@ class Interpreter(WorldsMixin):
                 self.echo("  %s; running in one process" % exc, force=True)
         self.loop_depth += 1
         failures = 0
+        top = self.loop_depth == 1
+        saved_rng = self._rng
         try:
             for k, value in enumerate(values):
                 self._assign(node, value)
                 self._metric_cache = {}
+                if top:
+                    self.trial_key, self._rng = k, None
                 try:
                     for stmt in node.body:
                         self.exec_stmt(stmt)
@@ -1417,6 +1566,8 @@ class Interpreter(WorldsMixin):
         finally:
             self.loop_depth -= 1
             self._restore(names, saved)
+            if top:
+                self.trial_key, self._rng = None, saved_rng
         if self.loop_depth:
             return                       # an inner loop of a nested sweep
         done = len(values) - failures
@@ -1436,6 +1587,7 @@ class Interpreter(WorldsMixin):
             raise NotImplementedError("parallel sweeps need fork, which this "
                                       "platform does not have")
         global _SWEEP_JOB
+        self._base_seed()            # chosen once, here, so every worker agrees
         _SWEEP_JOB = (self, node)
         workers = max(1, min(workers, len(values), (os.cpu_count() or 1) * 2))
         self.echo("  running %d trials across %d processes" % (len(values), workers),
@@ -1450,7 +1602,10 @@ class Interpreter(WorldsMixin):
             _SWEEP_JOB = None
         self._restore(self._loop_names(node), saved)
         failures = 0
-        for _index, rows, lines, error in results:
+        if any(r[4] for r in results):
+            self.random_used = True
+            self._announce_seed()
+        for _index, rows, lines, error, _used in results:
             if error:
                 failures += 1
                 if failures <= 3:
@@ -2111,6 +2266,8 @@ class Interpreter(WorldsMixin):
                                "radius, age, seed, at, velocity")
         if count < 1:
             self.fail("population %s needs count >= 1" % node.name, node)
+        if pop.seed is None and (self.seed is not None or self.trial_key is not None):
+            pop.seed = self.rng().randrange(2 ** 31)
         pop.masses = stellar.sample_imf(pop.imf, count, lo, hi, slope, pop.seed)
         pop.radius = radius
         if radius:
@@ -3744,6 +3901,8 @@ def _sweep_worker(item):
     interp.collect_buffer = []
     interp.loop_depth = 1
     interp.quiet = True          # the parent prints what the trial printed
+    interp.trial_key, interp._rng = index, None
+    interp.random_used = False
     lines_before = len(interp.lines)
     error = None
     try:
@@ -3757,7 +3916,7 @@ def _sweep_worker(item):
     except Exception as exc:                            # pragma: no cover
         error = str(exc)
     printed = [ln for ln in interp.lines[lines_before:]]
-    return index, list(interp.collect_buffer), printed, error
+    return index, list(interp.collect_buffer), printed, error, interp.random_used
 
 
 class _ProbeTooLong(Exception):

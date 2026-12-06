@@ -36,7 +36,7 @@ STATEMENT_WORDS = {
     "cluster", "observer", "simulate", "run", "record", "save", "plot", "animate",
     "report", "show", "view", "observe", "print", "say", "for", "scan", "sweep",
     "collect", "row", "if", "else", "elif", "otherwise", "fn", "function", "def",
-    "include", "import", "use", "assert", "require",
+    "include", "import", "use", "assert", "require", "seed", "repeat",
 }
 
 # clauses that may carry a plot/animate/view/report/observe onto the next line
@@ -205,6 +205,7 @@ class Parser:
             "collect": self.collect_stmt, "row": self.collect_stmt,
             "if": self.if_stmt,
             "assert": self.assert_stmt, "require": self.assert_stmt,
+            "seed": self.seed_stmt, "repeat": self.repeat_stmt,
             "fn": self.function_def, "function": self.function_def,
             "def": self.function_def,
             "include": self.include_stmt, "import": self.include_stmt,
@@ -215,7 +216,8 @@ class Parser:
             self.error("unknown statement %r" % t.text,
                        hint="statements are: let, fn, include, system, planet, star, "
                             "population, observer, simulate, record, observe, plot, "
-                            "animate, view, report, print, if, for, collect, assert")
+                            "animate, view, report, print, if, for, repeat, collect, "
+                            "assert, seed")
         return fn()
 
     # -- blocks --------------------------------------------------------
@@ -1006,6 +1008,29 @@ class Parser:
             self.skip_newlines()
             node.otherwise = self.block(self.statement)
             break
+        return node
+
+    def seed_stmt(self):
+        t = self.next()
+        return A.SeedStmt(line=t.line, col=t.col, value=self.expression())
+
+    def repeat_stmt(self):
+        """`repeat N [times] [as k] [parallel M] { }`: N trials, numbered from 1
+        in `trial` (or k). Each trial has its own random stream."""
+        t = self.next()
+        count = self.expression()
+        self.eat_word("times", "trials", "runs")
+        name = "trial"
+        if self.eat_word("as", "named"):
+            name = self.expect_ident("a name for the trial number").text
+        node = A.ForStmt(line=t.line, col=t.col, name=name, repeat=True,
+                         start=A.Literal(line=t.line, col=t.col, value=Quantity(1.0)),
+                         stop=count, step=A.Literal(line=t.line, col=t.col,
+                                                    value=Quantity(1.0)))
+        if self.eat_word("parallel", "across", "workers"):
+            node.parallel = self.expression()
+        self.skip_newlines()
+        node.body = self.block(self.statement)
         return node
 
     def assert_stmt(self):

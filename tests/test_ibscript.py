@@ -2425,7 +2425,7 @@ class TestRobustness(unittest.TestCase):
         funcs = sorted(set(Interpreter.FUNCS1) | Interpreter.MATH_FUNCS | Interpreter.LIVE_FUNCS
                        | Interpreter.LIST_FUNCS) + [
             "min", "max", "period_of", "drift", "survived", "max_e", "stop_time", "if",
-            "series", "times"]
+            "series", "times", "uniform", "normal", "random", "choice"]
         atoms = ["0", "1", "-2.5", "3 AU", "1 Msun", "2 yr", "30 km/s", "90 deg", "1e300",
                  "1e-300", '"Earth"', '"x"', "Earth", "pi", "origin", "(1 AU, 0, 0)",
                  "(1,2,3)", "nosuch", "[1, 2]", "[1 AU, 2 AU, 3 AU]", "[]", '["a", 1]',
@@ -2747,6 +2747,94 @@ class TestTypedFunctions(unittest.TestCase):
     def test_unknown_kind_is_a_syntax_error(self):
         with self.assertRaises(ParseError):
             run("fn x(a: wombat) = a")
+
+
+class TestRandomness(unittest.TestCase):
+    def test_seed_makes_runs_repeat(self):
+        src = 'seed 11\nlet a = uniform(1 AU, 2 AU)\nlet b = normal(0, 1, 5)'
+        i, j = run(src), run(src)
+        self.assertEqual(i.env["a"].value, j.env["a"].value)
+        self.assertEqual([q.value for q in i.env["b"]], [q.value for q in j.env["b"]])
+        self.assertTrue(1 <= i.env["a"].value <= 2)
+        self.assertEqual(i.env["a"].dims, units.LENGTH)
+
+    def test_unseeded_run_reports_its_seed(self):
+        i = run('let a = random()')
+        line = [ln for ln in i.lines if "random seed" in ln][0]
+        n = int(re.search(r"seed (\d+)", line).group(1))
+        j = run('seed %d\nlet a = random()' % n)
+        self.assertEqual(i.env["a"].value, j.env["a"].value)
+
+    def test_no_announcement_without_randomness(self):
+        i = run('let a = 1')
+        self.assertFalse(any("random seed" in ln for ln in i.lines))
+
+    def test_distributions(self):
+        i = run('seed 1\nlet n = normal(10 km/s, 2 km/s, 20000)\n'
+                'let l = loguniform(1, 100, 20000)\nlet u = uniform(-1, 1, 20000)\n'
+                'let k = randint(1, 6, 2000)\nlet g = lognormal(1 AU, 0.5, 10)')
+        n = [q.value for q in i.env["n"]]
+        kms = 1e3 * units.YR_S / units.AU_M
+        self.assertAlmostEqual(sum(n) / len(n) / kms, 10, delta=0.1)
+        logs = [math.log10(q.value) for q in i.env["l"]]
+        self.assertAlmostEqual(sum(logs) / len(logs), 1.0, delta=0.03)
+        self.assertTrue(all(-1 <= q.value <= 1 for q in i.env["u"]))
+        self.assertEqual({q.value for q in i.env["k"]}, {1, 2, 3, 4, 5, 6})
+        self.assertTrue(all(q.value > 0 for q in i.env["g"]))
+
+    def test_choice_and_shuffle(self):
+        i = run('seed 3\nlet c = choice(["a", "b"])\nlet s = shuffle([1, 2, 3, 4, 5])')
+        self.assertIn(i.env["c"], ("a", "b"))
+        self.assertEqual(sorted(q.value for q in i.env["s"]), [1, 2, 3, 4, 5])
+
+    def test_bad_arguments(self):
+        for src in ('let x = uniform(1 AU, 1 yr)', 'let x = uniform(2, 1)',
+                    'let x = normal(0, -1)', 'let x = loguniform(0, 1)',
+                    'let x = choice([])', 'let x = choice(3)', 'let x = randint(1.5, 3)',
+                    'let x = random(1, 2)', 'let x = uniform(0, 1, -1)',
+                    'let x = uniform(0, 1, 1e9)', 'seed -1', 'seed 1.5', 'seed "x"'):
+            with self.assertRaises(IBScriptError, msg=src):
+                run(src)
+
+    def test_repeat_binds_trial(self):
+        with tempfile.TemporaryDirectory() as d:
+            run('seed 5\nrepeat 3 {\n  collect trial, uniform(0, 1) into "r.csv"\n}',
+                out_dir=d)
+            with open(os.path.join(d, "r.csv")) as fh:
+                rows = list(csv_reader(fh))
+        self.assertEqual([r[0] for r in rows[1:]], ["1", "2", "3"])
+
+    def test_repeat_named_and_errors(self):
+        i = run('let total = 0\nrepeat 4 times as k {\n  let total = total + k\n}')
+        self.assertEqual(i.env["total"].value, 10)
+        for bad in ('repeat 0 { }', 'repeat 2.5 { }', 'repeat 1 AU { }'):
+            with self.assertRaises(IBScriptError):
+                run(bad)
+
+    def test_trials_are_independent_of_order_and_process(self):
+        body = ' {\n  let a = uniform(0, 1)\n  collect trial, a into "%s"\n}\n'
+        with tempfile.TemporaryDirectory() as d:
+            run('seed 9\nrepeat 6 parallel 3' + body % "p.csv" +
+                'repeat 6' + body % "s.csv", out_dir=d)
+            with open(os.path.join(d, "p.csv")) as a, open(os.path.join(d, "s.csv")) as b:
+                self.assertEqual(a.read(), b.read())
+
+    def test_trial_stream_does_not_disturb_the_main_one(self):
+        a = run('seed 2\nlet x = random()\nlet y = random()')
+        b = run('seed 2\nlet x = random()\nrepeat 3 {\n  let z = random()\n}\n'
+                'let y = random()')
+        self.assertEqual(a.env["y"].value, b.env["y"].value)
+
+    def test_typed_fn_probe_leaves_the_stream_alone(self):
+        a = run('seed 2\nlet x = random()')
+        b = run('seed 2\nfn f(a: number) = a * random()\nlet x = random()')
+        self.assertEqual(a.env["x"].value, b.env["x"].value)
+
+    def test_seed_drives_unseeded_populations(self):
+        src = ('seed 4\npopulation C {\n  count 50\n  imf kroupa\n  radius 1 pc\n}\n'
+               'let m = 0\n')
+        i, j = run(src), run(src)
+        self.assertEqual(i.populations["c"].masses, j.populations["c"].masses)
 
 
 def run_value(interp, expr):

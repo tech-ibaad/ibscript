@@ -204,6 +204,7 @@ class ForStmt(Node):
     body: List[Any] = field(default_factory=list)
     parallel: Any = None
     more: List[Any] = field(default_factory=list)   # further ForStmt specs: a grid
+    repeat: bool = False         # written `repeat N { }`: trials 1..N
 
 
 @dataclass
@@ -226,6 +227,11 @@ class FunctionDef(Node):
     body: Any = None             # an expression
     types: List[Any] = field(default_factory=list)   # a TypeSpec or None per parameter
     returns: Any = None          # a TypeSpec or None
+
+
+@dataclass
+class SeedStmt(Node):
+    value: Any = None
 
 
 @dataclass

@@ -147,6 +147,19 @@ class SimulateStmt(Node):
     softening: Any = None
     until: Any = None            # stop condition, checked at every snapshot
     options: Dict[str, Any] = field(default_factory=dict)
+    events: List[Any] = field(default_factory=list)  # `on COND { }` blocks
+
+
+@dataclass
+class Event(Node):
+    condition: Any = None
+    body: List[Any] = field(default_factory=list)
+    once: bool = False
+
+
+@dataclass
+class StopStmt(Node):
+    """`stop`, inside an `on` block: end the run here."""
 
 
 @dataclass

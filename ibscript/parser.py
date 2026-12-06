@@ -26,7 +26,7 @@ SIM_CLAUSES = {
     "snapshots", "softening", "soften", "tolerance", "tol", "accuracy", "theta",
     "opening", "collisions", "merging", "merge", "tree", "barnes_hut", "octree",
     "relativity", "relativistic", "gr", "checkpoint", "checkpointing", "every",
-    "resume", "continue", "restart", "until", "stop", "checking", "check",
+    "resume", "continue", "restart", "until", "stop", "checking", "check", "on",
 }
 
 # words that start a statement; a line beginning with one of these is never a
@@ -38,6 +38,8 @@ STATEMENT_WORDS = {
     "collect", "row", "if", "else", "elif", "otherwise", "fn", "function", "def",
     "include", "import", "use", "assert", "require", "seed", "repeat",
 }
+# (`stop` starts a statement inside an `on` block, but is left out of
+# STATEMENT_WORDS so that `simulate ...` may still wrap onto `stop when`)
 
 # clauses that may carry a plot/animate/view/report/observe onto the next line
 OUTPUT_CLAUSES = {
@@ -206,6 +208,7 @@ class Parser:
             "if": self.if_stmt,
             "assert": self.assert_stmt, "require": self.assert_stmt,
             "seed": self.seed_stmt, "repeat": self.repeat_stmt,
+            "stop": self.stop_stmt,
             "fn": self.function_def, "function": self.function_def,
             "def": self.function_def,
             "include": self.include_stmt, "import": self.include_stmt,
@@ -697,7 +700,9 @@ class Parser:
                 while self.peek(k).kind == NEWLINE:
                     k += 1
                 nxt = self.peek(k)
-                if nxt.kind == IDENT and nxt.text.lower() in SIM_CLAUSES:
+                if nxt.kind == IDENT and nxt.text.lower() in SIM_CLAUSES and not (
+                        nxt.text.lower() == "stop" and
+                        self.peek(k + 1).text.lower() not in ("when", "if")):
                     for _ in range(k):
                         self.next()
                 else:
@@ -751,6 +756,17 @@ class Parser:
                 self.next()
                 self.eat_word("every")
                 node.options["check_every"] = self.expression()
+            elif w in ("on", "when", "whenever"):
+                tok = self.next()
+                ev = A.Event(line=tok.line, col=tok.col, condition=self.expression())
+                if self.eat_word("once"):
+                    ev.once = True
+                self.skip_newlines()
+                if not self.peek().is_op("{"):
+                    self.error("expected `{` and what to do when the condition becomes "
+                               "true: on separation(A, B) < 1 AU { print time() }")
+                ev.body = self.block(self.statement)
+                node.events.append(ev)
             elif w in ("until", "stop"):
                 tok = self.next()
                 if w == "stop" and not self.eat_word("when", "if"):
@@ -1043,6 +1059,11 @@ class Parser:
             node.otherwise = self.block(self.statement)
             break
         return node
+
+    def stop_stmt(self):
+        t = self.next()
+        self.eat_word("run", "simulation", "here")
+        return A.StopStmt(line=t.line, col=t.col)
 
     def seed_stmt(self):
         t = self.next()

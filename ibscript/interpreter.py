@@ -289,6 +289,7 @@ class Interpreter(WorldsMixin):
             A.AssertStmt: self.do_assert,
             A.SeedStmt: self.do_seed,
             A.SystemTemplate: self.do_template,
+            A.StopStmt: self.do_stop,
             A.FunctionDef: self.do_function,
             A.IncludeStmt: self.do_include,
         }.get(type(node))
@@ -2465,12 +2466,30 @@ class Interpreter(WorldsMixin):
             if "theta" in opts else 0.5
         relativity = sysdef.relativity or bool(opts.get("relativity"))
         stop = None
-        if node.until is not None:
+        stopped_by = []
+        if node.events:
+            self._check_event_bodies(node.events)
+        if node.until is not None or node.events:
+            was_true = [False] * len(node.events)
+            spent = [False] * len(node.events)
+
             def stop_when(t):
                 self.live = t
                 self._metric_cache = {}
                 try:
-                    return self.truth(self.eval(node.until), node.until)
+                    for k, ev in enumerate(node.events):
+                        if spent[k]:
+                            continue
+                        now = self.truth(self.eval(ev.condition), ev.condition)
+                        if now and not was_true[k]:
+                            spent[k] = ev.once
+                            if self._fire(ev, t):
+                                stopped_by.append(ev)
+                                return True
+                            self._metric_cache = {}
+                        was_true[k] = now
+                    return node.until is not None and \
+                        self.truth(self.eval(node.until), node.until)
                 finally:
                     self.live = None
             stop = stop_when
@@ -2505,8 +2524,10 @@ class Interpreter(WorldsMixin):
         if desc and desc != "Newtonian point masses":
             self.echo("  forces: " + desc)
         if traj.stopped_at is not None:
-            self.echo("  stopped at t = %s %s: the `until` condition became true"
-                      % (_fmt(Quantity(traj.stopped_at, TIME).to(tu)), tu))
+            self.echo("  stopped at t = %s %s: %s"
+                      % (_fmt(Quantity(traj.stopped_at, TIME).to(tu)), tu,
+                         "`stop` in the `on` block of line %d" % stopped_by[0].line
+                         if stopped_by else "the `until` condition became true"))
         if traj.resumed_from:
             self.echo("  resumed from a checkpoint at t = %s yr"
                       % _fmt(traj.resumed_from))
@@ -2526,6 +2547,48 @@ class Interpreter(WorldsMixin):
             self.echo("  warning: energy drifted by %.3g - try a smaller `step` or "
                       "`using yoshida`" % drift)
         return traj
+
+    EVENT_STATEMENTS = (A.LetStmt, A.PrintStmt, A.AssertStmt, A.IfStmt, A.CollectStmt,
+                        A.StopStmt)
+
+    def _check_event_bodies(self, events):
+        def walk(stmts):
+            for s in stmts:
+                if not isinstance(s, self.EVENT_STATEMENTS) and \
+                        type(s).__name__ not in ("BurnStmt", "SetBodyStmt"):
+                    self.fail("%s cannot be used inside an `on` block, which runs in "
+                              "the middle of a simulation"
+                              % _statement_name(s), s,
+                              hint="an `on` block may use let, print, assert, if, "
+                                   "collect, burn and stop")
+                if isinstance(s, A.IfStmt):
+                    for _cond, body in s.branches:
+                        walk(body)
+                    walk(s.otherwise or [])
+        for ev in events:
+            walk(ev.body)
+
+    def _fire(self, ev, live):
+        """Run an `on` block at the step its condition became true. Returns
+        true if it asked the run to stop."""
+        self.event_stop = False
+        self.in_event = getattr(self, "in_event", 0) + 1
+        try:
+            for stmt in ev.body:
+                self.exec_stmt(stmt)
+                if self.event_stop:
+                    break
+        finally:
+            self.in_event -= 1
+            self.live = live          # a statement may have read another state
+        return self.event_stop
+
+    def do_stop(self, node):
+        if not getattr(self, "in_event", 0):
+            self.fail("`stop` only means something inside an `on` block of a "
+                      "simulate statement", node,
+                      hint="to end a whole run early, use `simulate ... until COND`")
+        self.event_stop = True
 
     def need_run(self, node, what):
         if self.run is None:
@@ -4042,6 +4105,15 @@ def _sweep_worker(item):
         error = str(exc)
     printed = [ln for ln in interp.lines[lines_before:]]
     return index, list(interp.collect_buffer), printed, error, interp.random_used
+
+
+def _statement_name(node):
+    words = {"SimulateStmt": "simulate", "SystemDecl": "system", "ForStmt": "a sweep",
+             "RecordStmt": "record", "PlotStmt": "plot", "ReportStmt": "report",
+             "FunctionDef": "fn", "IncludeStmt": "include", "SeedStmt": "seed",
+             "SystemTemplate": "system template", "ObserveStmt": "observe",
+             "AnimateStmt": "animate", "ViewStmt": "view"}
+    return words.get(type(node).__name__, type(node).__name__)
 
 
 class Namespace:

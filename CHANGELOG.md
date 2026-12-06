@@ -47,6 +47,9 @@ running under every later 1.x.
   `randint`, `choice`, `shuffle`; `seed N`; an unseeded script prints the seed
   it chose. `repeat N [parallel M] { }` for Monte Carlo runs, with a separate
   stream per trial so serial and parallel runs agree.
+- `simulate ... on COND { ... }` runs a block each time a condition becomes
+  true during a run, without stopping it; `once`; `stop` inside the block
+  ends the run.
 - `include "lib.ibs" as lib` keeps a library's variables, functions and
   templates in their own namespace: `lib.f(x)`, `lib.x`, `system lib.Pair(...)`.
 - System templates: `system template Pair(a: length, e) { ... }`, built with

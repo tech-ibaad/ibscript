@@ -2957,6 +2957,77 @@ class TestNamedIncludes(unittest.TestCase):
         self.assertEqual(i.env["q"].value, 99)
 
 
+class TestEvents(unittest.TestCase):
+    ECC = ('system {\n  body Star { mass 1 Msun }\n'
+           '  body P { mass 1e-9 Msun; orbit Star { a 1 AU; e 0.5 } }\n}\n')
+
+    def test_fires_on_each_rising_edge(self):
+        i = run(self.ECC + 'let n = 0\nlet ts = []\n'
+                'simulate 3.2 yr step 1 day using leapfrog\n'
+                '  on distance(P) < 0.6 AU {\n'
+                '    let n = n + 1\n    let ts = append(ts, time())\n  }\n')
+        self.assertEqual(i.env["n"].value, 4)          # t = 0, 1, 2, 3 yr
+        for k, t in enumerate(i.env["ts"]):
+            self.assertAlmostEqual(t.value, k, delta=0.06)
+
+    def test_once(self):
+        i = run(self.ECC + 'let n = 0\nsimulate 3.2 yr step 1 day '
+                'on distance(P) < 0.6 AU once { let n = n + 1 }')
+        self.assertEqual(i.env["n"].value, 1)
+
+    def test_stop_ends_the_run(self):
+        i = run(self.ECC + 'simulate 10 yr step 1 day on distance(P) < 0.6 AU {\n'
+                '  if time() > 1.5 yr { stop }\n}\n'
+                'let t = stop_time()\nlet s = stopped()')
+        self.assertAlmostEqual(i.env["t"].value, 2.0, delta=0.06)
+        self.assertEqual(i.env["s"].value, 1)
+        self.assertTrue(any("`stop` in the `on` block" in ln for ln in i.lines))
+
+    def test_events_and_until_together(self):
+        i = run(self.ECC + 'let n = 0\nsimulate 10 yr step 1 day\n'
+                '  on distance(P) > 1.4 AU { let n = n + 1 }\n  until time() > 2.6 yr')
+        self.assertEqual(i.env["n"].value, 3)          # aphelia at 0.5, 1.5, 2.5 yr
+
+    def test_collect_in_an_event(self):
+        with tempfile.TemporaryDirectory() as d:
+            run(self.ECC + 'simulate 2.2 yr step 1 day on distance(P) > 1.45 AU {\n'
+                '  collect time(), distance(P) into "ap.csv"\n}', out_dir=d)
+            with open(os.path.join(d, "ap.csv")) as fh:
+                rows = list(csv_reader(fh))
+        self.assertEqual(len(rows), 3)
+
+    def test_events_in_a_parallel_sweep(self):
+        with tempfile.TemporaryDirectory() as d:
+            run('for ecc in 0.3, 0.5 parallel 2 {\n'
+                '  system {\n    body Star { mass 1 Msun }\n'
+                '    body P { mass 1e-9 Msun; orbit Star { a 1 AU; e ecc } }\n  }\n'
+                '  let n = 0\n'
+                '  simulate 3.2 yr step 1 day on distance(P) < 0.8 AU { let n = n + 1 }\n'
+                '  collect ecc, n into "s.csv"\n}', out_dir=d)
+            with open(os.path.join(d, "s.csv")) as fh:
+                rows = list(csv_reader(fh))[1:]
+        self.assertEqual([r[1] for r in rows], ["4", "4"])
+
+    def test_disallowed_statements_and_stray_stop(self):
+        for body in ('simulate 1 yr step 1 day', 'system { body Q { mass 1 Msun } }',
+                     'plot orbits into "x.svg"', 'if 1 { record P.position into "x.csv" }'):
+            with self.assertRaises(IBScriptError) as ctx:
+                run(self.ECC + 'simulate 1 yr step 1 day on time() > 0 {\n  %s\n}' % body)
+            self.assertIn("inside an `on` block", ctx.exception.message)
+        with self.assertRaises(IBScriptError):
+            run('stop')
+
+    def test_error_in_an_event_points_at_it(self):
+        with self.assertRaises(IBScriptError) as ctx:
+            run(self.ECC + 'simulate 1 yr step 1 day on time() > 0.5 yr {\n'
+                '  print nosuch\n}')
+        self.assertEqual(ctx.exception.line, 6)
+
+    def test_simulate_still_wraps_onto_stop_when(self):
+        i = run(self.ECC + 'simulate 10 yr step 1 day\n  stop when time() > 1 yr')
+        self.assertAlmostEqual(i.run.stopped_at, 1.0, delta=0.01)
+
+
 def run_value(interp, expr):
     from ibscript.parser import Parser
     return interp.eval(Parser(expr).expression()).value

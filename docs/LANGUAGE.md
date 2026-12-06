@@ -559,6 +559,41 @@ for a = 1.1 AU to 1.6 AU in 30 steps parallel 8 {
 }
 ```
 
+### Events: `on` blocks
+
+An `on COND { ... }` clause runs its block at the step where the condition
+becomes true. The run then carries on, so one simulation can note every close
+approach, every periapsis passage or the moment an orbit opens up:
+
+```ibscript
+let passes = 0
+simulate 100 yr step 1 day using leapfrog
+  on distance(Comet) < 0.6 AU {
+    let passes = passes + 1
+    print "passage {passes}: inside 0.6 AU at t = {time():.2f}"
+    collect time(), speed(Comet) into "perihelia.csv"
+  }
+  on unbound(Comet) once {
+    print "ejected at {time()}"
+    stop
+  }
+```
+
+- A block fires each time its condition goes from false to true, not on every
+  step while it stays true. A condition already true at the first check fires
+  once there. `once` after the condition fires the block at most one time.
+- Inside the block, the [current-state functions](#measuring-a-run) such as
+  `time()` and `distance(A)` read the step being checked.
+- A block may use `let`, `print`, `assert`, `if`, `collect`, `burn` (see
+  [Changing a run](#changing-a-run)) and `stop`, which ends the run there just
+  as `until` would. Statements that would start another run or write a file
+  from the whole run (`simulate`, `system`, `record`, `plot` and so on) are
+  refused before the run starts.
+- A `simulate` may have any number of `on` clauses as well as an `until`.
+  `checking every DT` spaces out the checks of all of them.
+- Output printed by a block appears before the `simulated ...` summary line,
+  because the run has not finished when it is printed.
+
 Which integrator? For planetary systems, `whfast`; if planets may come close
 to each other, `hybrid`; for close encounters or very high eccentricity where
 you want a guaranteed accuracy, `bs` with a `tolerance`. Away from planetary

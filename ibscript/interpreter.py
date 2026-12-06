@@ -192,6 +192,8 @@ class Interpreter(WorldsMixin):
         self.functions = {}
         self.asserts_passed = 0
         self.templates = {}          # system templates, by lower-case name
+        self.namespaces = {}         # `include "x" as lib`: lib -> Namespace
+        self.current_ns = None       # the namespace of the function being run
         self.seed = None             # the script's seed, once known
         self._rng = None             # the random stream in use
         self.trial_key = None        # the sweep trial being run, if any
@@ -335,6 +337,12 @@ class Interpreter(WorldsMixin):
                 scope = self.scopes[-1]
                 if key in scope:
                     return scope[key]
+            ns = self.current_ns
+            if ns is not None:
+                if key in ns.env:
+                    return ns.env[key]
+                if key.lower() in ns.env:
+                    return ns.env[key.lower()]
             if key in self.overrides:
                 self.overrides_used.add(key)
             if key in self.env:
@@ -377,6 +385,14 @@ class Interpreter(WorldsMixin):
         if t is A.Call:
             return self.eval_call(node)
         if t is A.Attribute:
+            ns = self.namespaces.get(node.path[0].lower())
+            if ns is not None and len(node.path) == 2:
+                key = node.path[1]
+                for k in (key, key.lower()):
+                    if k in ns.env:
+                        return ns.env[k]
+                self.fail("%s has no variable %r" % (ns.name, key), node,
+                          hint=ns.contents())
             self.fail("%r cannot be used as a value here" % ".".join(node.path), node)
         self.fail("cannot evaluate %s" % t.__name__, node)
 
@@ -594,8 +610,9 @@ class Interpreter(WorldsMixin):
                     self.fail("`times()` needs a simulation first", node)
                 return [Quantity(t, TIME) for t in base.times]
             return self.series_values(node)[0]
-        if name in self.functions:
-            return self.call_function(name, node)
+        fn = self.find_function(name, node)
+        if fn is not None:
+            return self.call_function(name, node, fn)
         if name in self.BODY_FUNCS:
             bodies = self._body_names()
             args = [self._arg(a, bodies) for a in node.args]
@@ -1093,6 +1110,9 @@ class Interpreter(WorldsMixin):
                                 line=node.line, col=node.col)
 
     def _name_defined(self, name):
+        ns = self.current_ns
+        if ns is not None and (name in ns.env or name.lower() in ns.env):
+            return True
         return (self.scopes and name in self.scopes[-1]) or name in self.env \
             or name.lower() in self.env or name.lower() in self.CONSTANTS
 
@@ -1101,8 +1121,25 @@ class Interpreter(WorldsMixin):
                   "density", "flux", "irradiance", "energy", "momentum", "frequency",
                   "number", "dimensionless", "ratio", "count"}
 
-    def call_function(self, name, node):
-        fn = self.functions[name]
+    def find_function(self, name, node=None):
+        """A user function: `lib.f` from a named include; a bare name from the
+        namespace of the function now running, then the script's own."""
+        if "." in name:
+            prefix, _, rest = name.partition(".")
+            ns = self.namespaces.get(prefix)
+            if ns is None:
+                self.fail("no library named %r: include one with "
+                          "`include \"file.ibs\" as %s`" % (prefix, prefix), node)
+            if rest not in ns.functions:
+                self.fail("%s has no function %s()" % (ns.name, rest), node,
+                          hint=ns.contents())
+            return ns.functions[rest]
+        if self.current_ns is not None and name in self.current_ns.functions:
+            return self.current_ns.functions[name]
+        return self.functions.get(name)
+
+    def call_function(self, name, node, fn=None):
+        fn = fn or self.functions[name]
         if len(node.args) != len(fn.params):
             self.fail("%s() takes %d argument%s, got %d"
                       % (name, len(fn.params), "" if len(fn.params) == 1 else "s",
@@ -1128,6 +1165,8 @@ class Interpreter(WorldsMixin):
                 self._check_type(spec, value, "%s() expects %s to be" % (name, pname), a)
         self.scopes.append(dict(zip(fn.params, args)))
         self.call_depth += 1
+        saved_ns = self.current_ns
+        self.current_ns = getattr(fn, "ns", None)
         try:
             if fn.returns is not None:
                 result = self.eval(fn.body)
@@ -1139,6 +1178,7 @@ class Interpreter(WorldsMixin):
                 exc.line, exc.col = node.line, node.col
             raise
         finally:
+            self.current_ns = saved_ns
             self.call_depth -= 1
             self.scopes.pop()
 
@@ -1405,6 +1445,12 @@ class Interpreter(WorldsMixin):
             text = fh.read()
         program = parse(text, path)
         saved = self.source, self.filename
+        before = None
+        if node.alias:
+            if node.alias.lower() in self.BODY_FUNCS or node.alias.lower() in self.CONSTANTS:
+                self.fail("%r is a built-in name; choose another for the library"
+                          % node.alias, node)
+            before = (dict(self.env), dict(self.functions), dict(self.templates))
         self.source, self.filename = text, path
         self.including.append(path)
         try:
@@ -1413,6 +1459,24 @@ class Interpreter(WorldsMixin):
         finally:
             self.including.pop()
             self.source, self.filename = saved
+            if before is not None:
+                self._make_namespace(node, path, before)
+
+    def _make_namespace(self, node, path, before):
+        """Move everything the library defined into its own namespace and put
+        back any of the script's names it overwrote."""
+        env0, fns0, tpls0 = before
+        ns = Namespace(node.alias, os.path.basename(path))
+        for store, old, dest in ((self.env, env0, ns.env),
+                                 (self.functions, fns0, ns.functions),
+                                 (self.templates, tpls0, ns.templates)):
+            for k in list(store):
+                if k not in old or store[k] is not old[k]:
+                    dest[k] = store.pop(k)
+            store.update({k: v for k, v in old.items() if k not in store})
+        for item in list(ns.functions.values()) + list(ns.templates.values()):
+            item.ns = ns
+        self.namespaces[node.alias.lower()] = ns
 
     def do_print(self, node):
         parts = []
@@ -1739,7 +1803,20 @@ class Interpreter(WorldsMixin):
         """`system Pair(1 AU, 0.1) { extra bodies }`: build the template's
         system with its parameters set, plus whatever the block adds. A body
         in the block with the same name as one in the template replaces it."""
-        tpl = self.templates.get(node.template.lower())
+        tname = node.template.lower()
+        if "." in tname:
+            prefix, _, rest = tname.partition(".")
+            ns = self.namespaces.get(prefix)
+            if ns is None:
+                self.fail("no library named %r" % prefix, node)
+            tpl = ns.templates.get(rest)
+            if tpl is None:
+                self.fail("%s has no system template %r" % (ns.name, rest), node,
+                          hint=ns.contents())
+        elif self.current_ns is not None and tname in self.current_ns.templates:
+            tpl = self.current_ns.templates[tname]
+        else:
+            tpl = self.templates.get(tname)
         if tpl is None:
             known = ", ".join(sorted(t.name for t in self.templates.values()))
             self.fail("unknown system template %r" % node.template, node,
@@ -1764,6 +1841,8 @@ class Interpreter(WorldsMixin):
         merged = A.SystemDecl(line=node.line, col=node.col, name=tpl.name, units=units,
                               bodies=bodies, options=list(base.options) + list(node.options))
         self.scopes.append(dict(zip(tpl.params, args)))
+        saved_ns = self.current_ns
+        self.current_ns = getattr(tpl, "ns", None)
         try:
             return self.do_system(merged)
         except IBScriptError as exc:
@@ -1771,6 +1850,7 @@ class Interpreter(WorldsMixin):
                 exc.hint = "while building %s(...) for line %d" % (tpl.name, node.line)
             raise
         finally:
+            self.current_ns = saved_ns
             self.scopes.pop()
 
     def do_system(self, node):
@@ -3962,6 +4042,27 @@ def _sweep_worker(item):
         error = str(exc)
     printed = [ln for ln in interp.lines[lines_before:]]
     return index, list(interp.collect_buffer), printed, error, interp.random_used
+
+
+class Namespace:
+    """What one `include "file" as name` defined."""
+
+    def __init__(self, name, filename):
+        self.name, self.filename = name, filename
+        self.env, self.functions, self.templates = {}, {}, {}
+
+    def contents(self):
+        parts = []
+        if self.functions:
+            parts.append("functions: " + ", ".join(
+                "%s.%s()" % (self.name, f) for f in sorted(self.functions)))
+        if self.templates:
+            parts.append("templates: " + ", ".join(
+                "%s.%s" % (self.name, t.name) for t in self.templates.values()))
+        if self.env:
+            parts.append("variables: " + ", ".join(
+                "%s.%s" % (self.name, v) for v in sorted(self.env)))
+        return "%s defines %s" % (self.filename, "; ".join(parts) or "nothing")
 
 
 class _ProbeTooLong(Exception):

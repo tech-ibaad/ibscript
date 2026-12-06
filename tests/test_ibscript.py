@@ -2896,6 +2896,67 @@ class TestSystemTemplates(unittest.TestCase):
         self.assertAlmostEqual(i.system.bodies[2].position[0], 2.0, delta=0.05)
 
 
+class TestNamedIncludes(unittest.TestCase):
+    LIB = ('let x = 99\nlet scale = 2\n'
+           'fn period(a: length, M: mass) -> time = 2 * pi * sqrt(a^3 / (g_const * M))\n'
+           'fn half(a: length, M: mass) = period(a, M) / 2 + x * 0 yr\n'
+           'fn scaled(v) = v * scale\n'
+           'system template Pair(a2: length) {\n'
+           '  body Star { mass 1 Msun }\n'
+           '  body P { mass 1 Mjup; orbit Star { a a2 } }\n'
+           '}\n')
+
+    def main(self, src):
+        d = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, d)
+        with open(os.path.join(d, "orbits.ibs"), "w") as fh:
+            fh.write(self.LIB)
+        path = os.path.join(d, "main.ibs")
+        with open(path, "w") as fh:
+            fh.write(src)
+        return ibscript.run_file(path, quiet=True)
+
+    def test_names_live_in_the_namespace(self):
+        i = self.main('let x = 1\nfn period(a) = 42\ninclude "orbits.ibs" as orb\n'
+                      'let p = orb.period(1 AU, 1 Msun)\nlet h = orb.half(1 AU, 1 Msun)\n'
+                      'let ox = orb.x\nlet mine = period(1)\nlet s = "{orb.scale}"')
+        self.assertAlmostEqual(i.env["p"].value, 1.0, delta=1e-4)
+        self.assertAlmostEqual(i.env["h"].value, 0.5, delta=1e-4)
+        self.assertEqual((i.env["ox"].value, i.env["x"].value, i.env["mine"].value),
+                         (99, 1, 42))
+        self.assertEqual(i.env["s"], "2")
+        self.assertNotIn("scale", i.env)
+        self.assertNotIn("half", i.functions)
+
+    def test_library_functions_see_library_variables_not_the_scripts(self):
+        i = self.main('include "orbits.ibs" as orb\nlet scale = 10\nlet y = orb.scaled(3)')
+        self.assertEqual(i.env["y"].value, 6)
+
+    def test_template_from_a_library(self):
+        i = self.main('include "orbits.ibs" as orb\nsystem orb.Pair(2 AU)')
+        self.assertEqual([b.name for b in i.system.bodies], ["Star", "P"])
+
+    def test_errors_list_what_the_library_has(self):
+        for src, needle in (('orb.nope(1)', "orb has no function nope()"),
+                            ('orb.nope', "orb has no variable 'nope'"),
+                            ('zz.f(1)', "no library named 'zz'")):
+            with self.assertRaises(IBScriptError) as ctx:
+                self.main('include "orbits.ibs" as orb\nlet v = ' + src)
+            self.assertIn(needle, ctx.exception.message)
+        with self.assertRaises(IBScriptError) as ctx:
+            self.main('include "orbits.ibs" as orb\nsystem orb.Nope(1 AU)')
+        self.assertIn("orb.Pair", ctx.exception.hint)
+
+    def test_two_aliases_are_independent(self):
+        i = self.main('include "orbits.ibs" as a\ninclude "orbits.ibs" as b\n'
+                      'let p = a.period(1 AU, 1 Msun) + b.period(4 AU, 1 Msun)')
+        self.assertAlmostEqual(i.env["p"].value, 9.0, delta=1e-3)
+
+    def test_plain_include_still_shares(self):
+        i = self.main('include "orbits.ibs"\nlet p = period(1 AU, 1 Msun)\nlet q = x')
+        self.assertEqual(i.env["q"].value, 99)
+
+
 def run_value(interp, expr):
     from ibscript.parser import Parser
     return interp.eval(Parser(expr).expression()).value

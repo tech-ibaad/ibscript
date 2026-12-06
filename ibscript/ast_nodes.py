@@ -253,6 +253,7 @@ class AssertStmt(Node):
 @dataclass
 class IncludeStmt(Node):
     path: str = ""
+    alias: str = ""              # `include "lib.ibs" as lib`
 
 
 @dataclass

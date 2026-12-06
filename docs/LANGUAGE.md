@@ -1051,6 +1051,33 @@ synonyms. Errors point at the line in the included file, a file that ends up
 including itself is reported rather than looping, and `ibs check` checks the
 included files too. Output files still land next to the main script.
 
+### Libraries with their own names
+
+```ibscript
+include "orbits.ibs" as orb
+
+print orb.period(1 AU, 1 Msun) in day
+print orb.G4
+system orb.Pair(2 AU)
+```
+
+With `as NAME`, whatever the file defines (variables, functions and system
+templates) is reached through `NAME.` and stays out of the script's own names.
+Neither side can overwrite the other: if the script and the library both define
+`x`, the script's `x` is still its own after the `include`, and the library's
+functions keep using the library's `x`. Inside the library, functions and
+templates call each other by their bare names as usual.
+
+Asking for something a library does not have lists what it does have:
+
+```
+main.ibs:8:7: runtime error: orb has no function nope()
+hint: orbits.ibs defines functions: orb.half(), orb.period(); templates: orb.Pair; variables: orb.G4, orb.x
+```
+
+A file may be included under two names; each is independent. Systems and
+planets a library builds are not namespaced.
+
 ---
 
 ## `assert` — checks that stop the run

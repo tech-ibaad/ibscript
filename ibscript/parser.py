@@ -260,6 +260,10 @@ class Parser:
             name = self.next().value
         elif self.peek().kind == IDENT and not self.peek().is_op("{"):
             name = self.next().text
+            if self.peek().is_op(".") and self.peek(1).kind == IDENT \
+                    and self.peek(2).is_op("("):
+                self.next()
+                name += "." + self.next().text
         node = A.SystemDecl(line=t.line, col=t.col, name=name or "system")
         if name and self.peek().is_op("(") and self.toks[self.i - 1].kind == IDENT:
             node.template = name
@@ -1155,7 +1159,11 @@ class Parser:
     def include_stmt(self):
         t = self.next()
         tok = self.expect_string("a quoted file name, e.g. include \"common.ibs\"")
-        return A.IncludeStmt(line=t.line, col=t.col, path=tok.value)
+        alias = ""
+        if self.eat_word("as"):
+            alias = self.expect_ident("a name for the library, e.g. include "
+                                      "\"orbits.ibs\" as orb").text
+        return A.IncludeStmt(line=t.line, col=t.col, path=tok.value, alias=alias)
 
     def collect_stmt(self):
         t = self.next()
@@ -1285,25 +1293,35 @@ class Parser:
         if t.kind == IDENT:
             self.next()
             if self.peek().is_op("("):
-                self.next()
-                args = []
-                self.skip_newlines()
-                if not self.peek().is_op(")"):
-                    args.append(self.expression())
-                    while self.peek().is_op(","):
-                        self.next()
-                        self.skip_newlines()
-                        args.append(self.expression())
-                self.skip_newlines()
-                self.expect_op(")")
-                return A.Call(line=t.line, col=t.col, func=t.text.lower(), args=args)
+                return self.primary_call(t, t.text.lower())
             if self.peek().is_op("."):
                 parts = [t.text]
                 while self.peek().is_op("."):
                     self.next()
                     parts.append(self.expect_ident("a field name").text)
+                if len(parts) == 2 and self.peek().is_op("("):
+                    return self.primary_call(t, ".".join(parts).lower())
                 return A.Attribute(line=t.line, col=t.col, path=parts)
             return A.Name(line=t.line, col=t.col, name=t.text)
+        return self.primary_rest(t)
+
+    def primary_call(self, t, func):
+        """`name(args)` or `lib.name(args)`: the `(` is next."""
+        self.next()
+        args = []
+        self.skip_newlines()
+        if not self.peek().is_op(")"):
+            args.append(self.expression())
+            while self.peek().is_op(","):
+                self.next()
+                self.skip_newlines()
+                args.append(self.expression())
+        self.skip_newlines()
+        self.expect_op(")")
+        return A.Call(line=t.line, col=t.col, func=func, args=args)
+
+    def primary_rest(self, t):
+        """The rest of primary(): lists, brackets and vectors."""
         if t.is_op("["):
             self.next()
             items = []

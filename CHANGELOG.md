@@ -47,6 +47,8 @@ running under every later 1.x.
   `randint`, `choice`, `shuffle`; `seed N`; an unseeded script prints the seed
   it chose. `repeat N [parallel M] { }` for Monte Carlo runs, with a separate
   stream per trial so serial and parallel runs agree.
+- `include "lib.ibs" as lib` keeps a library's variables, functions and
+  templates in their own namespace: `lib.f(x)`, `lib.x`, `system lib.Pair(...)`.
 - System templates: `system template Pair(a: length, e) { ... }`, built with
   `system Pair(2 AU, 0.1) { extra bodies }`.
 - Function parameters and results may name their kind: `fn f(a: length, v: km/s) -> time`.

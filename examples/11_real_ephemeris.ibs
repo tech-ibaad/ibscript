@@ -1,0 +1,35 @@
+# The real solar system, at a real instant, against the real sky.
+#
+# `ephemeris horizons` replaces the J2000 mean elements with the actual state
+# vectors NASA/JPL's Horizons service reports for that date. The result is
+# cached under ~/.cache/ibscript, so this only touches the network once; if it
+# cannot reach JPL and has nothing cached it says so and falls back to the mean
+# elements rather than failing.
+
+system "Solar System, 1 January 2026" {
+  ephemeris horizons at "2026-01-01"
+
+  body Sun     { preset sun }
+  body Mercury { preset mercury }
+  body Venus   { preset venus }
+  body Earth   { preset earth }
+  body Moon    { preset moon }
+  body Mars    { preset mars }
+  body Jupiter { preset jupiter }
+  body Saturn  { preset saturn }
+  body Uranus  { preset uranus }
+  body Neptune { preset neptune }
+}
+
+simulate 2 yr step 1 hour using yoshida sample 6 hour
+
+report summary
+report elements of Mercury, Venus, Earth, Mars, Jupiter, Saturn, Uranus, Neptune
+report inclinations of Earth, Mars, Jupiter
+report energy drift
+
+# where each planet sits against the constellations, seen from Earth
+observe sky track of Mars from Earth into "out/real_mars_sky.csv"
+observe sky track of Jupiter from Earth into "out/real_jupiter_sky.csv"
+
+view orbits into "out/real_solar_system.html" trail 1200

@@ -1,0 +1,17 @@
+# Why Mars appears to loop backwards: the sky track of Mars seen from Earth.
+
+system "Sun, Earth, Mars" {
+  body Sun   { preset sun }
+  body Earth { preset earth }
+  body Mars  { preset mars }
+}
+
+simulate 3 yr step 0.25 day using leapfrog sample 1 day
+
+observe sky track of Mars from Earth into "out/mars_sky.csv"
+plot sky into "out/mars_retrograde.svg" title "Mars against the sky, seen from Earth"
+
+observe separation of Mars, Sun from Earth into "out/mars_elongation.csv"
+
+record Earth.elements, Mars.elements every 30 day into "out/planet_elements.csv"
+report elements of Earth, Mars

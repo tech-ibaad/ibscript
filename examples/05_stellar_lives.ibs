@@ -1,0 +1,19 @@
+# How long do stars live, and where do they sit on the HR diagram?
+# (Analytic main-sequence fits plus a crude giant branch - good for intuition,
+#  not for a paper.)
+
+star Proxima { preset proxima }
+star Sun     { mass 1 Msun;    age 4.6 Gyr }
+star Sirius  { mass 2.063 Msun; age 240 Myr }
+star Vega    { mass 2.135 Msun; age 455 Myr }
+star Rigel   { mass 21 Msun;    age 5 Myr }
+
+report star
+report star Sun at 11 Gyr           # the Sun once it has left the main sequence
+report star Rigel at 7 Myr          # and a 21 Msun star after its short life
+
+print "Sun main-sequence lifetime:", ms_lifetime(1 Msun)
+print "Rigel main-sequence lifetime:", ms_lifetime(21 Msun)
+print "A 10 Msun star is", ms_luminosity(10 Msun), "bright"
+
+plot evolution of Sun, Sirius, Rigel into "out/hr_tracks.svg" until 13 Gyr

@@ -1,0 +1,1020 @@
+"""Recursive-descent parser for IBScript."""
+from __future__ import annotations
+
+from . import ast_nodes as A
+from .errors import ParseError
+from .lexer import EOF, IDENT, NEWLINE, NUMBER, OP, STRING, tokenize
+from .units import DIMLESS, Quantity, is_unit, lookup_unit, div_dims, mul_dims, pow_dims
+
+# words that terminate a name list or a bare target
+CLAUSE_WORDS = {
+    "of", "into", "from", "every", "using", "with", "step", "sample", "softening",
+    "at", "until", "over", "around", "between", "and", "to", "title", "projection",
+    "frames", "fps", "trail", "style", "log", "equal", "limit", "samples", "loop",
+    "system", "width", "height", "scale", "seed", "resolution", "across",
+    "azimuth", "elevation", "zoom", "shadows", "dark", "light",
+    "tolerance", "theta", "collisions", "tree", "relativity", "over", "bins",
+    "as", "named", "through", "by", "points", "values", "parallel", "workers",
+}
+
+# clauses that may continue a `simulate` onto the next line; `for` is excluded
+# because it also starts a statement
+SIM_CLAUSES = {
+    "step", "timestep", "dt", "using", "with", "integrator", "sample", "sampling",
+    "snapshots", "softening", "soften", "tolerance", "tol", "accuracy", "theta",
+    "opening", "collisions", "merging", "merge", "tree", "barnes_hut", "octree",
+    "relativity", "relativistic", "gr", "checkpoint", "checkpointing", "every",
+    "resume", "continue", "restart",
+}
+
+INTEGRATORS = {"euler", "leapfrog", "verlet", "kdk", "yoshida", "yoshida4", "rk4",
+               "pefrl", "bs", "bulirsch", "dp54", "rk45", "whfast", "wh",
+               "hybrid", "mercurius"}
+
+PLOT_KINDS = {
+    "orbits": "orbits", "orbit": "orbits", "trajectory": "orbits", "trajectories": "orbits",
+    "energy": "energy", "momentum": "momentum", "separation": "separation",
+    "distance": "separation", "lightcurve": "lightcurve", "rv": "rv",
+    "hr": "hr", "hrd": "hr", "imf": "massfunction", "massfunction": "massfunction",
+    "evolution": "evolution", "track": "evolution", "sky": "sky", "speed": "speed",
+    "elements": "elements", "cluster": "cluster",
+    "inclination": "inclination", "inclinations": "inclination",
+    "eccentricity": "eccentricity", "ecc": "eccentricity",
+    "semimajor": "semimajor", "a": "semimajor",
+    "node": "node", "periapsis": "periapsis",
+    "megno": "megno", "chaos": "megno", "periodogram": "periodogram",
+    "ttv": "ttv", "ttvs": "ttv",
+    "interior": "interior", "structure": "structure", "cutaway": "structure",
+    "planet": "planet", "world": "planet", "globe": "planet",
+    "atmosphere": "atmosphere", "profile": "interior",
+    "rotation": "rotation", "power": "periodogram",
+}
+
+TWO_WORD = {
+    ("energy", "drift"): "energy_drift",
+    ("light", "curve"): "lightcurve",
+    ("radial", "velocity"): "rv",
+    ("mass", "function"): "massfunction",
+    ("hr", "diagram"): "hr",
+    ("sky", "track"): "sky",
+    ("angular", "momentum"): "angular_momentum",
+    ("close", "approaches"): "close_approaches",
+    ("initial", "conditions"): "initial_conditions",
+    ("rotation", "curve"): "rotation",
+    ("transit", "timing"): "ttv",
+    ("mass", "radius"): "mass_radius",
+    ("cross", "section"): "structure",
+    ("timing", "variations"): "ttv",
+    ("secondary", "eclipse"): "secondary",
+    ("phase", "curve"): "phase",
+    ("lyapunov", "time"): "megno",
+}
+
+
+class Parser:
+    def __init__(self, source, filename=None):
+        self.source = source
+        self.filename = filename
+        self.toks = tokenize(source, filename)
+        self.i = 0
+
+    # -- token helpers -------------------------------------------------
+    def peek(self, k=0):
+        j = min(self.i + k, len(self.toks) - 1)
+        return self.toks[j]
+
+    def next(self):
+        t = self.toks[self.i]
+        if t.kind != EOF:
+            self.i += 1
+        return t
+
+    def error(self, msg, tok=None, hint=None):
+        tok = tok or self.peek()
+        raise ParseError(msg, line=tok.line, col=tok.col, source=self.source,
+                         filename=self.filename, hint=hint)
+
+    def skip_newlines(self):
+        while self.peek().kind == NEWLINE or self.peek().is_op(";"):
+            self.next()
+
+    def skip_seps(self):
+        """Skip statement separators inside a block (newline, ';', ',')."""
+        while (self.peek().kind == NEWLINE or self.peek().is_op(";") or self.peek().is_op(",")):
+            self.next()
+
+    def expect_op(self, op):
+        t = self.peek()
+        if not t.is_op(op):
+            self.error("expected %r but found %r" % (op, t.text or "end of input"))
+        return self.next()
+
+    def expect_ident(self, what="a name"):
+        t = self.peek()
+        if t.kind != IDENT:
+            self.error("expected %s but found %r" % (what, t.text or "end of input"))
+        return self.next()
+
+    def expect_string(self, what="a quoted string"):
+        t = self.peek()
+        if t.kind != STRING:
+            self.error("expected %s but found %r" % (what, t.text or "end of input"))
+        return self.next()
+
+    def word(self, k=0):
+        t = self.peek(k)
+        return t.text.lower() if t.kind == IDENT else None
+
+    def eat_word(self, *words):
+        if self.word() in words:
+            return self.next()
+        return None
+
+    # -- program -------------------------------------------------------
+    def parse(self):
+        prog = A.Program(line=1, col=1)
+        self.skip_newlines()
+        while self.peek().kind != EOF:
+            prog.statements.append(self.statement())
+            self.skip_newlines()
+        return prog
+
+    def statement(self):
+        t = self.peek()
+        if t.kind != IDENT:
+            self.error("expected the start of a statement (e.g. system, simulate, "
+                       "plot, report) but found %r" % (t.text or "end of input"))
+        w = t.text.lower()
+        table = {
+            "let": self.let_stmt, "set": self.let_stmt, "define": self.let_stmt,
+            "system": self.system_decl,
+            "star": self.star_decl,
+            "planet": self.planet_decl, "world": self.planet_decl,
+            "population": self.population_decl,
+            "cluster": self.population_decl,
+            "observer": self.observer_decl,
+            "simulate": self.simulate_stmt, "run": self.simulate_stmt,
+            "record": self.record_stmt, "save": self.record_stmt,
+            "plot": self.plot_stmt,
+            "animate": self.animate_stmt,
+            "report": self.report_stmt, "show": self.report_stmt,
+            "view": self.view_stmt,
+            "observe": self.observe_stmt,
+            "print": self.print_stmt, "say": self.print_stmt,
+            "for": self.for_stmt, "scan": self.for_stmt, "sweep": self.for_stmt,
+            "collect": self.collect_stmt, "row": self.collect_stmt,
+        }
+        fn = table.get(w)
+        if fn is None:
+            self.error("unknown statement %r" % t.text,
+                       hint="statements are: let, system, planet, star, population, observer, "
+                            "simulate, record, observe, plot, animate, view, "
+                            "report, print, for, collect")
+        return fn()
+
+    # -- blocks --------------------------------------------------------
+    def block(self, item_parser):
+        self.expect_op("{")
+        items = []
+        self.skip_seps()
+        while not self.peek().is_op("}"):
+            if self.peek().kind == EOF:
+                self.error("unexpected end of file: missing '}'")
+            items.append(item_parser())
+            self.skip_seps()
+        self.expect_op("}")
+        return items
+
+    # -- declarations --------------------------------------------------
+    def let_stmt(self):
+        t = self.next()
+        name = self.expect_ident("a variable name")
+        self.expect_op("=")
+        value = self.expression()
+        return A.LetStmt(line=t.line, col=t.col, name=name.text, value=value)
+
+    def system_decl(self):
+        t = self.next()
+        name = ""
+        if self.peek().kind == STRING:
+            name = self.next().value
+        elif self.peek().kind == IDENT and not self.peek().is_op("{"):
+            name = self.next().text
+        node = A.SystemDecl(line=t.line, col=t.col, name=name or "system")
+        self.expect_op("{")
+        self.skip_seps()
+        while not self.peek().is_op("}"):
+            if self.peek().kind == EOF:
+                self.error("unexpected end of file: missing '}' closing the system block")
+            w = self.word()
+            if w == "units":
+                self.next()
+                for k, v in self.units_block():
+                    node.units[k] = v
+            elif w in ("body", "particle", "planet", "moon"):
+                self.next()
+                node.bodies.append(self.body_decl())
+            else:
+                node.options.append(self.system_option())
+            self.skip_seps()
+        self.expect_op("}")
+        return node
+
+    def units_block(self):
+        pairs = []
+        self.expect_op("{")
+        self.skip_seps()
+        while not self.peek().is_op("}"):
+            key = self.expect_ident("a dimension name (length, mass, time, angle)")
+            if self.peek().is_op(":") or self.peek().is_op("="):
+                self.next()
+            val = self.expect_ident("a unit name")
+            text = val.text
+            while self.peek().is_op("/", "*") and self.peek(1).kind == IDENT:
+                text += self.next().text + self.next().text
+            lookup_unit(text, val.line, val.col)
+            pairs.append((key.text.lower(), text))
+            self.skip_seps()
+        self.expect_op("}")
+        return pairs
+
+    def system_option(self):
+        t = self.expect_ident("a system setting")
+        key = t.text.lower()
+        if key == "from":
+            if self.word() in ("archive", "exoplanet", "nasa", "catalogue", "catalog"):
+                self.next()
+                self.eat_word("archive", "catalogue", "catalog")
+                tok = self.expect_string("a host star name, e.g. \"TRAPPIST-1\"")
+                return A.Prop(line=t.line, col=t.col, key="from_archive", value=None,
+                              extra={"name": tok.value})
+            self.eat_word("population", "cluster")
+            name = self.expect_ident("a population name")
+            return A.Prop(line=t.line, col=t.col, key="from_population", value=None,
+                          extra={"name": name.text})
+        if key in ("relativity", "relativistic", "gr", "post_newtonian"):
+            return A.Prop(line=t.line, col=t.col, key="relativity", value=None,
+                          extra={"flag": True})
+
+        if key in ("potential", "field", "background"):
+            which = self.expect_ident("a potential name (milkyway, plummer, "
+                                      "hernquist, nfw, disc, logarithmic, point)")
+            props = []
+            if self.peek().is_op("{"):
+                props = self.block(self.orbit_free_prop)
+            return A.Prop(line=t.line, col=t.col, key="potential", value=None,
+                          extra={"name": which.text.lower(), "props": props})
+
+        if key in ("ephemeris", "ephem"):
+            src = self.expect_ident("an ephemeris source (horizons)")
+            extra = {"source": src.text.lower()}
+            if self.eat_word("at", "on", "for"):
+                tok = self.peek()
+                if tok.kind == STRING:
+                    extra["epoch"] = self.next().value
+                elif tok.kind == IDENT and tok.text.lower() in ("now", "today"):
+                    self.next()
+                    extra["epoch"] = "now"
+                else:
+                    self.error("expected a quoted date such as \"2026-09-12\", or `now`",
+                               tok)
+            return A.Prop(line=t.line, col=t.col, key="ephemeris", value=None, extra=extra)
+
+        if key in ("frame", "integrator", "center"):
+            v = self.expect_ident("a value")
+            return A.Prop(line=t.line, col=t.col, key=key, value=None, extra={"name": v.text.lower()})
+        if self.peek().kind in (NEWLINE, EOF) or self.peek().is_op(";", "}"):
+            return A.Prop(line=t.line, col=t.col, key=key, value=None, extra={"flag": True})
+        return A.Prop(line=t.line, col=t.col, key=key, value=self.expression())
+
+    def orbit_free_prop(self):
+        """A plain `key value` line, used inside potential blocks."""
+        t = self.expect_ident("a property name")
+        if self.peek().is_op("=") or self.peek().is_op(":"):
+            self.next()
+        return A.Prop(line=t.line, col=t.col, key=t.text.lower(),
+                      value=self.expression())
+
+    def body_decl(self):
+        name = self.expect_ident("a body name")
+        node = A.BodyDecl(line=name.line, col=name.col, name=name.text)
+        if self.peek().is_op("{"):
+            node.props = self.block(self.body_prop)
+        return node
+
+    def body_prop(self):
+        t = self.expect_ident("a body property")
+        key = t.text.lower()
+        aliases = {"position": "at", "pos": "at", "r": "at", "v": "velocity",
+                   "vel": "velocity", "m": "mass", "rad": "radius", "temp": "temperature",
+                   "teff": "temperature", "lum": "luminosity", "l": "luminosity",
+                   "spin": "rotation", "day": "rotation", "obliquity": "tilt",
+                   "ring": "rings", "atmo": "atmosphere", "clouds": "atmosphere"}
+        key = aliases.get(key, key)
+
+        if key in ("orbit", "orbiting", "orbits"):
+            parent = self.expect_ident("the name of the body being orbited")
+            elems = {}
+            if self.peek().is_op("{"):
+                for p in self.block(self.orbit_prop):
+                    elems[p.key] = p.value
+            return A.Prop(line=t.line, col=t.col, key="orbit", value=None,
+                          extra={"parent": parent.text, "elements": elems})
+
+        if key == "velocity":
+            if self.word() in ("circular", "kepler", "keplerian"):
+                self.next()
+                self.eat_word("around", "about", "orbiting")
+                parent = self.expect_ident("the name of the central body")
+                return A.Prop(line=t.line, col=t.col, key="velocity", value=None,
+                              extra={"circular": parent.text})
+            return A.Prop(line=t.line, col=t.col, key="velocity", value=self.expression())
+
+        if key in ("preset", "like", "template"):
+            tok = self.next()
+            if tok.kind not in (IDENT, STRING):
+                self.error("expected a preset name", tok)
+            return A.Prop(line=t.line, col=t.col, key="preset", value=None,
+                          extra={"name": tok.value if tok.kind == STRING else tok.text})
+
+        if key in ("interior", "surface", "atmosphere") and self.peek().is_op("{"):
+            items = self.planet_block(key)
+            return A.Prop(line=t.line, col=t.col, key="planet_block", value=None,
+                          extra={"kind": key, "items": items})
+        if key in ("model", "design", "world"):
+            tok = self.next()
+            if tok.kind not in (IDENT, STRING):
+                self.error("expected the name of a `planet` declared earlier", tok)
+            return A.Prop(line=t.line, col=t.col, key="model", value=None,
+                          extra={"name": tok.value if tok.kind == STRING else tok.text})
+
+        if key in ("horizons", "spk", "naif"):
+            tok = self.next()
+            if tok.kind not in (IDENT, STRING, NUMBER):
+                self.error("expected a Horizons object id", tok)
+            return A.Prop(line=t.line, col=t.col, key="horizons", value=None,
+                          extra={"name": tok.text})
+
+        if key in ("map", "texture"):
+            tok = self.next()
+            if tok.kind not in (IDENT, STRING):
+                self.error("expected a map name such as \"earth\", or `none`", tok)
+            return A.Prop(line=t.line, col=t.col, key="map", value=None,
+                          extra={"name": tok.value if tok.kind == STRING else tok.text})
+
+        if key in ("appearance", "look", "type", "surface", "surface2", "shade"):
+            tok = self.next()
+            if tok.kind not in (IDENT, STRING):
+                self.error("expected a name or quoted value for %r" % key, tok)
+            canon = {"look": "appearance", "type": "appearance",
+                     "shade": "surface2"}.get(key, key)
+            return A.Prop(line=t.line, col=t.col, key=canon, value=None,
+                          extra={"name": tok.value if tok.kind == STRING else tok.text})
+
+        if key in ("color", "colour", "label"):
+            tok = self.next()
+            if tok.kind not in (IDENT, STRING):
+                self.error("expected a colour name or string", tok)
+            return A.Prop(line=t.line, col=t.col, key="color", value=None,
+                          extra={"name": tok.value if tok.kind == STRING else tok.text})
+
+        if key in ("fixed", "anchored", "static"):
+            return A.Prop(line=t.line, col=t.col, key="fixed", value=None, extra={"flag": True})
+
+        return A.Prop(line=t.line, col=t.col, key=key, value=self.expression())
+
+    def orbit_prop(self):
+        t = self.expect_ident("an orbital element")
+        key = t.text.lower()
+        aliases = {
+            "a": "a", "semimajor": "a", "semi_major_axis": "a", "sma": "a", "axis": "a",
+            "e": "e", "eccentricity": "e", "ecc": "e",
+            "i": "i", "inc": "i", "inclination": "i",
+            "node": "node", "raan": "node", "omega_big": "node", "longitude_of_node": "node",
+            "peri": "peri", "periapsis": "peri", "argument": "peri", "arg_peri": "peri",
+            "omega": "peri", "argument_of_periapsis": "peri",
+            "anomaly": "anomaly", "mean_anomaly": "anomaly", "m": "anomaly",
+            "true_anomaly": "true_anomaly", "nu": "true_anomaly",
+            "period": "period", "p": "period", "phase": "phase", "epoch": "epoch",
+            "periapsis_distance": "q", "q": "q", "apo": "apo", "apoapsis": "apo", "apoapsis_distance": "apo",
+        }
+        if key not in aliases:
+            self.error("unknown orbital element %r" % t.text, t,
+                       hint="use a, e, i, node, periapsis, anomaly, period, phase, q")
+        if self.peek().is_op("=") or self.peek().is_op(":"):
+            self.next()
+        return A.Prop(line=t.line, col=t.col, key=aliases[key], value=self.expression())
+
+    # -- planets built from the inside out --------------------------------
+    PLANET_BLOCKS = ("interior", "atmosphere", "surface")
+
+    def planet_decl(self):
+        t = self.next()
+        name = self.expect_ident("a planet name")
+        node = A.PlanetDecl(line=t.line, col=t.col, name=name.text)
+        self.expect_op("{")
+        self.skip_seps()
+        while not self.peek().is_op("}"):
+            if self.peek().kind == EOF:
+                self.error("unexpected end of file: missing '}' closing the planet")
+            w = self.word()
+            if w in self.PLANET_BLOCKS and self.peek(1).is_op("{"):
+                self.next()
+                node.blocks[w] = self.planet_block(w)
+            else:
+                node.props.append(self.planet_prop())
+            self.skip_seps()
+        self.expect_op("}")
+        return node
+
+    def planet_prop(self):
+        t = self.expect_ident("a planet property")
+        key = t.text.lower()
+        key = {"spin": "rotation", "day": "rotation", "obliquity": "tilt",
+               "flux": "insolation", "irradiation": "insolation"}.get(key, key)
+        if key in ("from", "like"):
+            self.eat_word("archive", "catalogue", "catalog")
+            tok = self.expect_string("a planet name such as \"TRAPPIST-1 e\"")
+            return A.Prop(line=t.line, col=t.col, key="from_archive", value=None,
+                          extra={"name": tok.value})
+        if key in ("star", "host"):
+            # `star temperature 3000 K`, `host luminosity 0.02 Lsun`, `star radius 0.2 Rsun`
+            what = self.expect_ident("temperature, luminosity or radius").text.lower()
+            what = {"teff": "temperature", "temp": "temperature", "lum": "luminosity",
+                    "l": "luminosity", "r": "radius"}.get(what, what)
+            return A.Prop(line=t.line, col=t.col, key="star_" + what,
+                          value=self.expression())
+        if key in ("preset", "color", "colour"):
+            tok = self.next()
+            key = "color" if key == "colour" else key
+            return A.Prop(line=t.line, col=t.col, key=key, value=None,
+                          extra={"name": tok.value if tok.kind == STRING else tok.text})
+        if self.peek().is_op("=") or self.peek().is_op(":"):
+            self.next()
+        return A.Prop(line=t.line, col=t.col, key=key, value=self.expression())
+
+    def planet_block(self, kind):
+        return self.block({"interior": self.interior_item,
+                           "atmosphere": self.atmosphere_item,
+                           "surface": self.surface_item}[kind])
+
+    def interior_item(self):
+        t = self.expect_ident("a layer (e.g. `core alloy 32.5 percent`) or a setting")
+        key = t.text.lower()
+        if key in ("rigidity", "shear", "shear_modulus"):
+            return A.Prop(line=t.line, col=t.col, key="rigidity", value=self.expression())
+        if key in ("potential", "mantle_temperature", "interior_temperature"):
+            self.eat_word("temperature")
+            return A.Prop(line=t.line, col=t.col, key="potential", value=self.expression())
+        if key in ("boundary", "jump"):
+            self.eat_word("jump", "layer")
+            return A.Prop(line=t.line, col=t.col, key="jump", value=self.expression())
+        if key in ("thermal", "resolution", "steps"):
+            return A.Prop(line=t.line, col=t.col, key=key, value=self.expression())
+        if key == "layer":
+            t = self.expect_ident("a layer name")
+        mat = self.expect_ident("a material: iron, alloy, silicate, water, hydrogen")
+        frac_tok = self.peek()
+        extra = {"name": t.text, "material": mat.text.lower()}
+        if self.word() in ("rest", "remainder", "balance"):
+            self.next()
+            extra["fraction"] = "rest"
+        elif self.word() in ("fit", "fitted", "solve"):
+            self.next()
+            extra["fraction"] = "fit"
+        else:
+            if frac_tok.kind in (NEWLINE, EOF) or frac_tok.is_op("}", ";"):
+                self.error("give the %s layer a mass fraction, `rest` or `fit`" % t.text,
+                           frac_tok)
+            extra["fraction"] = self.expression()
+        if self.eat_word("light", "lighter"):
+            extra["light"] = self.expression()
+        return A.Prop(line=t.line, col=t.col, key="layer", value=None, extra=extra)
+
+    def atmosphere_item(self):
+        t = self.expect_ident("a gas (N2, O2, CO2...) or a setting (pressure, clouds...)")
+        key = t.text.lower()
+        if key == "surface":
+            self.eat_word("temperature")
+            key = "temperature"
+        if key == "gas":
+            gas = self.expect_ident("a gas name")
+            return A.Prop(line=t.line, col=t.col, key="gas", value=self.expression(),
+                          extra={"species": gas.text})
+        settings = {"pressure": "pressure", "greenhouse": "greenhouse", "tau": "greenhouse",
+                    "lapse": "lapse", "lapse_rate": "lapse", "clouds": "clouds",
+                    "cloud": "clouds", "exosphere": "exosphere", "temperature": "temperature",
+                    "albedo": "albedo"}
+        if key in settings:
+            self.eat_word("rate", "cover", "coverage", "temperature")
+            return A.Prop(line=t.line, col=t.col, key=settings[key], value=self.expression())
+        # a bare gas: `N2 78.08 percent`
+        return A.Prop(line=t.line, col=t.col, key="gas", value=self.expression(),
+                      extra={"species": t.text})
+
+    def surface_item(self):
+        t = self.expect_ident("a surface property (albedo, ocean, field, color)")
+        key = t.text.lower()
+        if key == "magnetic":
+            self.eat_word("field")
+            key = "field"
+        key = {"oceans": "ocean", "water": "ocean", "magnetism": "field",
+               "dipole": "field", "colour": "color", "land": "color",
+               "sea": "color2", "ocean_color": "color2", "colour2": "color2"}.get(key, key)
+        if key in ("color", "color2"):
+            if key == "color2":
+                self.eat_word("color", "colour")
+            tok = self.next()
+            if tok.kind not in (IDENT, STRING):
+                self.error("expected a colour", tok)
+            return A.Prop(line=t.line, col=t.col, key=key, value=None,
+                          extra={"name": tok.value if tok.kind == STRING else tok.text})
+        return A.Prop(line=t.line, col=t.col, key=key, value=self.expression())
+
+    def star_decl(self):
+        t = self.next()
+        name = self.expect_ident("a star name")
+        node = A.StarDecl(line=t.line, col=t.col, name=name.text)
+        node.props = self.block(self.simple_prop)
+        return node
+
+    def population_decl(self):
+        t = self.next()
+        name = self.expect_ident("a population name")
+        node = A.PopulationDecl(line=t.line, col=t.col, name=name.text)
+        node.props = self.block(self.population_prop)
+        return node
+
+    def population_prop(self):
+        t = self.expect_ident("a population property")
+        key = t.text.lower()
+        if key == "imf":
+            which = self.expect_ident("an IMF name (salpeter, kroupa, chabrier, flat)")
+            extra = {"name": which.text.lower()}
+            if self.eat_word("between", "from"):
+                extra["min"] = self.expression()
+                if not (self.eat_word("and", "to")):
+                    self.error("expected 'and' between the IMF mass limits")
+                extra["max"] = self.expression()
+            if self.eat_word("slope", "alpha"):
+                extra["slope"] = self.expression()
+            return A.Prop(line=t.line, col=t.col, key="imf", value=None, extra=extra)
+        if key in ("profile", "shape"):
+            which = self.expect_ident("a profile name (plummer, uniform, shell)")
+            extra = {"name": which.text.lower()}
+            if self.eat_word("radius", "scale"):
+                extra["radius"] = self.expression()
+            return A.Prop(line=t.line, col=t.col, key="profile", value=None, extra=extra)
+        if self.peek().is_op("=") or self.peek().is_op(":"):
+            self.next()
+        return A.Prop(line=t.line, col=t.col, key=key, value=self.expression())
+
+    def observer_decl(self):
+        t = self.next()
+        node = A.ObserverDecl(line=t.line, col=t.col)
+        node.props = self.block(self.simple_prop)
+        return node
+
+    def simple_prop(self):
+        t = self.expect_ident("a property name")
+        key = t.text.lower()
+        if self.peek().is_op("=") or self.peek().is_op(":"):
+            self.next()
+        tok = self.peek()
+        if tok.kind == IDENT and not is_unit(tok.text) and self.peek(1).kind in (NEWLINE, EOF) \
+                or (tok.kind == IDENT and not is_unit(tok.text) and self.peek(1).is_op(";", "}", ",")):
+            self.next()
+            return A.Prop(line=t.line, col=t.col, key=key, value=None, extra={"name": tok.text})
+        if tok.kind == STRING:
+            self.next()
+            return A.Prop(line=t.line, col=t.col, key=key, value=None, extra={"name": tok.value})
+        return A.Prop(line=t.line, col=t.col, key=key, value=self.expression())
+
+    # -- statements ----------------------------------------------------
+    def simulate_stmt(self):
+        t = self.next()
+        node = A.SimulateStmt(line=t.line, col=t.col)
+        if self.word() == "system":
+            self.next()
+            node.system = self.expect_ident("a system name").text
+        elif self.word() == "for":
+            self.next()
+        node.duration = self.expression()
+        while True:
+            if self.peek().kind == NEWLINE:
+                # a long simulate statement may wrap, as long as the next line
+                # begins with one of its own clauses
+                k = 0
+                while self.peek(k).kind == NEWLINE:
+                    k += 1
+                nxt = self.peek(k)
+                if nxt.kind == IDENT and nxt.text.lower() in SIM_CLAUSES:
+                    for _ in range(k):
+                        self.next()
+                else:
+                    break
+            w = self.word()
+            if w == "for":
+                self.next()
+                node.duration = self.expression()
+            elif w in ("step", "timestep", "dt"):
+                self.next()
+                node.step = self.expression()
+            elif w in ("using", "with", "integrator"):
+                self.next()
+                name = self.expect_ident("an integrator name")
+                if name.text.lower() not in INTEGRATORS:
+                    self.error("unknown integrator %r" % name.text, name,
+                               hint="choose from: " + ", ".join(sorted(INTEGRATORS)))
+                node.integrator = name.text.lower()
+            elif w in ("sample", "sampling", "snapshots"):
+                self.next()
+                node.sample = self.expression()
+            elif w in ("softening", "soften"):
+                self.next()
+                node.softening = self.expression()
+            elif w in ("tolerance", "tol", "accuracy"):
+                self.next()
+                node.options["tolerance"] = self.expression()
+            elif w in ("theta", "opening"):
+                self.next()
+                node.options["theta"] = self.expression()
+            elif w in ("collisions", "merging", "merge"):
+                self.next()
+                node.options["collisions"] = True
+            elif w in ("tree", "barnes_hut", "octree"):
+                self.next()
+                node.options["tree"] = True
+            elif w in ("relativity", "relativistic", "gr"):
+                self.next()
+                node.options["relativity"] = True
+            elif w in ("checkpoint", "checkpointing"):
+                self.next()
+                node.options["checkpoint"] = self.expect_string(
+                    "a checkpoint file name").value
+            elif w == "every":
+                self.next()
+                node.options["checkpoint_every"] = self.expression()
+            elif w in ("resume", "continue", "restart"):
+                self.next()
+                node.options["resume"] = True
+            else:
+                break
+        return node
+
+    def record_stmt(self):
+        t = self.next()
+        node = A.RecordStmt(line=t.line, col=t.col)
+        node.targets.append(self.target())
+        while self.peek().is_op(","):
+            self.next()
+            self.skip_newlines()
+            node.targets.append(self.target())
+        if self.eat_word("every", "sampled"):
+            node.every = self.expression()
+        if not self.eat_word("into", "to", "as"):
+            self.error("expected 'into \"file.csv\"' at the end of a record statement")
+        node.path = self.expect_string("an output file name").value
+        return node
+
+    def target(self):
+        t = self.expect_ident("something to record (a body name, or energy/momentum)")
+        parts = [t.text]
+        while self.peek().is_op("."):
+            self.next()
+            parts.append(self.expect_ident("a field name").text)
+        if len(parts) == 1:
+            w = self.word()
+            if w and w not in CLAUSE_WORDS:
+                parts.append(self.next().text)
+        return A.Attribute(line=t.line, col=t.col, path=parts)
+
+    def kind_words(self, table):
+        t = self.expect_ident("what to produce")
+        first = t.text.lower()
+        nxt = self.word()
+        if nxt and (first, nxt) in TWO_WORD:
+            self.next()
+            return TWO_WORD[(first, nxt)], t
+        return table.get(first, first), t
+
+    def name_list(self):
+        names = []
+        while True:
+            tok = self.peek()
+            if tok.kind != IDENT or (tok.text.lower() in CLAUSE_WORDS and names):
+                break
+            names.append(self.next().text)
+            if self.peek().is_op(","):
+                self.next()
+                self.skip_newlines()
+                continue
+            break
+        return names
+
+    def clauses(self, node_options, allow):
+        subjects = []
+        path = None
+        around = None
+        while True:
+            w = self.word()
+            if w is None:
+                break
+            if w == "of" and "of" in allow:
+                self.next()
+                subjects = self.name_list()
+            elif w in ("into", "to") and "into" in allow:
+                self.next()
+                path = self.expect_string("an output file name").value
+            elif w in ("from", "around", "across") and "from" in allow:
+                self.next()
+                around = self.expect_ident("a body or observer name").text
+            elif w == "title":
+                self.next()
+                node_options["title"] = self.expect_string("a title").value
+            elif w in ("projection", "style", "using", "with"):
+                self.next()
+                node_options[w] = self.option_word()
+            elif w in ("frames", "fps", "trail", "width", "height", "limit",
+                       "samples", "resolution", "seed", "scale",
+                       "azimuth", "elevation", "zoom"):
+                self.next()
+                node_options[w] = self.expression()
+            elif w in ("at", "until", "over", "after", "step", "bins"):
+                self.next()
+                node_options[w] = self.expression()
+            elif w in ("log", "loop", "equal", "grid"):
+                self.next()
+                node_options[w] = True
+            else:
+                break
+        return subjects, path, around
+
+    def option_word(self):
+        """A value word; also accepts things like `3d`, which lexes as 3 then d."""
+        t = self.peek()
+        nxt = self.peek(1)
+        if (t.kind == NUMBER and nxt.kind == IDENT and nxt.line == t.line
+                and nxt.col == t.col + len(t.text)):
+            self.next()
+            self.next()
+            return (t.text + nxt.text).lower()
+        return self.expect_ident("a value").text.lower()
+
+    def plot_stmt(self):
+        t = self.next()
+        kind, ktok = self.kind_words(PLOT_KINDS)
+        node = A.PlotStmt(line=t.line, col=t.col, kind=kind)
+        pre = self.name_list() if (self.word() and self.word() not in CLAUSE_WORDS) else []
+        subjects, path, _ = self.clauses(node.options, {"of", "into", "from"})
+        node.subjects = subjects or pre
+        if not path:
+            self.error("expected 'into \"file.svg\"' in a plot statement", ktok)
+        node.path = path
+        return node
+
+    def animate_stmt(self):
+        t = self.next()
+        kind, ktok = self.kind_words(PLOT_KINDS)
+        node = A.AnimateStmt(line=t.line, col=t.col, kind=kind)
+        pre = self.name_list() if (self.word() and self.word() not in CLAUSE_WORDS) else []
+        subjects, path, _ = self.clauses(node.options, {"of", "into"})
+        node.subjects = subjects or pre
+        if not path:
+            self.error("expected 'into \"movie.svg\"' in an animate statement", ktok)
+        node.path = path
+        return node
+
+    def view_stmt(self):
+        t = self.next()
+        kind, ktok = self.kind_words(PLOT_KINDS)
+        node = A.ViewStmt(line=t.line, col=t.col, kind=kind)
+        pre = self.name_list() if (self.word() and self.word() not in CLAUSE_WORDS) else []
+        subjects, path, _ = self.clauses(node.options, {"of", "into"})
+        node.subjects = subjects or pre
+        if not path:
+            self.error("expected 'into \"scene.html\"' in a view statement", ktok)
+        node.path = path
+        return node
+
+    def report_stmt(self):
+        t = self.next()
+        kind, _ = self.kind_words({})
+        node = A.ReportStmt(line=t.line, col=t.col, kind=kind)
+        pre = self.name_list() if (self.word() and self.word() not in CLAUSE_WORDS) else []
+        subjects, path, _ = self.clauses(node.options, {"of", "into"})
+        node.subjects = subjects or pre
+        if path:
+            node.options["into"] = path
+        return node
+
+    def observe_stmt(self):
+        t = self.next()
+        kind, _ = self.kind_words({"rv": "rv", "transits": "transits", "transit": "transits",
+                                  "lightcurve": "lightcurve", "sky": "sky",
+                                  "separation": "separation", "separations": "separation"})
+        node = A.ObserveStmt(line=t.line, col=t.col, kind=kind)
+        pre = self.name_list() if (self.word() and self.word() not in CLAUSE_WORDS) else []
+        subjects, path, around = self.clauses(node.options, {"of", "into", "from"})
+        node.subjects = subjects or pre
+        node.path = path
+        node.around = around
+        return node
+
+    def for_stmt(self):
+        t = self.next()
+        name = self.expect_ident("a variable name")
+        node = A.ForStmt(line=t.line, col=t.col, name=name.text)
+        if self.peek().is_op("="):
+            self.next()
+            node.start = self.expression()
+            if not self.eat_word("to", "through", "until"):
+                self.error("expected `to` in a for statement")
+            node.stop = self.expression()
+            if self.eat_word("step", "by"):
+                node.step = self.expression()
+            elif self.eat_word("in", "over"):
+                node.count = self.expression()
+                self.eat_word("steps", "step", "points", "values")
+            else:
+                self.error("say how far apart: `step 0.1 AU` or `in 20 steps`")
+        elif self.eat_word("in", "over"):
+            node.values.append(self.expression())
+            while self.peek().is_op(","):
+                self.next()
+                node.values.append(self.expression())
+        else:
+            self.error("expected `=` or `in` after the loop variable")
+        if self.eat_word("parallel", "across", "workers"):
+            node.parallel = self.expression()
+        self.skip_newlines()
+        node.body = self.block(self.statement)
+        return node
+
+    def collect_stmt(self):
+        t = self.next()
+        node = A.CollectStmt(line=t.line, col=t.col)
+        while True:
+            expr = self.expression()
+            label = None
+            if self.eat_word("as", "named"):
+                label = self.expect_string("a column name").value
+            node.columns.append((label, expr))
+            if self.peek().is_op(","):
+                self.next()
+                self.skip_newlines()
+                continue
+            break
+        if not self.eat_word("into", "to"):
+            self.error("expected 'into \"file.csv\"' at the end of a collect statement")
+        node.path = self.expect_string("an output file name").value
+        return node
+
+    def print_stmt(self):
+        t = self.next()
+        node = A.PrintStmt(line=t.line, col=t.col)
+        node.parts.append(self.print_part())
+        while self.peek().is_op(","):
+            self.next()
+            self.skip_newlines()
+            node.parts.append(self.print_part())
+        return node
+
+    def print_part(self):
+        expr = self.expression()
+        if self.word() in ("in", "as") and self.peek(1).kind == IDENT and \
+                is_unit(self.peek(1).text):
+            kw = self.next()
+            start = self.i
+            q = self.unit_suffix(1.0)
+            label = "".join(tok.text if tok.kind != NUMBER else "%g" % tok.value
+                            for tok in self.toks[start:self.i])
+            return A.InUnits(line=kw.line, col=kw.col, expr=expr, label=label,
+                             factor=q.value, dims=q.dims)
+        return expr
+
+    # -- expressions ---------------------------------------------------
+    def expression(self):
+        return self.comparison()
+
+    def comparison(self):
+        left = self.additive()
+        while self.peek().is_op("<", ">", "<=", ">=", "==", "!="):
+            op = self.next()
+            right = self.additive()
+            left = A.Binary(line=op.line, col=op.col, op=op.text, left=left, right=right)
+        return left
+
+    def additive(self):
+        left = self.multiplicative()
+        while self.peek().is_op("+", "-"):
+            op = self.next()
+            right = self.multiplicative()
+            left = A.Binary(line=op.line, col=op.col, op=op.text, left=left, right=right)
+        return left
+
+    def multiplicative(self):
+        left = self.unary()
+        while self.peek().is_op("*", "/"):
+            op = self.next()
+            right = self.unary()
+            left = A.Binary(line=op.line, col=op.col, op=op.text, left=left, right=right)
+        return left
+
+    def unary(self):
+        if self.peek().is_op("-", "+"):
+            op = self.next()
+            return A.Unary(line=op.line, col=op.col, op=op.text, operand=self.unary())
+        return self.power()
+
+    def power(self):
+        base = self.primary()
+        if self.peek().is_op("^", "**"):
+            op = self.next()
+            return A.Binary(line=op.line, col=op.col, op="^", left=base, right=self.unary())
+        return base
+
+    def primary(self):
+        t = self.peek()
+        if t.kind == NUMBER:
+            self.next()
+            q = self.unit_suffix(t.value)
+            return A.Literal(line=t.line, col=t.col, value=q)
+        if t.kind == STRING:
+            self.next()
+            return A.Literal(line=t.line, col=t.col, value=t.value)
+        if t.kind == IDENT:
+            self.next()
+            if self.peek().is_op("("):
+                self.next()
+                args = []
+                self.skip_newlines()
+                if not self.peek().is_op(")"):
+                    args.append(self.expression())
+                    while self.peek().is_op(","):
+                        self.next()
+                        self.skip_newlines()
+                        args.append(self.expression())
+                self.skip_newlines()
+                self.expect_op(")")
+                return A.Call(line=t.line, col=t.col, func=t.text.lower(), args=args)
+            if self.peek().is_op("."):
+                parts = [t.text]
+                while self.peek().is_op("."):
+                    self.next()
+                    parts.append(self.expect_ident("a field name").text)
+                return A.Attribute(line=t.line, col=t.col, path=parts)
+            return A.Name(line=t.line, col=t.col, name=t.text)
+        if t.is_op("("):
+            self.next()
+            self.skip_newlines()
+            first = self.expression()
+            if self.peek().is_op(","):
+                parts = [first]
+                while self.peek().is_op(","):
+                    self.next()
+                    self.skip_newlines()
+                    parts.append(self.expression())
+                self.skip_newlines()
+                self.expect_op(")")
+                if len(parts) != 3:
+                    self.error("a vector needs exactly 3 components, got %d" % len(parts), t)
+                return A.VectorLit(line=t.line, col=t.col, parts=parts)
+            self.expect_op(")")
+            return first
+        self.error("expected a value but found %r" % (t.text or "end of input"))
+
+    def unit_suffix(self, number):
+        """Parse an optional unit expression after a number: `3 km/s`, `9.8 m/s^2`."""
+        tok = self.peek()
+        if tok.kind != IDENT or not is_unit(tok.text):
+            return Quantity(number, DIMLESS)
+        factor, dims = lookup_unit(self.next().text, tok.line, tok.col)
+        factor, dims = self._unit_power(factor, dims)
+        while True:
+            op = self.peek()
+            nxt = self.peek(1)
+            if op.is_op("/", "*") and nxt.kind == IDENT and is_unit(nxt.text):
+                self.next()
+                f2, d2 = lookup_unit(self.next().text, nxt.line, nxt.col)
+                f2, d2 = self._unit_power(f2, d2)
+                if op.text == "/":
+                    factor /= f2
+                    dims = div_dims(dims, d2)
+                else:
+                    factor *= f2
+                    dims = mul_dims(dims, d2)
+                continue
+            break
+        return Quantity(number * factor, dims)
+
+    def _unit_power(self, factor, dims):
+        if self.peek().is_op("^", "**") and self.peek(1).kind == NUMBER:
+            self.next()
+            n = self.next().value
+            return factor ** n, pow_dims(dims, n)
+        return factor, dims
+
+
+def parse(source, filename=None):
+    return Parser(source, filename).parse()

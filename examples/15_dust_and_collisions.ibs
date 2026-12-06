@@ -1,0 +1,50 @@
+# Two forces that are not gravity, and what happens when bodies touch.
+#
+# `beta` is the ratio of radiation force to gravity on a body. It does two
+# things at once: the outward pressure weakens the effective gravity, and the
+# aberration of that pressure - Poynting-Robertson drag - steadily removes
+# angular momentum. A grain therefore spirals into the star on a timescale of
+# about 400 a^2 / beta years, which is why the inner solar system is not full
+# of the dust that collisions keep making.
+
+system "Dust around the Sun" {
+  frame origin
+  body Sun   { mass 1 Msun; luminosity 1 Lsun; radius 1 Rsun; fixed }
+
+  # beta = 0.05 is a grain a few microns across
+  body Grain { mass 1e-18 Msun; beta 0.05
+               at (1 AU, 0, 0); velocity (0, 6.1289 AU/yr, 0) }
+  # a bigger grain feels less radiation and lives much longer
+  body Pebble { mass 1e-15 Msun; beta 0.005
+                at (1 AU, 0, 0.02 AU); velocity (0, 6.2672 AU/yr, 0) }
+}
+
+simulate 600 yr step 1 day using leapfrog sample 2 yr
+
+report forces
+record Grain.elements, Pebble.elements every 5 yr into "out/dust_decay.csv"
+plot semimajor of Grain, Pebble into "out/dust_semimajor.svg" \
+     title "Poynting-Robertson decay"
+report elements of Grain, Pebble
+
+# --- accretion: let bodies merge when they touch ---------------------------
+#
+# `collisions` sweeps each step for overlapping pairs and merges them,
+# conserving mass and momentum and summing volumes. The test looks at the
+# closest approach within the step, so a fast encounter cannot pass straight
+# through the other body between checks.
+
+system "Late accretion" {
+  body Star { mass 1 Msun; radius 1 Rsun }
+  body Alpha { mass 3e-6 Msun; radius 0.02 AU
+               orbit Star { a 1.00 AU; e 0.02 } }
+  body Beta  { mass 2e-6 Msun; radius 0.018 AU
+               orbit Star { a 1.04 AU; e 0.02; anomaly 30 deg } }
+  body Gamma { mass 2e-6 Msun; radius 0.018 AU
+               orbit Star { a 1.09 AU; e 0.03; anomaly 200 deg } }
+}
+
+simulate 3000 yr step 2 day using leapfrog collisions sample 5 yr
+report summary
+report energy drift
+plot orbits into "out/accretion.svg"

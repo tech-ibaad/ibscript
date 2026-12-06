@@ -1,0 +1,26 @@
+# Chenciner & Montgomery's figure-eight: three equal masses chasing each other
+# around the same closed curve. A good stress test for an integrator.
+#
+# The published solution is in G = M = 1 units; multiplying the velocities by
+# 2*pi rescales it into AU, yr and Msun (where G = 4*pi^2). One period is
+# 6.32591 / (2*pi) = 1.00682 yr.
+
+let vx = -0.93240737 * 2 * pi * AU/yr
+let vy = -0.86473146 * 2 * pi * AU/yr
+let r0 = (0.97000436 AU, -0.24308753 AU, 0)
+
+system "Figure eight" {
+  frame origin
+  body A { mass 1 Msun; at   r0 ; velocity (-vx/2, -vy/2, 0); color "#2a7ec4" }
+  body B { mass 1 Msun; at (-r0); velocity (-vx/2, -vy/2, 0); color "#e8590c" }
+  body C { mass 1 Msun; at origin; velocity ( vx,    vy,   0); color "#2f9e44" }
+}
+
+simulate 6 yr step 30 min using yoshida sample 2 hour
+
+report energy drift
+report momentum
+
+plot orbits into "out/figure_eight.svg" title "Figure-eight choreography (~6 periods)"
+plot energy into "out/figure_eight_energy.svg"
+animate orbits into "out/figure_eight.anim.svg" frames 400

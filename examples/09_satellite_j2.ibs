@@ -1,0 +1,34 @@
+# Earth's equatorial bulge drags a satellite's orbit plane around the pole.
+# Nodal regression is a purely three-dimensional effect: the orbit keeps its
+# shape and its inclination, and slowly rotates about z.
+
+system "Low Earth orbit" {
+  units { length: km, time: hour, mass: Mearth }
+
+  body Earth {
+    mass   1 Mearth
+    radius 6371 km
+    j2     1.08263e-3      # the oblateness coefficient
+    pole   (0, 0, 1)       # spin axis: +z
+    color  blue
+  }
+  body Satellite {
+    mass 420000 kg         # about the mass of the ISS
+    orbit Earth { a 7000 km; e 0.001; i 51.6 deg; node 0 deg }
+    color white
+  }
+}
+
+simulate 3 day step 20 s using yoshida sample 2 min
+
+report summary
+report inclinations
+report energy drift
+
+record Satellite.elements every 10 min into "out/j2_elements.csv"
+plot node of Satellite into "out/j2_node.svg" title "Nodal regression under J2"
+plot inclination of Satellite into "out/j2_inclination.svg"
+
+plot orbits into "out/j2_orbit_3d.svg" projection 3d azimuth 35 deg elevation 18 deg
+animate orbits into "out/j2_orbit_3d_anim.svg" projection 3d frames 300
+view orbits into "out/j2_scene.html" trail 900 elevation 18 deg

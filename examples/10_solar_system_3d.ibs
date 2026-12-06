@@ -1,0 +1,30 @@
+# The solar system as a place you can fly around.
+#
+# `view` writes one self-contained HTML file containing a WebGL renderer: the
+# planets are ray-traced spheres with procedurally generated surfaces, lit by
+# the Sun, with clouds, atmospheres, ring systems, eclipse shadows, axial tilt
+# and rotation taken from the catalogue. Open it and drag.
+
+system "Solar System" {
+  body Sun     { preset sun }
+  body Mercury { preset mercury }
+  body Venus   { preset venus }
+  body Earth   { preset earth }
+  body Moon    { preset moon }
+  body Mars    { preset mars }
+  body Jupiter { preset jupiter }
+  body Saturn  { preset saturn }
+  body Uranus  { preset uranus }
+  body Neptune { preset neptune }
+}
+
+simulate 30 yr step 2 hour using yoshida sample 12 hour
+
+report summary
+report elements of Earth, Jupiter, Saturn
+report energy drift
+
+view orbits into "out/solar_system.html" trail 900
+
+# the same run, flat, for a figure
+plot orbits of Sun, Mercury, Venus, Earth, Mars into "out/solar_inner.svg" projection 3d

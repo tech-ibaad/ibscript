@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ibscript"
+version = "1.0.0"
+description = "IBScript - a small, readable domain-specific language for astronomical simulations"
+readme = "README.md"
+requires-python = ">=3.8"
+license = { text = "MIT" }
+dependencies = []
+
+[project.optional-dependencies]
+plots = ["matplotlib>=3.5"]
+fast = ["numpy>=1.20"]
+
+[project.scripts]
+ibs = "ibscript.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["ibscript*"]
+
+[tool.setuptools.package-data]
+ibscript = [
+  "data/*.py",
+  "data/textures/*.jpg",
+  "data/textures/*.png",
+  "data/textures/*.json",
+  "data/textures/*.md",
+]

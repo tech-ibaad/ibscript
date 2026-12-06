@@ -1,0 +1,241 @@
+# IBScript
+
+A small, readable language for astronomical simulations. You describe a system
+in physical units; IBScript integrates it, measures it, and writes the CSVs and
+figures.
+
+```ibscript
+system "Inner Solar System" {
+  units { length: AU, time: yr, mass: Msun }
+
+  body Sun   { preset sun }
+  body Earth { mass 3.0e-6 Msun; at (1 AU, 0, 0); velocity circular around Sun }
+  body Mars  { mass 3.2e-7 Msun; orbit Sun { a 1.524 AU; e 0.0934; i 1.85 deg } }
+}
+
+simulate 10 yr step 0.001 yr using leapfrog
+record Earth.position every 0.1 yr into "earth.csv"
+plot orbits into "orbits.svg"
+report energy drift
+```
+
+```
+$ ibs run inner.ibs
+simulated Inner Solar System: 3 bodies, 10 yr in 10000 steps (leapfrog), 5001 snapshots, 0.19s
+wrote earth.csv  (101 rows x 4 columns)
+wrote orbits.svg
+energy [leapfrog, dt = 0.001 yr]
+  initial      -6.336199781e-05 Msun AU^2/yr^2
+  final        -6.336199388e-05 Msun AU^2/yr^2
+  max drift    7.270e-08  (relative)
+  final drift  6.202e-08
+```
+
+## Why it exists
+
+Writing an N-body script by hand means re-deriving the same things every time:
+converting AU to metres, turning orbital elements into state vectors, picking an
+integrator, remembering that `G` is `4*pi^2` in the sensible unit system, and
+building the plotting scaffolding. IBScript makes those the *language*, so a
+simulation is the ten lines that are actually about your problem.
+
+Every number carries a unit, and the units are checked before anything runs:
+
+```
+model.ibs:4:20: unit error: mass of Sun must be a mass, got length
+   4 |   body Sun { mass 1 AU }
+                         ^
+```
+
+## Install
+
+No dependencies are required. Python 3.8+.
+
+```bash
+git clone <this repo> && cd ibscript
+./ibs run examples/01_solar_system.ibs
+```
+
+or install it properly:
+
+```bash
+pip install .            # gives you the `ibs` command
+pip install '.[plots]'   # optional: adds matplotlib, so you can write .png
+```
+
+The force loop picks its own backend — pure Python below 12 bodies, NumPy above,
+which is where the crossover actually sits — and works fine with no NumPy at all. Plots are
+written as SVG by the built-in renderer, so figures work in a bare Python.
+
+## What it can do
+
+| | |
+|---|---|
+| **Gravity** | direct N-body in full 3D or Barnes–Hut; nine integrators including Wisdom–Holman, a close-encounter hybrid, and two adaptive schemes; softening, collisions and merging |
+| **Forces** | J2 oblateness with an arbitrary spin pole, 1PN relativity, equilibrium tides with spin evolution, radiation pressure with Poynting–Robertson drag, and smooth external potentials up to a full Milky Way |
+| **Long runs** | `checkpoint "run.ckpt" every 1 Myr resume` — atomic saves, and re-running the script continues instead of starting over |
+| **Sweeps** | `for` runs a grid of initial conditions and `collect` writes one row each, so a stability map is a dozen lines; add `parallel 8` and it uses your cores |
+| **Analysis** | MEGNO chaos indicator and Lyapunov times, resonance identification with libration amplitudes, Hill and AMD stability, transit timing variations, Lomb–Scargle periodograms, cluster virial and segregation statistics |
+| **Planets** | design a world by its layers, air and surface — `interior { core alloy 32 percent; mantle silicate rest }` — and get its radius, pressures and temperatures to the centre, C/MR², k2, J2, atmosphere structure and escape, ice caps, magnetosphere and habitability; fit a composition to a measured radius; the model feeds the N-body run and the renderer |
+| **Orbits** | full Keplerian elements in, osculating elements out, `period`/`a`/`q` interchangeable, `velocity circular around X` |
+| **Presets** | every solar-system planet at J2000 — elements, masses, radii, IAU rotation poles and rates, rings, atmospheres, real surface maps — plus Moon, Ceres, Halley and a handful of stars |
+| **Real data** | JPL Horizons state vectors, the NASA Exoplanet Archive (~6000 planets by host name), IAU/WGCCRE rotation elements, the Yale Bright Star Catalogue, IAU constellation figures, NASA and Solar System Scope surface maps — see [docs/DATA.md](docs/DATA.md) |
+| **Observation** | transits, limb-darkened light curves, radial velocities, sky tracks, angular separations |
+| **Stars** | main-sequence fits, giant branch, remnants, evolutionary tracks |
+| **Populations** | Salpeter / Kroupa / Chabrier IMFs, Plummer and uniform spheres, handed straight to the N-body integrator |
+| **Output** | CSV via `record` and `observe`, SVG (always) or PNG (with matplotlib) via `plot`, animated SVG via `animate` |
+| **3D** | `projection 3d` perspective plots with floor grid, shadows and axis triad; `view` writes a self-contained WebGL scene — ray-traced planets, procedural surfaces, clouds, rings, eclipse shadows, starfield, auto-exposure |
+
+## Commands
+
+```bash
+ibs run model.ibs          # run it; files land next to the script
+ibs run model.ibs -o out/  # ...or wherever you like
+ibs check model.ibs        # parse only
+ibs examples               # list the bundled examples
+ibs examples transit       # print one
+ibs repl                   # try statements interactively
+```
+
+## The examples
+
+| file | what it shows |
+|---|---|
+| `01_solar_system.ibs` | presets, recording, orbit and energy plots, animation |
+| `02_exoplanet_transit.ibs` | transits, limb-darkened light curve, 128 m/s stellar wobble |
+| `03_star_cluster.ibs` | IMF sampling, HR diagram, then 250 stars under their own gravity |
+| `04_figure_eight.ibs` | the three-body choreography, integrated to 1 part in 10^13 |
+| `05_stellar_lives.ibs` | main-sequence lifetimes and HR tracks |
+| `06_integrators.ibs` | the same eccentric orbit through four integrators |
+| `07_retrograde_mars.ibs` | why Mars loops backwards, straight from the ephemeris |
+| `08_kozai_lidov.ibs` | an inclined triple trading inclination for eccentricity — 3D plots and an interactive scene |
+| `09_satellite_j2.ibs` | Earth's bulge dragging a satellite's orbit plane around the pole |
+| `10_solar_system_3d.ibs` | the whole solar system, 30 years, as a place you can fly around |
+| `11_real_ephemeris.ibs` | the same, but started from where the planets actually were on 1 January 2026 |
+| `12_relativity.ibs` | Mercury's perihelion, with and without the 1PN term — 42.99 vs 42.98 ″/century |
+| `13_galaxy.ibs` | the Sun's orbit in the Milky Way, and a globular cluster being tidally stripped |
+| `14_resonance_and_chaos.ibs` | the Galilean 2:1 chain, then a packed pair that goes chaotic |
+| `15_dust_and_collisions.ibs` | Poynting–Robertson decay, and bodies merging when they touch |
+| `16_stability_map.ibs` | a 40-trial parallel sweep that finds the Hill-stability boundary without being told about it |
+| `17_tides.ibs` | the Moon receding at 3.87 cm/yr, and a hot Jupiter circularising |
+| `18_real_exoplanets.ibs` | TRAPPIST-1 pulled from the NASA archive, its resonant chain and its transit timing |
+| `19_planet_designer.ibs` | an ocean world designed layer by layer — interior, air, magnetosphere — placed in orbit, rendered, and compared with every known exoplanet |
+
+## Three dimensions
+
+```ibscript
+view orbits into "solar_system.html" trail 900
+```
+
+<p align="center">
+  <img src="docs/preview/earth.png" width="49%" alt="Earth from close orbit">
+  <img src="docs/preview/saturn.png" width="49%" alt="Saturn and its rings">
+  <img src="docs/preview/jupiter.png" width="49%" alt="Jupiter's cloud bands">
+  <img src="docs/preview/system.png" width="49%" alt="the whole system">
+  <img src="docs/preview/sky.png" width="49%" alt="Earth against the real constellations">
+</p>
+
+That is one HTML file with no dependencies: the trajectory plus a WebGL2
+renderer. Bodies are ray-traced sphere impostors wearing **real surface maps**
+(NASA Blue Marble, LROC, and the Solar System Scope set), lit by the system's
+own stars, turning on their **real IAU rotation poles** at their real sidereal
+rates, against **5,080 real stars** from the Yale Bright Star Catalogue with the
+89 IAU constellation figures and the Milky Way on its true galactic pole. Plus
+atmospheric scattering, cloud decks, ring systems that shadow their planet and
+are shadowed by it, eclipse shadows between every pair of bodies, and
+**auto-exposure** because Saturn really does get 1/90 of Earth's sunlight.
+
+And the orbits can be real too:
+
+```ibscript
+system "Solar System" {
+  ephemeris horizons at "2026-01-01"     # actual state vectors from NASA/JPL
+  body Earth { preset earth }
+  ...
+}
+```
+
+Integrate those forward, read the osculating elements back out, and you get
+a = 0.38709, 0.72331, 1.00050, 1.52362, 5.2035, 9.5242, 19.2249, 30.0084 AU for
+Mercury through Neptune. [docs/DATA.md](docs/DATA.md) lists every dataset, its
+source and its licence.
+
+Scale is honest: at true scale a distant planet is a point of reflected
+sunlight, exactly as it should be, and becomes a globe as you fly in. Drag to
+orbit, wheel to zoom, pick any body to fly to, scrub through time. Views are
+linkable: `solar_system.html#focus=Saturn&frame=300&dist=5`.
+
+Static 3D works too, with no browser at all:
+
+```ibscript
+plot orbits into "scene.svg" projection 3d azimuth 55 deg elevation 24 deg
+animate orbits into "movie.svg" projection 3d frames 300
+```
+
+The **dynamics** were always three-dimensional — `examples/08_kozai_lidov.ibs`
+reproduces an effect that cannot happen in a plane (e swings to 0.878 and i
+falls to 39.5°, against analytic values of 0.875 and 39.2°). And real 3D physics
+came with it: give a body a `j2` and a `pole` and its equatorial bulge drags
+other orbits' nodes around the spin axis, matching the analytic
+nodal-regression rate to 0.3%.
+
+## Using it from Python
+
+```python
+import ibscript
+
+result = ibscript.run_source(open("model.ibs").read(), "model.ibs")
+traj = result.run                      # a Trajectory
+print(traj.energy_drift())
+print(traj.positions_of("Earth")[-1])
+```
+
+## Physics
+
+```ibscript
+system "Mercury" {
+  relativity                              # 1PN correction
+  body Sun     { mass 1 Msun }
+  body Mercury { mass 1.66012e-7 Msun
+                 orbit Sun { a 0.38709893 AU; e 0.20563069 } }
+}
+simulate 300 yr step 2 day using whfast
+```
+
+gives Mercury's perihelion advance as **42.99 arcseconds per century**, against
+Einstein's 42.98 — and exactly zero with the `relativity` line removed. Turn on
+tides instead and the Moon recedes at **3.87 cm/yr**, against the 3.830 cm/yr
+that lunar laser ranging has measured since 1969.
+
+Everything is checked that way. The integrators reproduce their nominal
+convergence orders (2.00, 3.99, 4.00), Barnes–Hut at θ = 0 matches direct
+summation to 5e-16, MEGNO returns 2.0 for regular orbits and detects chaos
+exactly where Hill instability predicts it, and the AMD criterion reproduces
+Laskar & Petit's published finding that the *inner* solar system is the unstable
+part. [`docs/PHYSICS.md`](docs/PHYSICS.md) is the full table, including what is
+approximate and why.
+
+## Documentation
+
+[`docs/LANGUAGE.md`](docs/LANGUAGE.md) is the complete reference: every
+statement, every property, every unit.
+[`docs/PHYSICS.md`](docs/PHYSICS.md) covers the forces, integrators and
+analysis, with the validation for each.
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests
+```
+
+## Accuracy, honestly
+
+The gravity is exact direct summation and the integrators are standard, so the
+dynamics are as good as your time step — the figure-eight example holds energy
+to 7×10⁻¹⁴ over six periods. The **stellar** side is different: broken power-law
+main-sequence fits, a parametrised giant branch and standard remnant
+prescriptions. They give an HR diagram the right shape and a cluster the right
+turn-off mass, and they are labelled *approximate analytic tracks* wherever they
+appear. Do not put them in a paper.
+
+MIT licensed.

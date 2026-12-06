@@ -1,0 +1,26 @@
+# A hot Jupiter: transit light curve, transit table and stellar wobble.
+
+let P = 4 day
+
+system "HD-IB 1" {
+  body Star   { mass 1.0 Msun;  radius 1 Rsun;   color yellow }
+  body Planet { mass 1.0 Mjup;  radius 1 Rjup;   color "#6b8cff"
+                orbit Star { period P; e 0.0; i 89.6 deg } }
+}
+
+observer {
+  toward (0, 0, 1)        # +z is the default line of sight; i = 90 deg is edge-on
+  u1 0.39                 # quadratic limb darkening, solar-ish
+  u2 0.26
+}
+
+simulate 12 day step 20 s using leapfrog sample 2 min
+
+observe transits into "out/transits.csv"
+observe light curve into "out/lightcurve.csv"
+observe radial velocity of Star into "out/rv.csv"
+
+report transits
+plot light curve into "out/lightcurve.svg" title "Transit light curve (limb darkened)"
+plot radial velocity into "out/rv.svg"
+plot orbits into "out/hotjupiter_orbit.svg" projection xz   # i = 89.6 deg, so the orbit lives in x-z

@@ -1,0 +1,83 @@
+# Design a planet from the inside out.
+#
+# A `planet` is described by what it is made of - the layers of its interior,
+# the gases of its air, its oceans and magnetic field - and IBScript solves
+# for everything that follows: the radius (hydrostatic equilibrium with real
+# equations of state for iron, rock, ice and hydrogen), the pressure and
+# temperature all the way to the centre, the moment of inertia, the tidal
+# Love number, the rotational bulge J2, the atmosphere's temperature
+# structure and which gases it can hold on to for billions of years, where
+# the ice caps stop, and how far out the magnetosphere holds off the wind.
+
+planet Thalassa {
+  mass 1.6 Mearth
+  rotation 19 hour
+  tilt 31 deg
+
+  interior {
+    core   alloy    28 percent          # iron with a little sulphur and oxygen
+    mantle silicate 64 percent          # olivine over perovskite
+    ocean  water    rest                # a deep global ocean, ice VII at the bottom
+    potential temperature 1700 K        # how hot the mantle convects
+  }
+
+  atmosphere {
+    pressure 1.8 bar
+    N2   74 percent
+    O2   18 percent
+    Ar    1 percent
+    CO2   0.6 percent
+    H2O   0.4 percent
+    greenhouse 1.1                     # or give `temperature 295 K` directly
+    clouds 55 percent
+  }
+
+  surface {
+    albedo 0.32
+    ocean 92 percent
+    magnetic field 0.45 gauss
+    color "#7a8a55"
+  }
+}
+
+# The same world in a system: its starlight now comes from the star it
+# orbits, and its radius, J2, k2, Q and moment of inertia go into the N-body
+# model (J2 precession, equilibrium tides) without being typed in again.
+system "Pelagia" {
+  body Pelagia { mass 0.92 Msun; luminosity 0.78 Lsun; temperature 5480 K; radius 0.93 Rsun }
+  body Thalassa { model Thalassa; orbit Pelagia { a 0.93 AU; e 0.03 } }
+
+  # a second world designed inline, right where it orbits
+  body Ember {
+    mass 0.3 Mearth
+    rotation 400 hour
+    orbit Pelagia { a 0.31 AU; e 0.08 }
+    interior { core iron 45 percent; mantle silicate rest }
+    atmosphere { pressure 0.02 bar; CO2 96 percent; N2 4 percent; greenhouse 0.05 }
+    surface { albedo 0.15 }
+  }
+}
+
+simulate 3 yr step 0.001 yr using yoshida sample 0.005 yr
+
+report planet Thalassa, Ember
+report tides
+
+# Planet properties can be used anywhere an expression can.
+print "Thalassa: g =", gravity_of("Thalassa") in m/s^2, " core radius =", core_radius_of("Thalassa") in km,
+      " density =", density_of("Thalassa") in g/cm^3
+
+plot interior of Thalassa into "out/thalassa_interior.svg"
+plot structure of Thalassa into "out/thalassa_cutaway.svg"
+plot atmosphere of Thalassa, Ember into "out/pelagia_atmospheres.svg"
+view planet Thalassa into "out/thalassa_globe.html"
+view orbits into "out/pelagia_system.html"
+
+# A real exoplanet, modelled from its measured mass and radius: with no
+# interior given, IBScript tries rock, then a water world, then a gas
+# envelope, and fits the one that reproduces the radius.
+planet T1e { from archive "TRAPPIST-1 e"; rotation 146 hour }
+report planet T1e
+
+# Where does it sit among the known planets?
+plot mass radius of Thalassa, T1e into "out/mass_radius.svg" with archive

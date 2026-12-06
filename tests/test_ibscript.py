@@ -1,0 +1,2040 @@
+"""Test suite for IBScript.  Run with:  python3 -m unittest discover -s tests"""
+import math
+import os
+import sys
+import re
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import ibscript
+from ibscript import units
+from ibscript.errors import IBScriptError, ParseError, UnitError
+from ibscript import catalog
+from ibscript.physics import analysis, kepler, nbody, observe, potentials, stellar
+from ibscript.scene3d import Camera, Scene3D
+
+
+def run(src, **kw):
+    kw.setdefault("quiet", True)
+    return ibscript.run_source(src, "<test>", **kw)
+
+
+class TestUnits(unittest.TestCase):
+    def test_base_constants(self):
+        self.assertAlmostEqual(units.G, 4 * math.pi ** 2, delta=0.02)
+        self.assertAlmostEqual(units.C, 63241.0, delta=5.0)     # AU per year
+
+    def test_conversions(self):
+        self.assertAlmostEqual(units.quantity(1, "pc").to("AU"), 206264.806, places=2)
+        self.assertAlmostEqual(units.quantity(1, "day").to("s"), 86400.0, places=3)
+        self.assertAlmostEqual(units.quantity(1, "Mearth").to("kg"), 5.97217e24, delta=1e20)
+
+    def test_arithmetic_and_dimensions(self):
+        v = units.quantity(1, "AU") / units.quantity(1, "yr")
+        self.assertEqual(v.dims, units.VELOCITY)
+        with self.assertRaises(UnitError):
+            units.quantity(1, "AU") + units.quantity(1, "kg")
+
+    def test_vectors(self):
+        a = units.Quantity((3.0, 4.0, 0.0), units.LENGTH)
+        self.assertAlmostEqual(a.magnitude().value, 5.0)
+        self.assertAlmostEqual(units.dot(a, a).value, 25.0)
+        self.assertAlmostEqual(units.cross(a, a).magnitude().value, 0.0)
+
+
+class TestParser(unittest.TestCase):
+    def test_compound_units(self):
+        i = run('let v = 30 km/s\nprint v')
+        self.assertAlmostEqual(i.env["v"].to("km/s"), 30.0, places=9)
+
+    def test_comments_and_separators(self):
+        prog = ibscript.check_source(
+            "# a comment\n/* block */ system X { body A { mass 1 Msun } } // trailing")
+        self.assertEqual(len(prog.statements), 1)
+
+    def test_syntax_error_points_at_the_token(self):
+        with self.assertRaises(ParseError) as ctx:
+            ibscript.check_source("system X {\n  body A { mass 1 Msun\n}", "bad.ibs")
+        self.assertIsNotNone(ctx.exception.line)
+        self.assertIn("bad.ibs", ctx.exception.render())
+
+    def test_unknown_unit_is_reported(self):
+        with self.assertRaises(IBScriptError) as ctx:
+            run("let x = 3 furlongs")
+        self.assertIn("furlong", str(ctx.exception))
+
+    def test_unknown_statement_suggests_alternatives(self):
+        with self.assertRaises(ParseError) as ctx:
+            ibscript.check_source("simmulate 3 yr")
+        self.assertIn("simulate", ctx.exception.render())
+
+
+class TestKepler(unittest.TestCase):
+    def test_round_trip(self):
+        mu = kepler.mu_for(1.0)
+        for e in (0.1, 0.7, 0.95):
+            r, v = kepler.elements_to_state(
+                mu, a=2.5, e=e, i=math.radians(23.0), node=math.radians(60.0),
+                peri=math.radians(110.0), anomaly=1.3)
+            el = kepler.state_to_elements(mu, r, v)
+            self.assertAlmostEqual(el["a"], 2.5, places=9)
+            self.assertAlmostEqual(el["e"], e, places=9)
+            self.assertAlmostEqual(math.degrees(el["i"]), 23.0, places=8)
+            self.assertAlmostEqual(math.degrees(el["node"]), 60.0, places=8)
+            self.assertAlmostEqual(el["anomaly"], 1.3, places=8)
+
+    def test_round_trip_circular(self):
+        """A circular orbit has no periapsis, so the anomaly is measured from the node."""
+        mu = kepler.mu_for(1.0)
+        r, v = kepler.elements_to_state(mu, a=1.5, e=0.0, i=math.radians(30.0),
+                                        node=math.radians(45.0), peri=math.radians(110.0),
+                                        anomaly=1.3)
+        el = kepler.state_to_elements(mu, r, v)
+        self.assertAlmostEqual(el["a"], 1.5, places=9)
+        self.assertLess(el["e"], 1e-12)
+        self.assertAlmostEqual(math.degrees(el["node"]), 45.0, places=8)
+        self.assertAlmostEqual((el["peri"] + el["anomaly"]) % (2 * math.pi),
+                               (math.radians(110.0) + 1.3) % (2 * math.pi), places=8)
+
+    def test_kepler_third_law(self):
+        mu = kepler.mu_for(1.0)
+        self.assertAlmostEqual(kepler.orbital_period(mu, 1.0), 1.0, places=4)
+        self.assertAlmostEqual(kepler.orbital_period(mu, 4.0), 8.0, places=3)
+
+    def test_circular_velocity(self):
+        mu = kepler.mu_for(1.0)
+        v = kepler.circular_velocity(mu, (1.0, 0.0, 0.0))
+        self.assertAlmostEqual(math.sqrt(sum(c * c for c in v)), 2 * math.pi, places=4)
+
+
+class TestIntegrators(unittest.TestCase):
+    SRC = """
+    system "T" {
+      body Star { mass 1 Msun }
+      body P    { mass 1e-8 Msun; orbit Star { a 1 AU; e 0.3 } }
+    }
+    simulate 20 yr step 1 day using %s
+    """
+
+    def test_energy_conservation_ordering(self):
+        drifts = {}
+        for name in ("euler", "leapfrog", "yoshida"):
+            drifts[name] = run(self.SRC % name).run.energy_drift()
+        self.assertLess(drifts["leapfrog"], drifts["euler"])
+        self.assertLess(drifts["yoshida"], drifts["leapfrog"])
+        self.assertLess(drifts["yoshida"], 1e-6)
+
+    def test_orbit_closes_after_one_period(self):
+        i = run("""
+        system "T" {
+          body Star { mass 1 Msun }
+          body P    { mass 1e-12 Msun; orbit Star { a 1 AU; e 0.2 } }
+        }
+        simulate 1 yr step 1 hour using yoshida sample 1 hour
+        """)
+        traj = i.run
+        first = traj.positions_of("P")[0]
+        last = traj.positions_of("P")[-1]
+        err = math.sqrt(sum((a - b) ** 2 for a, b in zip(first, last)))
+        self.assertLess(err, 1e-4)
+
+    def test_figure_eight_is_periodic(self):
+        i = run("""
+        let vx = -0.93240737 * 2 * pi * AU/yr
+        let vy = -0.86473146 * 2 * pi * AU/yr
+        let r0 = (0.97000436 AU, -0.24308753 AU, 0)
+        system "8" {
+          frame origin
+          body A { mass 1 Msun; at  r0 ; velocity (-vx/2, -vy/2, 0) }
+          body B { mass 1 Msun; at (-r0); velocity (-vx/2, -vy/2, 0) }
+          body C { mass 1 Msun; at origin; velocity (vx, vy, 0) }
+        }
+        simulate 1.00682 yr step 60 s using yoshida sample 1 hour
+        """)
+        traj = i.run
+        start = traj.positions_of("A")[0]
+        end = traj.positions_of("A")[-1]
+        err = math.sqrt(sum((a - b) ** 2 for a, b in zip(start, end)))
+        self.assertLess(err, 2e-3)
+        self.assertLess(traj.energy_drift(), 1e-11)
+
+    def test_pure_python_matches_numpy(self):
+        from ibscript.physics import nbody as nb
+        saved = nb._np
+        try:
+            i_np = run(self.SRC % "leapfrog")
+            nb._np = None
+            i_py = run(self.SRC % "leapfrog")
+        finally:
+            nb._np = saved
+        a = i_np.run.positions_of("P")[-1]
+        b = i_py.run.positions_of("P")[-1]
+        for x, y in zip(a, b):
+            self.assertAlmostEqual(x, y, places=9)
+
+
+class TestThreeD(unittest.TestCase):
+    """The dynamics were always 3D; these check the 3D physics and rendering."""
+
+    J2_SRC = """
+    system "LEO" {
+      body Earth { mass 1 Mearth; radius 6371 km; j2 1.08263e-3; pole (0, 0, 1) }
+      body Sat   { mass 1 kg; orbit Earth { a 7000 km; e 0.001; i %s deg; node 0 deg } }
+    }
+    simulate 2 day step 20 s using yoshida sample 1 min
+    """
+
+    def _node_rate(self, inclination):
+        """Measured dNode/dt in deg/day, and the analytic J2 prediction."""
+        i = run(self.J2_SRC % inclination)
+        traj = i.run
+        node, _ = i.element_series(traj, "Sat", "node", unwrap=True)
+        rate = (node[-1] - node[0]) / (traj.times[-1] - traj.times[0])   # rad/yr
+        rate = math.degrees(rate) / 365.25                               # deg/day
+
+        m_e = units.lookup_unit("Mearth")[0]
+        a = 7000.0 * units.lookup_unit("km")[0]
+        r_e = 6371.0 * units.lookup_unit("km")[0]
+        e = 0.001
+        n = math.sqrt(units.G * m_e / a ** 3)
+        theory = (-1.5 * n * 1.08263e-3 * (r_e / a) ** 2 *
+                  math.cos(math.radians(inclination)) / (1 - e * e) ** 2)
+        theory = math.degrees(theory) / 365.25
+        return rate, theory, i
+
+    def test_j2_nodal_regression_matches_theory(self):
+        rate, theory, _ = self._node_rate(51.6)
+        self.assertLess(rate, 0.0)                        # the node regresses
+        self.assertAlmostEqual(rate, theory, delta=0.02 * abs(theory))
+
+    def test_j2_node_advances_for_a_retrograde_orbit(self):
+        rate, theory, _ = self._node_rate(110.0)
+        self.assertGreater(rate, 0.0)
+        self.assertAlmostEqual(rate, theory, delta=0.02 * abs(theory))
+
+    def test_j2_inclination_oscillates_but_does_not_drift(self):
+        """J2 leaves the mean inclination alone; only the short-period wobble moves."""
+        _, _, i = self._node_rate(51.6)
+        traj = i.run
+        inc, _ = i.element_series(traj, "Sat", "i")
+        period, _ = i.element_series(traj, "Sat", "period")
+        per_orbit = max(4, int(round(period[0] / traj.sample_dt)))
+
+        # short-period amplitude: peak-to-peak = (3/4) J2 (R/p)^2 sin(2i)
+        a = 7000.0 * units.lookup_unit("km")[0]
+        r_e = 6371.0 * units.lookup_unit("km")[0]
+        p = a * (1 - 0.001 ** 2)
+        expected = 0.75 * 1.08263e-3 * (r_e / p) ** 2 * math.sin(2 * math.radians(51.6))
+        self.assertAlmostEqual(max(inc) - min(inc), expected, delta=0.05 * expected)
+
+        # ...and the orbit-averaged inclination is the same at both ends
+        first = sum(inc[:per_orbit]) / per_orbit
+        last = sum(inc[-per_orbit:]) / per_orbit
+        self.assertAlmostEqual(first, last, delta=1e-5)
+        self.assertLess(traj.energy_drift(), 1e-8)
+
+    def test_j2_is_off_without_a_coefficient(self):
+        plain = run(self.J2_SRC.replace("j2 1.08263e-3; ", "") % 51.6)
+        node, _ = plain.element_series(plain.run, "Sat", "node", unwrap=True)
+        self.assertAlmostEqual(math.degrees(node[-1] - node[0]), 0.0, delta=0.05)
+
+    def test_j2_same_in_both_backends(self):
+        from ibscript.physics import nbody as nb
+        saved = nb.NUMPY_MIN_BODIES
+        try:
+            nb.NUMPY_MIN_BODIES = 1                       # force the NumPy path
+            a = run(self.J2_SRC % 51.6)
+            nb.NUMPY_MIN_BODIES = 999                     # force the pure-Python path
+            b = run(self.J2_SRC % 51.6)
+        finally:
+            nb.NUMPY_MIN_BODIES = saved
+        for x, y in zip(a.run.positions_of("Sat")[-1], b.run.positions_of("Sat")[-1]):
+            self.assertAlmostEqual(x, y, places=12)
+
+    def test_kozai_lidov_exchanges_inclination_for_eccentricity(self):
+        i = run("""
+        system "Triple" {
+          body Star   { mass 1 Msun }
+          body Planet { mass 1e-3 Msun; orbit Star { a 2 AU; e 0.02; i 68 deg } }
+          body Comp   { mass 1 Msun;    orbit Star { a 15 AU; e 0.0; i 0 deg } }
+        }
+        simulate 1400 yr step 0.004 yr using yoshida sample 2 yr
+        """)
+        ecc, _ = i.element_series(i.run, "Planet", "e")
+        inc, _ = i.element_series(i.run, "Planet", "i")
+        sma, _ = i.element_series(i.run, "Planet", "a")
+        self.assertGreater(max(ecc), 0.6)                 # e climbs a long way
+        self.assertLess(math.degrees(min(inc)), 52.0)     # ...paid for with inclination
+        self.assertLess((max(sma) - min(sma)) / sma[0], 0.02)   # a is left alone
+        k = ecc.index(max(ecc))
+        self.assertLess(inc[k], inc[0])                   # they move in opposition
+
+    def test_report_inclinations(self):
+        i = run("""
+        system "S" {
+          body Sun { mass 1 Msun }
+          body A   { mass 1e-6 Msun; orbit Sun { a 1 AU; i 0 deg } }
+          body B   { mass 1e-6 Msun; orbit Sun { a 2 AU; i 30 deg; node 0 deg } }
+        }
+        simulate 1 yr step 1 day
+        report inclinations
+        """)
+        text = "\n".join(i.lines)
+        self.assertIn("mutual inclinations", text)
+        self.assertIn("30", text)
+
+    def test_camera_projection(self):
+        cam = Camera((0.0, 0.0, 0.0), 1.0, azimuth=0.0, elevation=0.0,
+                     width=800, height=600)
+        x, y, z = cam.project((0.0, 0.0, 0.0))
+        self.assertAlmostEqual(x, 400.0, places=6)
+        self.assertAlmostEqual(y, 300.0, places=6)
+        self.assertGreater(z, 0.0)
+        self.assertLess(cam.project((0.0, 0.0, 0.5))[1], 300.0)   # +z is up on screen
+        self.assertIsNone(cam.project((100.0, 0.0, 0.0))[0])      # behind the camera
+
+    def test_scene3d_svg(self):
+        import xml.dom.minidom as minidom
+        with tempfile.TemporaryDirectory() as d:
+            run("""
+            system "S" {
+              body Sun { preset sun }
+              body Earth { preset earth }
+              body Mars { preset mars }
+            }
+            simulate 2 yr step 1 day sample 2 day
+            plot orbits into "a.svg" projection 3d
+            plot orbits into "b.svg" projection xyz azimuth 10 deg elevation 70 deg zoom 2
+            plot orbits into "c.svg" projection perspective style light
+            animate orbits into "d.svg" projection 3d frames 60
+            """, out_dir=d)
+            for name in ("a.svg", "b.svg", "c.svg", "d.svg"):
+                doc = minidom.parse(os.path.join(d, name))
+                self.assertEqual(doc.documentElement.tagName, "svg")
+
+    def test_interactive_viewer_is_self_contained(self):
+        with tempfile.TemporaryDirectory() as d:
+            i = run("""
+            system "S" { body Sun { preset sun } body Earth { preset earth } }
+            simulate 2 yr step 1 day sample 2 day
+            view orbits into "scene.html" trail 200 frames 120
+            """, out_dir=d)
+            with open(os.path.join(d, "scene.html"), encoding="utf-8") as fh:
+                html = fh.read()
+            self.assertTrue(html.startswith("<!doctype html>"))
+            self.assertIn("const D = {", html)
+            self.assertNotIn("__DATA__", html)
+            self.assertNotIn("__TITLE__", html)
+            self.assertNotIn("<script src", html)          # no external dependencies
+            self.assertNotIn("http://", html)
+            self.assertIn('"names":["Sun","Earth"]', html)
+            self.assertIn("scene.html", i.outputs[0])
+
+    def test_view_a_population(self):
+        with tempfile.TemporaryDirectory() as d:
+            run("""
+            population C { count 40; imf kroupa between 0.3 Msun and 8 Msun; seed 2
+                           profile plummer radius 1 pc }
+            view cluster of C into "cluster.html"
+            plot cluster of C into "cluster.svg" projection 3d
+            """, out_dir=d)
+            self.assertTrue(os.path.exists(os.path.join(d, "cluster.html")))
+            self.assertTrue(os.path.exists(os.path.join(d, "cluster.svg")))
+
+    def test_element_time_series_plots(self):
+        with tempfile.TemporaryDirectory() as d:
+            run("""
+            system "S" { body Sun { preset sun } body Mars { preset mars } }
+            simulate 3 yr step 1 day sample 2 day
+            plot eccentricity of Mars into "e.svg"
+            plot inclination of Mars into "i.svg"
+            plot semimajor of Mars into "a.svg"
+            plot node of Mars into "n.svg"
+            plot periapsis of Mars into "p.svg"
+            """, out_dir=d)
+            for name in ("e.svg", "i.svg", "a.svg", "n.svg", "p.svg"):
+                self.assertTrue(os.path.exists(os.path.join(d, name)), name)
+
+    def test_view_needs_an_html_name(self):
+        with self.assertRaises(IBScriptError) as ctx:
+            src = ('system "S" { body A { mass 1 Msun } }\n'
+                   'simulate 1 yr step 1 day\n'
+                   'view orbits into "x.svg"')
+            run(src)
+        self.assertIn(".html", ctx.exception.render())
+
+
+class TestHybridAndTides(unittest.TestCase):
+    """The close-encounter integrator, and equilibrium tides."""
+
+    SCATTER = """
+    system "Scatter" {
+      body Star  { mass 1 Msun }
+      body Inner { mass 1e-3 Msun; orbit Star { a 1.0 AU; e 0.02 } }
+      body Outer { mass 1e-3 Msun; orbit Star { a 1.15 AU; e 0.02; anomaly 40 deg } }
+    }
+    """
+
+    def _run(self, src, duration, dt=None, method="leapfrog", **kw):
+        return nbody.simulate(run(src).system, duration, dt, method, **kw)
+
+    def test_whfast_fails_where_hybrid_copes(self):
+        wh = self._run(self.SCATTER, 200.0, 1 / 365.25, "whfast", sample_dt=2.0)
+        hy = self._run(self.SCATTER, 200.0, 1 / 365.25, "hybrid",
+                       tolerance=1e-11, sample_dt=2.0)
+        # WHFast has no business here and its energy shows it
+        self.assertGreater(wh.energy_drift(), 1e-2)
+        self.assertLess(hy.energy_drift(), 1e-5)
+        self.assertGreater(hy.encounters, 0)
+        self.assertGreater(hy.encounter_steps, 0)
+
+    def test_whfast_says_when_its_assumption_breaks(self):
+        i = run(self.SCATTER + "\nsimulate 200 yr step 1 day using whfast")
+        text = "\n".join(i.lines)
+        self.assertIn("Hill radii", text)
+        self.assertIn("hybrid", text)
+        self.assertLess(i.run.closest_hill, 3.0)
+
+    def test_hybrid_matches_bs_on_a_quiet_system(self):
+        src = """
+        system "S" {
+          body Sun { preset sun } body Earth { preset earth } body Jupiter { preset jupiter }
+        }
+        """
+        ref = self._run(src, 40.0, None, "bs", tolerance=1e-13, sample_dt=40.0)
+        hy = self._run(src, 40.0, 4 / 365.25, "hybrid", tolerance=1e-12, sample_dt=40.0)
+        for name in ("Earth", "Jupiter"):
+            a = ref.positions_of(name)[-1]
+            b = hy.positions_of(name)[-1]
+            err = math.sqrt(sum((x - y) ** 2 for x, y in zip(a, b)))
+            self.assertLess(err, 2e-4, "%s drifted by %.3g AU" % (name, err))
+        self.assertEqual(hy.encounters, 0)      # nothing close, so pure WHFast
+
+    # -- tides ---------------------------------------------------------
+    EARTH_MOON = """
+    system "EM" {
+      body Terra  { mass 1 Mearth; radius 6371 km; k2 0.299; q %s
+                    rotation 23.9345 hour; tilt 0 deg; inertia 0.3307 }
+      body Selene { mass 0.0123000371 Mearth
+                    orbit Terra { a 384748 km; e 0.0549; i 5.145 deg } }
+    }
+    """
+
+    def _recession(self, q, span=40.0):
+        """da/dt of the Moon, in cm per year."""
+        system = run(self.EARTH_MOON % q if q else
+                     self.EARTH_MOON.replace("k2 0.299; q %s", "")).system
+        mu = units.G * (system.bodies[0].mass + system.bodies[1].mass)
+        tr = nbody.simulate(system, span, None, "bs", tolerance=1e-13,
+                            sample_dt=span / 200)
+        xs, ys = tr.times, []
+        for i in range(len(tr)):
+            r = [tr.pos[i][1][k] - tr.pos[i][0][k] for k in range(3)]
+            v = [tr.vel[i][1][k] - tr.vel[i][0][k] for k in range(3)]
+            ys.append(kepler.state_to_elements(mu, r, v)["a"])
+        n = len(xs)
+        mx, my = sum(xs) / n, sum(ys) / n
+        slope = (sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+                 / sum((x - mx) ** 2 for x in xs))
+        return slope * units.AU_M * 100.0
+
+    def test_lunar_recession(self):
+        """Lunar laser ranging has measured 3.830 cm/yr since 1969."""
+        rate = self._recession(12)
+        self.assertAlmostEqual(rate, 3.83, delta=0.25)
+
+    def test_recession_scales_inversely_with_q(self):
+        fast, slow = self._recession(6, 25.0), self._recession(24, 25.0)
+        self.assertAlmostEqual(fast / slow, 4.0, delta=0.3)
+
+    def test_no_tide_without_a_quality_factor(self):
+        system = run("""
+        system "EM" {
+          body Terra  { mass 1 Mearth; radius 6371 km; rotation 23.9345 hour
+                        tilt 0 deg }
+          body Selene { mass 0.0123 Mearth; orbit Terra { a 384748 km; e 0.0549 } }
+        }
+        """).system
+        tr = nbody.simulate(system, 20.0, None, "bs", tolerance=1e-13, sample_dt=1.0)
+        self.assertFalse(tr.force.tidal)
+
+    def test_a_locked_hot_jupiter_circularises(self):
+        i = run("""
+        system "HJ" {
+          body Star   { mass 1 Msun; radius 1 Rsun; rotation 25 day; tilt 0 deg }
+          body Planet { mass 1 Mjup; radius 1 Rjup; k2 0.38; q 3e4; inertia 0.25
+                        rotation 4.1 day; tilt 0 deg
+                        orbit Star { a 0.05 AU; e 0.15 } }
+        }
+        simulate 30 yr using bs tolerance 1e-11 sample 0.5 yr
+        """)
+        ecc, _ = i.element_series(i.run, "Planet", "e")
+        sma, _ = i.element_series(i.run, "Planet", "a")
+        self.assertLess(ecc[-1], ecc[0])          # eccentricity damps
+        self.assertLess(sma[-1], sma[0])          # and the orbit shrinks
+        # e-folding time near the analytic (2/21)(Q/k2)(m/M)(a/R)^5 / n
+        times = i.run.times
+        rate = (ecc[-1] - ecc[0]) / (times[-1] - times[0])
+        tau = abs(ecc[-1] / rate)
+        # an order-of-magnitude check against
+        # (2/21)(Q/k2)(m_p/M)(a/R_p)^5 / n = 1.8e8 yr
+        self.assertGreater(tau, 5e6)
+        self.assertLess(tau, 2e9)
+
+    def test_the_lag_does_not_diverge_at_synchronous_rotation(self):
+        """A constant-Q lag goes to infinity as |Omega - n| -> 0 unless the
+        tidal frequency is floored, which used to blow the answer up."""
+        i = run("""
+        system "Sync" {
+          body Star   { mass 1 Msun; radius 1 Rsun; rotation 25 day; tilt 0 deg }
+          body Planet { mass 1 Mjup; radius 1 Rjup; k2 0.38; q 3e4; inertia 0.25
+                        rotation 4.0839 day; tilt 0 deg
+                        orbit Star { a 0.05 AU; e 0.05 } }
+        }
+        simulate 10 yr using bs tolerance 1e-11 sample 0.5 yr
+        """)
+        sma, _ = i.element_series(i.run, "Planet", "a")
+        self.assertLess(abs(sma[-1] / sma[0] - 1.0), 1e-3)
+        self.assertLess(i.run.energy_drift(), 1e-6)
+
+    def test_report_tides(self):
+        i = run(self.EARTH_MOON % 12 + """
+        simulate 15 yr using bs tolerance 1e-13 sample 0.2 yr
+        report tides
+        """)
+        text = "\n".join(i.lines)
+        self.assertIn("spin period", text)
+        self.assertIn("Selene about Terra", text)
+        self.assertIn("da/dt", text)
+
+
+class TestArchiveAndTiming(unittest.TestCase):
+    """Real exoplanet systems, and what you would observe of them."""
+
+    @staticmethod
+    def _reachable():
+        from ibscript import archive
+        try:
+            archive.fetch("TRAPPIST-1")
+            return True
+        except IBScriptError:
+            return False
+
+    def setUp(self):
+        if not self._reachable():
+            self.skipTest("the NASA Exoplanet Archive is not reachable and "
+                          "nothing is cached")
+
+    def test_trappist1_loads_with_its_published_parameters(self):
+        i = run('system "T1" { from archive "TRAPPIST-1" }')
+        system = i.system
+        self.assertEqual(len(system.bodies), 8)            # star + 7 planets
+        self.assertEqual([b.name for b in system.bodies][1:],
+                         ["b", "c", "d", "e", "f", "g", "h"])
+        star = system.bodies[0]
+        self.assertAlmostEqual(star.mass, 0.0898, delta=0.01)
+        # published semi-major axes
+        for name, a in (("b", 0.01154), ("e", 0.02925), ("h", 0.06189)):
+            body = system.by_name(name)
+            r = math.sqrt(sum((body.position[k] - star.position[k]) ** 2
+                              for k in range(3)))
+            self.assertAlmostEqual(r, a, delta=0.35 * a)   # r varies around a
+        self.assertEqual(system.archive["host"], "TRAPPIST-1")
+
+    def test_the_resonant_chain_comes_out_of_the_integration(self):
+        i = run("""
+        system "T1" { from archive "TRAPPIST-1" }
+        simulate 6 yr step 0.0001 yr using whfast sample 0.01 yr
+        report resonances
+        """)
+        text = "\n".join(i.lines)
+        self.assertLess(i.run.energy_drift(), 1e-6)
+        for ratio in ("3:2", "5:3", "8:5", "4:3"):
+            self.assertIn(ratio, text)
+
+    def test_an_unknown_host_suggests_real_ones(self):
+        with self.assertRaises(IBScriptError) as ctx:
+            run('system "X" { from archive "Tatooine Prime" }')
+        self.assertIn("Tatooine Prime", str(ctx.exception))
+
+    def test_transit_timing(self):
+        i = run("""
+        system "T1" { from archive "TRAPPIST-1" }
+        observer { toward (0, 0, 1) }
+        simulate 1 yr step 0.00005 yr using whfast sample 0.00005 yr
+        observe transit timing
+        """)
+        ttv = i.obs["ttv"]
+        self.assertIn("b", ttv)
+        # the fitted period should match what the archive says
+        self.assertAlmostEqual(ttv["b"]["period"] * 365.25, 1.5108, delta=0.01)
+        self.assertAlmostEqual(ttv["e"]["period"] * 365.25, 6.1010, delta=0.05)
+        self.assertGreater(ttv["b"]["transits"], 200)
+        # a resonant chain has TTVs of order minutes to an hour
+        self.assertGreater(ttv["b"]["rms_minutes"], 0.5)
+        self.assertLess(ttv["b"]["rms_minutes"], 200.0)
+
+    def test_linear_ephemeris_fit(self):
+        # a perfectly periodic clock has no timing variation
+        exact = [2.0 + 3.0 * k for k in range(10)]
+        summary = analysis.ttv_summary(exact)
+        self.assertAlmostEqual(summary["period"], 3.0, places=12)
+        self.assertAlmostEqual(summary["t0"], 2.0, places=12)
+        self.assertLess(summary["rms_minutes"], 1e-6)
+        # add a known wobble and it should come back out
+        import math as _m
+        wobbled = [t + 1e-4 * _m.sin(k) for k, t in enumerate(exact)]
+        summary = analysis.ttv_summary(wobbled)
+        self.assertGreater(summary["rms_minutes"], 10.0)
+
+
+class TestParallelSweeps(unittest.TestCase):
+    SRC = """
+    for a = 1.10 AU to 1.60 AU in 11 steps %s {
+      system "t" {
+        body Star  { mass 1 Msun }
+        body Inner { mass 1e-3 Msun; orbit Star { a 1.0 AU; e 0.02 } }
+        body Outer { mass 1e-3 Msun; orbit Star { a a; e 0.02; anomaly 40 deg } }
+      }
+      simulate 300 yr step 2 day using leapfrog sample 5 yr
+      collect a, survived(), max_e("Inner") into "map.csv"
+    }
+    """
+
+    def _map(self, clause):
+        with tempfile.TemporaryDirectory() as d:
+            run(self.SRC % clause, out_dir=d)
+            with open(os.path.join(d, "map.csv")) as fh:
+                return fh.read()
+
+    def test_parallel_matches_serial_exactly(self):
+        if not hasattr(os, "fork"):
+            self.skipTest("parallel sweeps need fork")
+        self.assertEqual(self._map(""), self._map("parallel 4"))
+
+    def test_parallel_keeps_the_rows_in_order(self):
+        if not hasattr(os, "fork"):
+            self.skipTest("parallel sweeps need fork")
+        rows = self._map("parallel 4").strip().split("\n")[1:]
+        xs = [float(r.split(",")[0]) for r in rows]
+        self.assertEqual(xs, sorted(xs))
+        self.assertEqual(len(xs), 11)
+
+
+class TestCheckpoints(unittest.TestCase):
+    SRC = """
+    system "S" {
+      body Sun { preset sun } body Earth { preset earth } body Jupiter { preset jupiter }
+    }
+    simulate %d yr step 4 day using whfast sample 5 yr
+    checkpoint "run.ckpt" every 10 yr resume
+    """
+
+    def test_resuming_continues_where_it_stopped(self):
+        with tempfile.TemporaryDirectory() as d:
+            first = run(self.SRC % 40, out_dir=d)
+            self.assertTrue(os.path.exists(os.path.join(d, "run.ckpt")))
+            self.assertGreater(first.run.checkpoints, 1)
+            self.assertIsNone(first.run.resumed_from)
+
+            second = run(self.SRC % 80, out_dir=d)
+            self.assertAlmostEqual(second.run.resumed_from, 40.0, places=6)
+            # it only had to integrate the second half
+            self.assertLess(second.run.steps, 0.6 * first.run.steps * 2)
+
+            os.remove(os.path.join(d, "run.ckpt"))
+            whole = run(self.SRC % 80, out_dir=d)
+            a = second.run.positions_of("Earth")[-1]
+            b = whole.run.positions_of("Earth")[-1]
+            err = math.sqrt(sum((x - y) ** 2 for x, y in zip(a, b)))
+            self.assertLess(err, 1e-6, "resumed run diverged by %.3g AU" % err)
+
+    def test_a_checkpoint_past_the_end_is_reported(self):
+        with tempfile.TemporaryDirectory() as d:
+            run(self.SRC % 40, out_dir=d)
+            with self.assertRaises(IBScriptError) as ctx:
+                run(self.SRC % 20, out_dir=d)
+            self.assertIn("already at", str(ctx.exception))
+
+    def test_a_checkpoint_only_resumes_its_own_system(self):
+        with tempfile.TemporaryDirectory() as d:
+            run(self.SRC % 20, out_dir=d)
+            with self.assertRaises(IBScriptError) as ctx:
+                run("""
+                system "Other" { body Sun { preset sun } body Mars { preset mars } }
+                simulate 40 yr step 4 day using whfast checkpoint "run.ckpt" resume
+                """, out_dir=d)
+            self.assertIn("checkpoint", str(ctx.exception).lower())
+
+    def test_checkpoint_files_are_written_atomically(self):
+        with tempfile.TemporaryDirectory() as d:
+            run(self.SRC % 20, out_dir=d)
+            # no half-written temporary left behind
+            self.assertEqual([f for f in os.listdir(d) if f.endswith(".part")], [])
+            import json as _json
+            with open(os.path.join(d, "run.ckpt")) as fh:
+                data = _json.load(fh)
+            self.assertEqual(data["format"], "ibscript-checkpoint-1")
+            self.assertEqual([b["name"] for b in data["bodies"]],
+                             ["Sun", "Earth", "Jupiter"])
+
+
+class TestSweeps(unittest.TestCase):
+    """`for` and `collect`: running a grid and writing one row per trial."""
+
+    MAP = """
+    for a = %s to %s in %d steps {
+      system "trial" {
+        body Star  { mass 1 Msun }
+        body Inner { mass 1e-3 Msun; orbit Star { a 1.0 AU; e 0.02 } }
+        body Outer { mass 1e-3 Msun; orbit Star { a a; e 0.02; anomaly 40 deg } }
+      }
+      simulate %s yr step 2 day using leapfrog sample 4 yr
+      collect a as "a_outer", survived(), max_e("Inner"), drift() into "map.csv"
+    }
+    """
+
+    def _map(self, d, lo="1.10 AU", hi="1.50 AU", n=5, span=300):
+        run(self.MAP % (lo, hi, n, span), out_dir=d)
+        import csv as _csv
+        with open(os.path.join(d, "map.csv")) as fh:
+            return list(_csv.DictReader(fh))
+
+    def test_a_sweep_writes_one_row_per_trial(self):
+        with tempfile.TemporaryDirectory() as d:
+            rows = self._map(d, n=5)
+            self.assertEqual(len(rows), 5)
+            self.assertEqual(list(rows[0]),
+                             ["a_outer", "survived()", "max_e(Inner)", "drift()"])
+            xs = [float(r["a_outer"]) for r in rows]
+            self.assertAlmostEqual(xs[0], 1.10, places=6)
+            self.assertAlmostEqual(xs[-1], 1.50, places=6)
+
+    def test_the_sweep_finds_the_stability_boundary(self):
+        with tempfile.TemporaryDirectory() as d:
+            rows = self._map(d, "1.10 AU", "1.55 AU", 10, 800)
+            alive = [float(r["a_outer"]) for r in rows if r["survived()"] == "1"]
+            dead = [float(r["a_outer"]) for r in rows if r["survived()"] != "1"]
+            self.assertTrue(dead, "nothing was destroyed; the grid is too wide")
+            self.assertTrue(alive, "nothing survived; the grid is too tight")
+            # everything beyond the boundary should survive
+            self.assertGreater(min(a for a in alive if a > 1.2), max(dead) - 1e-9)
+            # and the boundary should land near 2*sqrt(3) mutual Hill radii
+            rh = (2e-3 / 3.0) ** (1 / 3.0) * 0.5 * (1.0 + 1.3)
+            self.assertAlmostEqual(max(dead) - 1.0, 3.46 * rh, delta=0.12)
+
+    def test_a_failed_trial_still_produces_a_row(self):
+        with tempfile.TemporaryDirectory() as d:
+            # whfast cannot survive the close encounters in the tight trials
+            run("""
+            for a = 1.12 AU to 1.40 AU in 5 steps {
+              system "t" {
+                body Star  { mass 1 Msun }
+                body Inner { mass 1e-3 Msun; orbit Star { a 1.0 AU; e 0.02 } }
+                body Outer { mass 1e-3 Msun; orbit Star { a a; e 0.02
+                                                          anomaly 40 deg } }
+              }
+              simulate 400 yr step 1 day using whfast sample 2 yr
+              collect a, survived(), max_e("Inner") into "m.csv"
+            }
+            """, out_dir=d)
+            import csv as _csv
+            with open(os.path.join(d, "m.csv")) as fh:
+                rows = list(_csv.DictReader(fh))
+            self.assertEqual(len(rows), 5, "a blown-up trial left a hole in the map")
+            failed = [r for r in rows if r["max_e(Inner)"] == "nan"]
+            self.assertTrue(failed)
+            for r in failed:
+                self.assertEqual(r["survived()"], "0")
+
+    def test_range_forms(self):
+        i = run("""
+        let seen = 0
+        for x = 1 AU to 2 AU step 0.25 AU { print x }
+        for y in 1 Mearth, 10 Mearth, 1 Mjup { print y }
+        """)
+        # only the `print` output, not the sweep's own header lines
+        printed = [ln for ln in i.lines
+                   if not ln.startswith(("sweep", " ", "note"))]
+        self.assertEqual([p for p in printed if p.endswith("AU")],
+                         ["1 AU", "1.25 AU", "1.5 AU", "1.75 AU", "2 AU"])
+        # masses print in the display unit for their dimension, which is Msun
+        masses = [p for p in printed if p.endswith("Msun")]
+        self.assertEqual(len(masses), 3)
+        self.assertAlmostEqual(float(masses[0].split()[0]) / 3.00349e-06, 1.0,
+                               places=3)
+        self.assertAlmostEqual(float(masses[2].split()[0]) / 9.54576e-04, 1.0,
+                               places=3)
+
+    def test_the_loop_variable_does_not_escape(self):
+        i = run("""
+        let a = 99 AU
+        for a = 1 AU to 2 AU in 2 steps { print a }
+        print a
+        """)
+        self.assertEqual(i.env["a"].to("AU"), 99.0)
+        self.assertIn("99 AU", i.lines[-1])
+
+    def test_nested_sweeps_share_one_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            run("""
+            for e = 0.0 to 0.1 in 2 steps {
+              for a = 1.4 AU to 1.5 AU in 3 steps {
+                system "t" {
+                  body Star  { mass 1 Msun }
+                  body Inner { mass 1e-4 Msun; orbit Star { a 1.0 AU } }
+                  body Outer { mass 1e-4 Msun; orbit Star { a a; e e } }
+                }
+                simulate 60 yr step 2 day using whfast sample 5 yr
+                collect a, e, survived() into "grid.csv"
+              }
+            }
+            """, out_dir=d)
+            import csv as _csv
+            with open(os.path.join(d, "grid.csv")) as fh:
+                rows = list(_csv.DictReader(fh))
+            self.assertEqual(len(rows), 6)          # 2 x 3, nothing truncated
+            self.assertEqual(len({r["e"] for r in rows}), 2)
+            self.assertEqual(len({r["a"] for r in rows}), 3)
+
+    def test_measurements_of_a_run(self):
+        i = run("""
+        system "S" {
+          body Sun { preset sun } body Earth { preset earth } body Mars { preset mars }
+        }
+        simulate 30 yr step 2 day using whfast sample 1 yr
+        """)
+        env = {}
+        for expr, check in (
+                ("drift()", lambda v: 0 < v < 1e-6),
+                ("survived()", lambda v: v == 1.0),
+                ("max_e(\"Earth\")", lambda v: 0.01 < v < 0.03),
+                ("final_a(\"Mars\")", lambda v: abs(v - 1.5237) < 0.01),
+                ("min_separation(\"Earth\", \"Mars\")", lambda v: 0.3 < v < 0.8),
+                ("steps()", lambda v: v > 1000)):
+            j = run("""
+            system "S" {
+              body Sun { preset sun } body Earth { preset earth }
+              body Mars { preset mars }
+            }
+            simulate 30 yr step 2 day using whfast sample 1 yr
+            let value = %s
+            """ % expr)
+            v = j.env["value"].value
+            self.assertTrue(check(v), "%s gave %r" % (expr, v))
+
+    def test_measurement_without_a_run_is_a_clear_error(self):
+        with self.assertRaises(IBScriptError) as ctx:
+            run("let x = drift()")
+        self.assertIn("simulation", str(ctx.exception))
+
+
+class TestSimulationCore(unittest.TestCase):
+    """The integrators, the force model, and the analysis, each checked against
+    something published or analytic."""
+
+    KEP = """
+    system "K" {
+      body Star { mass 1 Msun }
+      body P    { mass 1e-9 Msun; orbit Star { a 1 AU; e %s } }
+    }
+    """
+
+    # -- Kepler propagation -------------------------------------------
+    def test_universal_kepler_is_exact(self):
+        mu = kepler.mu_for(1.0)
+        worst = 0.0
+        for e in (0.0, 0.0167, 0.7, 0.95, 0.995, 0.99999, 1.4, 4.0):
+            for frac in (0.01, 0.37, 1.0, 2.7, -0.4):
+                a = 2.0
+                r0, v0 = kepler.elements_to_state(
+                    mu, a=a, e=e, i=0.5, node=0.4, peri=1.1, anomaly=0.3)
+                n = math.sqrt(mu / a ** 3)
+                dt = frac * (2 * math.pi / n if e < 1 else 1.0)
+                r1, v1 = kepler.elements_to_state(
+                    mu, a=a, e=e, i=0.5, node=0.4, peri=1.1, anomaly=0.3 + n * dt)
+                r2, v2 = kepler.kepler_step(mu, r0, v0, dt)
+                scale = math.sqrt(sum(c * c for c in r1)) or 1.0
+                worst = max(worst, math.sqrt(sum((x - y) ** 2
+                                                 for x, y in zip(r1, r2))) / scale)
+        self.assertLess(worst, 1e-11, "universal Kepler step lost accuracy")
+
+    # -- integrators ---------------------------------------------------
+    def _run(self, src, duration, dt=None, method="leapfrog", **kw):
+        system = run(src).system
+        return nbody.simulate(system, duration, dt, method, **kw)
+
+    def test_every_integrator_reproduces_the_same_orbit(self):
+        src = self.KEP % "0.3"
+        ref = self._run(src, 12.0, 1.0 / 365.25, "bs", tolerance=1e-13, sample_dt=12.0)
+        want = ref.positions_of("P")[-1]
+        for method, dt, kw in (("leapfrog", 0.2 / 365.25, {}),
+                               ("yoshida", 1.0 / 365.25, {}),
+                               ("pefrl", 1.0 / 365.25, {}),
+                               ("rk4", 1.0 / 365.25, {}),
+                               ("whfast", 1.0 / 365.25, {}),
+                               ("dp54", None, {"tolerance": 1e-12})):
+            tr = self._run(src, 12.0, dt, method, sample_dt=12.0, **kw)
+            got = tr.positions_of("P")[-1]
+            err = math.sqrt(sum((a - b) ** 2 for a, b in zip(want, got)))
+            self.assertLess(err, 3e-3, "%s disagrees by %.3g AU" % (method, err))
+
+    def test_symplectic_error_is_bounded_and_rk4_drifts(self):
+        src = self.KEP % "0.2"
+        bounded = self._run(src, 400.0, 2.0 / 365.25, "leapfrog", sample_dt=1.0)
+        drifting = self._run(src, 400.0, 2.0 / 365.25, "rk4", sample_dt=1.0)
+        def growth(tr):
+            """How much the energy error grows from mid-run to the end."""
+            e0 = tr.energy[0]
+            mid = max(abs((e - e0) / e0) for e in tr.energy[:len(tr) // 2])
+            end = max(abs((e - e0) / e0) for e in tr.energy[len(tr) // 2:])
+            return end / max(mid, 1e-300)
+        # a symplectic scheme oscillates inside a fixed envelope
+        self.assertLess(growth(bounded), 1.6)
+        # rk4 ratchets: the second half is measurably worse than the first
+        self.assertGreater(growth(drifting), 1.8)
+
+    def test_adaptive_integrators_hit_their_tolerance(self):
+        src = self.KEP % "0.6"
+        for method, tol in (("bs", 1e-12), ("dp54", 1e-10)):
+            tr = self._run(src, 40.0, None, method, tolerance=tol, sample_dt=10.0)
+            self.assertLess(tr.energy_drift(), tol * 500,
+                            "%s missed its tolerance" % method)
+            self.assertTrue(tr.adaptive)
+
+    def test_whfast_beats_leapfrog_at_the_same_step(self):
+        src = """
+        system "S" {
+          body Sun { preset sun }
+          body Earth { preset earth }
+          body Jupiter { preset jupiter }
+        }
+        """
+        dt = 8.0 / 365.25
+        wh = self._run(src, 120.0, dt, "whfast", sample_dt=2.0)
+        lf = self._run(src, 120.0, dt, "leapfrog", sample_dt=2.0)
+        self.assertLess(wh.energy_drift(), 0.2 * lf.energy_drift())
+
+    def test_coincident_bodies_are_reported_clearly(self):
+        with self.assertRaises(IBScriptError) as ctx:
+            run("""
+            system "S" { body A { mass 1 Msun } body B { mass 1 Msun } }
+            simulate 1 yr step 1 day
+            """)
+        self.assertIn("same position", str(ctx.exception))
+        self.assertIn("orbit", ctx.exception.render())
+
+    # -- relativity ----------------------------------------------------
+    def _perihelion_rate(self, relativity):
+        src = """
+        system "M" {
+          body Sun { mass 1 Msun }
+          body Mercury { mass 1.66012e-7 Msun
+                         orbit Sun { a 0.38709893 AU; e 0.20563069 } }
+        }
+        """
+        tr = self._run(src, 120.0, 2.0 / 365.25, "whfast", sample_dt=0.5,
+                       relativity=relativity)
+        mu = units.G * (1.0 + 1.66012e-7)
+        peri = []
+        for i in range(len(tr)):
+            r = [tr.pos[i][1][k] - tr.pos[i][0][k] for k in range(3)]
+            v = [tr.vel[i][1][k] - tr.vel[i][0][k] for k in range(3)]
+            peri.append(kepler.state_to_elements(mu, r, v)["peri"])
+        for i in range(1, len(peri)):
+            while peri[i] - peri[i - 1] > math.pi:
+                peri[i] -= 2 * math.pi
+            while peri[i] - peri[i - 1] < -math.pi:
+                peri[i] += 2 * math.pi
+        return math.degrees((peri[-1] - peri[0]) / tr.times[-1]) * 3600 * 100
+
+    def test_mercury_perihelion_advance(self):
+        """The classic test: 42.98 arcsec per century, from the 1PN term."""
+        self.assertAlmostEqual(self._perihelion_rate(True), 42.98, delta=0.15)
+        self.assertAlmostEqual(self._perihelion_rate(False), 0.0, delta=0.05)
+
+    # -- radiation -----------------------------------------------------
+    def test_poynting_robertson_drag_rate(self):
+        """A grain spirals in at da/dt = -2 beta GM / (c a), which is the
+        familiar 400 a^2 / beta years."""
+        beta = 0.05
+        # start on the circular orbit for the *radiation-reduced* gravity,
+        # otherwise the pressure term alone would inflate the orbit
+        v = math.sqrt((1.0 - beta) * units.G * 1.0 / 1.0)
+        src = """
+        system "D" {
+          frame origin
+          body Sun  { mass 1 Msun; luminosity 1 Lsun; fixed }
+          body Dust { mass 1e-20 Msun; beta %s
+                      at (1 AU, 0, 0); velocity (0, %.10f AU/yr, 0) }
+        }
+        """ % (beta, v)
+        tr = self._run(src, 4.0, 0.5 / 365.25, "leapfrog", sample_dt=0.25)
+        mu = units.G * 1.0 * (1.0 - beta)
+        def sma(i):
+            r = [tr.pos[i][1][k] - tr.pos[i][0][k] for k in range(3)]
+            v = [tr.vel[i][1][k] - tr.vel[i][0][k] for k in range(3)]
+            return kepler.state_to_elements(mu, r, v)["a"]
+        rate = (sma(len(tr) - 1) - sma(0)) / tr.times[-1]
+        theory = -2.0 * beta * units.G * 1.0 / (units.C * 1.0)
+        self.assertLess(rate, 0.0, "the grain should spiral inwards")
+        self.assertAlmostEqual(rate, theory, delta=0.12 * abs(theory))
+
+    # -- collisions ----------------------------------------------------
+    def test_collisions_conserve_mass_and_momentum(self):
+        src = """
+        system "C" {
+          frame origin
+          body A { mass 1 Msun;   radius 0.05 AU; at (0, 0, 0); velocity (0, 0, 0) }
+          body B { mass 0.5 Msun; radius 0.05 AU; at (1 AU, 0, 0)
+                   velocity (-2 AU/yr, 0, 0) }
+        }
+        """
+        system = run(src).system
+        m0 = sum(b.mass for b in system.bodies)
+        p0 = [sum(b.mass * b.velocity[k] for b in system.bodies) for k in range(3)]
+        tr = nbody.simulate(system, 2.0, 0.002, "leapfrog", sample_dt=0.01,
+                            collisions=True)
+        self.assertEqual(len(tr.collisions), 1)
+        self.assertEqual(len(tr.masses), 1)
+        self.assertAlmostEqual(sum(tr.masses), m0, places=12)
+        p1 = [sum(m * v[k] for m, v in zip(tr.masses, tr.vel[-1])) for k in range(3)]
+        for a, b in zip(p0, p1):
+            self.assertAlmostEqual(a, b, places=9)
+
+    # -- external potentials -------------------------------------------
+    def test_milky_way_rotation_curve(self):
+        mw = potentials.milky_way()
+        kpc = potentials.KPC
+        v8 = mw.v_circ(8.2 * kpc) / potentials.KMS
+        self.assertAlmostEqual(v8, 215.0, delta=15.0)
+        # flat between 3 and 20 kpc
+        speeds = [mw.v_circ(r * kpc) / potentials.KMS for r in (3, 5, 8, 12, 20)]
+        self.assertLess(max(speeds) - min(speeds), 25.0)
+        self.assertGreater(mw.enclosed_mass(8.2 * kpc), 5e10)
+        self.assertLess(mw.enclosed_mass(8.2 * kpc), 1.5e11)
+
+    def test_a_star_on_a_galactic_orbit(self):
+        i = run("""
+        system "G" {
+          units { length: pc, time: Myr }
+          potential milkyway
+          body Star { mass 1 Msun; at (8200 pc, 0, 0); velocity (0, 211 km/s, 0) }
+        }
+        simulate 400 Myr step 0.2 Myr using leapfrog sample 2 Myr
+        """)
+        self.assertEqual(i.system.frame, "origin")      # the potential sets it
+        tr = i.run
+        kpc = potentials.KPC
+        radii = [math.hypot(p[0][0], p[0][1]) / kpc for p in tr.pos]
+        # launched at the local circular speed, so the orbit stays near-circular
+        self.assertLess(max(radii) - min(radii), 0.6)
+        self.assertLess(tr.energy_drift(), 1e-5)
+
+    def test_potential_energy_includes_the_field(self):
+        i = run("""
+        system "G" {
+          potential point { mass 1e6 Msun }
+          body Star { mass 1 Msun; at (1000 AU, 0, 0)
+                      velocity (0, 198.68 AU/yr, 0) }   # circular at 1000 AU
+        }
+        simulate 100 yr step 0.002 yr sample 5 yr
+        """)
+        self.assertLess(i.run.energy_drift(), 1e-6)
+        self.assertLess(i.run.energy[0], 0.0)
+
+    # -- Barnes-Hut ----------------------------------------------------
+    def test_tree_matches_direct_summation(self):
+        import random as _random
+        from ibscript.physics.forces import newtonian_py
+        from ibscript.physics.tree import BarnesHut
+        rng = _random.Random(11)
+        n = 300
+        pos = [[rng.gauss(0, 1) for _ in range(3)] for _ in range(n)]
+        mass = [rng.uniform(0.2, 3.0) for _ in range(n)]
+        exact = [[0.0] * 3 for _ in range(n)]
+        newtonian_py(pos, mass, 1e-4, exact)
+
+        def mean_error(theta):
+            bh = BarnesHut(theta=theta)
+            acc = [[0.0] * 3 for _ in range(n)]
+            bh.accel(pos, mass, 1e-4, acc)
+            num = sum(math.sqrt(sum((acc[i][k] - exact[i][k]) ** 2 for k in range(3)))
+                      for i in range(n))
+            den = sum(math.sqrt(sum(exact[i][k] ** 2 for k in range(3)))
+                      for i in range(n))
+            return num / den
+
+        self.assertLess(mean_error(0.0), 1e-12)      # exact when nothing is lumped
+        self.assertLess(mean_error(0.5), 1e-2)
+        self.assertGreater(mean_error(0.9), mean_error(0.3))
+
+    # -- chaos ---------------------------------------------------------
+    def test_megno_separates_regular_from_chaotic(self):
+        regular = analysis.megno(run("""
+        system "R" { body Sun { mass 1 Msun }
+                     body P { mass 1e-9 Msun; orbit Sun { a 1 AU; e 0.1 } } }
+        """).system, 200.0, 1.0 / 365.25)
+        self.assertAlmostEqual(regular["final"], 2.0, delta=0.25)
+        self.assertFalse(regular["chaotic"])
+
+        chaotic = analysis.megno(run("""
+        system "C" { body Sun { mass 1 Msun }
+                     body B { mass 2e-3 Msun; orbit Sun { a 1.00 AU; e 0.05 } }
+                     body C { mass 2e-3 Msun; orbit Sun { a 1.15 AU; e 0.05
+                                                          anomaly 40 deg } } }
+        """).system, 400.0, 1.0 / 365.25)
+        self.assertGreater(chaotic["final"], 20.0)
+        self.assertTrue(chaotic["chaotic"])
+        self.assertLess(chaotic["lyapunov_time"], 50.0)
+
+    # -- resonances and stability --------------------------------------
+    def test_finds_the_jupiter_saturn_great_inequality(self):
+        i = run("""
+        system "O" {
+          body Sun { preset sun } body Jupiter { preset jupiter }
+          body Saturn { preset saturn }
+        }
+        simulate 200 yr step 8 day using whfast sample 1 yr
+        report resonances
+        """)
+        text = "\n".join(i.lines)
+        self.assertIn("5:2", text)               # the Great Inequality
+        self.assertIn("Jupiter", text)
+
+    def test_amd_reproduces_the_published_solar_system_result(self):
+        """Laskar & Petit (2017): the giants are AMD stable, the terrestrials
+        are not - which is why Mercury's orbit is the one at risk."""
+        planets = [("Mercury", 1.66012e-7, 0.38710, 0.2056, math.radians(7.00)),
+                   ("Venus", 2.44784e-6, 0.72333, 0.0068, math.radians(3.39)),
+                   ("Earth", 3.00349e-6, 1.0, 0.0167, 0.0),
+                   ("Mars", 3.22715e-7, 1.52371, 0.0934, math.radians(1.85)),
+                   ("Jupiter", 9.54791e-4, 5.20289, 0.0484, math.radians(1.30)),
+                   ("Saturn", 2.85886e-4, 9.53668, 0.0539, math.radians(2.49)),
+                   ("Uranus", 4.36624e-5, 19.18916, 0.0473, math.radians(0.77)),
+                   ("Neptune", 5.15139e-5, 30.06992, 0.0086, math.radians(1.77))]
+        total, pairs = analysis.amd_stability(1.0, planets)
+        verdict = {(p["inner"], p["outer"]): p["stable"] for p in pairs}
+        self.assertFalse(verdict[("Mercury", "Venus")])
+        self.assertFalse(verdict[("Venus", "Earth")])
+        self.assertTrue(verdict[("Mars", "Jupiter")])
+        self.assertTrue(verdict[("Jupiter", "Saturn")])
+        self.assertTrue(verdict[("Saturn", "Uranus")])
+        self.assertTrue(verdict[("Uranus", "Neptune")])
+        self.assertGreater(total, 0.0)
+
+    def test_hill_separations(self):
+        # Jupiter and Saturn sit about 8 mutual Hill radii apart
+        self.assertAlmostEqual(
+            analysis.hill_separation(1.0, 9.5479e-4, 5.2029, 2.8588e-4, 9.5367),
+            7.9, delta=0.6)
+        # a pair inside 2*sqrt(3) is Hill unstable
+        self.assertLess(analysis.hill_separation(1.0, 2e-3, 1.0, 2e-3, 1.15), 3.47)
+
+    # -- period searches -----------------------------------------------
+    def test_periodogram_recovers_an_injected_planet(self):
+        import random as _random
+        i = run("""
+        system "HJ" {
+          body Star { mass 1 Msun; radius 1 Rsun }
+          body b { mass 1 Mjup; orbit Star { period 4.23 day; i 90 deg } }
+        }
+        observer { toward (0, 0, 1) }
+        simulate 150 day step 400 s sample 1 hour
+        observe radial velocity of Star
+        """)
+        times, rv, _body = i.obs["rv"]
+        rng = _random.Random(5)
+        idx = sorted(rng.sample(range(len(times)), 150))
+        t = [times[k] for k in idx]
+        v = [rv[k] * units.AU_M / units.YR_S + rng.gauss(0, 20.0) for k in idx]
+        best, power, fap, _p, _c = analysis.best_period(
+            t, v, min_period=0.5 / 365.25, max_period=40 / 365.25)
+        self.assertAlmostEqual(best * 365.25, 4.23, delta=0.02)
+        self.assertGreater(power, 0.5)
+        self.assertLess(fap, 1e-6)
+        self.assertLessEqual(power, 1.0)
+
+    # -- clusters ------------------------------------------------------
+    def test_a_plummer_sphere_is_in_virial_equilibrium(self):
+        masses = [1.0] * 400
+        pos, vel = stellar.plummer_sphere(masses, 1.0, seed=17)
+        q = analysis.virial_ratio(pos, vel, masses)
+        self.assertAlmostEqual(q, 1.0, delta=0.25)
+        lag = analysis.lagrangian_radii(pos, masses)
+        self.assertAlmostEqual(lag[0.5], 1.305, delta=0.25)   # Plummer half-mass
+        self.assertLess(lag[0.1], lag[0.5])
+        self.assertLess(lag[0.5], lag[0.9])
+
+    def test_cluster_report(self):
+        i = run("""
+        population C { count 60; imf kroupa between 0.3 Msun and 10 Msun; seed 9
+                       profile plummer radius 1 pc }
+        system "Cl" { from population C }
+        simulate 0.2 Myr step 500 yr softening 200 AU sample 0.05 Myr
+        report cluster
+        """)
+        text = "\n".join(i.lines)
+        self.assertIn("virial ratio", text)
+        self.assertIn("mass segregation", text)
+        self.assertIn("half-mass", text)
+
+
+class TestRealData(unittest.TestCase):
+    """Everything that comes from a published catalogue rather than from noise."""
+
+    # -- the sky ------------------------------------------------------
+    @staticmethod
+    def _unit(lon, lat):
+        a, b = math.radians(lon), math.radians(lat)
+        return (math.cos(b) * math.cos(a), math.cos(b) * math.sin(a), math.sin(b))
+
+    @staticmethod
+    def _sep(u, v):
+        return math.degrees(math.acos(max(-1.0, min(1.0, sum(a * b for a, b in zip(u, v))))))
+
+    def test_star_catalogue_matches_the_published_positions(self):
+        """Angles between stars are frame-independent, so they check both the
+        catalogue and the equatorial -> ecliptic rotation at once."""
+        from ibscript.data import sky
+        self.assertGreater(len(sky.STARS), 8000)
+        stored = {n: self._unit(lon, lat) for n, lon, lat, _m in sky.NAMED}
+
+        # published J2000 right ascension / declination, in degrees
+        equatorial = {
+            "Sirius": (101.28715, -16.71611), "Vega": (279.23473, 38.78369),
+            "Betelgeuse": (88.79294, 7.40706), "Rigel": (78.63446, -8.20164),
+            "Polaris": (37.95456, 89.26411), "Arcturus": (213.91530, 19.18241),
+            "Altair": (297.69582, 8.86832), "Spica": (201.29825, -11.16132),
+        }
+        names = sorted(equatorial)
+        for i, a in enumerate(names):
+            self.assertIn(a, stored, a + " missing from the catalogue")
+            for b in names[i + 1:]:
+                want = self._sep(self._unit(*equatorial[a]), self._unit(*equatorial[b]))
+                got = self._sep(stored[a], stored[b])
+                self.assertAlmostEqual(got, want, delta=0.02,
+                                       msg="%s to %s separation" % (a, b))
+
+    def test_star_magnitudes(self):
+        from ibscript.data import sky
+        mags = {n: m for n, _lon, _lat, m in sky.NAMED}
+        for name, mag in (("Sirius", -1.46), ("Vega", 0.03), ("Betelgeuse", 0.50),
+                          ("Rigel", 0.12), ("Polaris", 2.02), ("Arcturus", -0.04)):
+            self.assertAlmostEqual(mags[name], mag, delta=0.03, msg=name)
+
+    def test_the_ecliptic_rotation_used_the_right_obliquity(self):
+        """Polaris sits 0.74 deg from the celestial pole, which is itself exactly
+        one obliquity away from the ecliptic pole."""
+        from ibscript.data import sky
+        polaris = {n: (lon, lat) for n, lon, lat, _m in sky.NAMED}["Polaris"]
+        pole_latitude = 90.0 - 23.4392911
+        self.assertAlmostEqual(polaris[1], pole_latitude, delta=0.75)
+        self.assertGreater(polaris[1], pole_latitude - 0.75)
+
+    def test_galactic_pole(self):
+        from ibscript.data import sky
+        lon, lat = sky.GALACTIC_POLE
+        self.assertAlmostEqual(lon, 180.023, delta=0.01)
+        self.assertAlmostEqual(lat, 29.811, delta=0.01)
+
+    def test_constellation_figures(self):
+        from ibscript.data import sky
+        ids = {name for name, _ in sky.FIGURES}
+        self.assertGreaterEqual(len(sky.FIGURES), 88)
+        for expect in ("Ori", "UMa", "Cru", "Sco"):
+            self.assertIn(expect, ids)
+        verts = sum(len(seg) for _n, segs in sky.FIGURES for seg in segs)
+        self.assertGreater(verts, 500)
+
+    def test_sky_payload_is_quantised_sanely(self):
+        from ibscript.render3d import sky_payload
+        p = sky_payload(mag_limit=5.0)
+        self.assertEqual(len(p["stars"]) % 4, 0)
+        self.assertLess(p["n"], 2000)
+        mags = [p["stars"][i * 4 + 2] / 20.0 - 2.0 for i in range(p["n"])]
+        self.assertLessEqual(max(mags), 5.001)
+
+    # -- IAU rotation -------------------------------------------------
+    def test_iau_rotation_frames(self):
+        # (body, rotation period in hours, tilt of the pole to the ecliptic pole)
+        expect = {"earth": (23.9345, 23.44), "mars": (24.6230, 25.19),
+                  "jupiter": (9.9250, 3.13), "saturn": (10.656, 26.73),
+                  "uranus": (-17.240, 97.77), "venus": (-5832.4, 177.36),
+                  "mercury": (1407.5, 7.0), "neptune": (16.110, 28.32)}
+        for name, (hours, _tilt) in expect.items():
+            pole, node, period, w0 = catalog.rotation_frame(name)
+            self.assertAlmostEqual(period * 365.25 * 24, hours, delta=abs(hours) * 0.001,
+                                   msg=name + " rotation period")
+            self.assertAlmostEqual(math.sqrt(sum(c * c for c in pole)), 1.0, places=9)
+            self.assertAlmostEqual(math.sqrt(sum(c * c for c in node)), 1.0, places=9)
+            self.assertAlmostEqual(sum(a * b for a, b in zip(pole, node)), 0.0, places=9)
+
+    def test_earth_pole_points_at_the_celestial_pole(self):
+        pole, _node, _p, _w = catalog.rotation_frame("earth")
+        # Earth's rotation axis is the celestial pole, so its angle from the
+        # ecliptic pole is exactly the obliquity
+        self.assertAlmostEqual(math.degrees(math.acos(pole[2])), 23.4392911, places=4)
+
+    def test_uranus_lies_on_its_side(self):
+        pole, _node, period, _w = catalog.rotation_frame("uranus")
+        self.assertGreater(math.degrees(math.acos(abs(pole[2]))), 75.0)
+        self.assertLess(period, 0.0)                  # retrograde
+
+    def test_presets_adopt_the_iau_frame(self):
+        i = run('system "S" { body Sun { preset sun } body Earth { preset earth } }')
+        earth = i.system.by_name("Earth")
+        self.assertIsNotNone(earth.xaxis)
+        self.assertAlmostEqual(earth.rotation * 365.25 * 24, 23.9345, places=3)
+        self.assertAlmostEqual(math.degrees(math.acos(earth.pole[2])), 23.439, places=2)
+
+    def test_an_explicit_tilt_overrides_the_catalogue(self):
+        i = run("""
+        system "S" {
+          body Sun { preset sun }
+          body Earth { preset earth; tilt 0 deg; rotation 12 hour }
+        }
+        """)
+        earth = i.system.by_name("Earth")
+        self.assertIsNone(earth.xaxis)
+        self.assertAlmostEqual(earth.pole[2], 1.0, places=9)
+        self.assertAlmostEqual(earth.rotation * 365.25 * 24, 12.0, places=6)
+
+    # -- surface maps -------------------------------------------------
+    def test_texture_manifest(self):
+        from ibscript import render3d
+        man = render3d.texture_manifest()
+        for name in ("earth", "mars", "jupiter", "saturn", "sun", "moon",
+                     "mercury", "venus", "uranus", "neptune", "saturn_rings"):
+            self.assertIn(name, man)
+            entry = man[name]
+            path = os.path.join(render3d.TEXTURE_DIR, entry["file"])
+            self.assertTrue(os.path.exists(path), name)
+            self.assertEqual(os.path.getsize(path), entry["bytes"])
+            self.assertTrue(entry["credit"] and entry["licence"] and entry["source"])
+        for name in ("earth", "mars"):
+            self.assertEqual((man[name]["w"], man[name]["h"]), (1024, 512))
+
+    def test_textures_are_embedded_with_credit(self):
+        with tempfile.TemporaryDirectory() as d:
+            run("""
+            system "S" {
+              body Sun { preset sun }
+              body Earth { preset earth }
+              body Saturn { preset saturn }
+            }
+            simulate 1 yr step 2 day sample 8 day
+            view orbits into "s.html"
+            """, out_dir=d)
+            with open(os.path.join(d, "s.html"), encoding="utf-8") as fh:
+                html = fh.read()
+            import json as _json
+            import re as _re
+            data = _json.loads(_re.search(r"const D = (\{.*?\});", html, re.S).group(1))
+            self.assertEqual(data["texNames"], ["sun", "earth", "saturn"])
+            self.assertEqual(data["texLayer"], [0, 1, 2])
+            for uri in data["textures"]:
+                self.assertTrue(uri.startswith("data:image/jpeg;base64,"))
+            self.assertTrue(data["ringTexture"].startswith("data:image/png;base64,"))
+            self.assertTrue(any("NASA" in c for c in data["credits"]))
+            self.assertTrue(any("CC BY 4.0" in c for c in data["credits"]))
+            self.assertIn("maps: ", html)
+            self.assertNotIn("http://", html)
+
+    def test_map_can_be_chosen_or_switched_off(self):
+        with tempfile.TemporaryDirectory() as d:
+            run("""
+            system "S" {
+              body Sun { preset sun; map none }
+              body Rock { mass 1 Mearth; radius 1 Rearth; map "mars"
+                          orbit Sun { a 1 AU } }
+            }
+            simulate 1 yr step 2 day sample 8 day
+            view orbits into "s.html"
+            """, out_dir=d)
+            with open(os.path.join(d, "s.html"), encoding="utf-8") as fh:
+                html = fh.read()
+            import json as _json
+            import re as _re
+            data = _json.loads(_re.search(r"const D = (\{.*?\});", html, re.S).group(1))
+            self.assertEqual(data["texNames"], ["mars"])
+            self.assertEqual(data["texLayer"], [-1, 0])
+
+    def test_unknown_map_is_a_helpful_error(self):
+        with self.assertRaises(IBScriptError) as ctx:
+            run('system "S" { body A { mass 1 Msun; map "tatooine" } }')
+        self.assertIn("tatooine", str(ctx.exception))
+        self.assertIn("jupiter", ctx.exception.render())
+
+    # -- JPL Horizons -------------------------------------------------
+    SAMPLE = """
+*******************************************************************************
+$$SOE
+2461295.500000000 = A.D. 2026-Sep-12 00:00:00.0000 TDB
+ X = 9.877587791584876E-01 Y =-1.938950845882477E-01 Z = 7.149664043768403E-06
+ VX= 3.035435318057156E-03 VY= 1.682496565474034E-02 VZ=-4.418561780400221E-07
+$$EOE
+*******************************************************************************
+"""
+
+    def test_horizons_parser(self):
+        from ibscript import horizons
+        pos, vel, label, jd = horizons.parse_vectors(self.SAMPLE)
+        self.assertAlmostEqual(pos[0], 0.9877587791584876, places=12)
+        self.assertAlmostEqual(jd, 2461295.5, places=6)
+        self.assertIn("2026-Sep-12", label)
+        # AU/day in, AU/yr out
+        self.assertAlmostEqual(vel[1], 1.682496565474034e-02 * 365.25, places=10)
+        speed = math.sqrt(sum(v * v for v in vel))
+        self.assertAlmostEqual(speed * units.AU_M / units.YR_S / 1000.0, 29.6, delta=0.4)
+
+    def test_horizons_rejects_a_bad_reply(self):
+        from ibscript import horizons
+        with self.assertRaises(IBScriptError):
+            horizons.parse_vectors("service unavailable")
+
+    def test_horizons_ids(self):
+        from ibscript import horizons
+        self.assertEqual(horizons.id_for("Earth"), "399")
+        self.assertEqual(horizons.id_for("jupiter"), "599")
+        self.assertIsNone(horizons.id_for("tatooine"))
+
+    def _horizons_available(self):
+        from ibscript import horizons
+        try:
+            horizons.fetch("399", "2026-09-12")
+            return True
+        except IBScriptError:
+            return False
+
+    def test_real_ephemeris_reproduces_the_real_orbits(self):
+        if not self._horizons_available():
+            self.skipTest("JPL Horizons not reachable and nothing cached")
+        i = run("""
+        system "Real" {
+          ephemeris horizons at "2026-09-12"
+          body Sun     { preset sun }
+          body Mercury { preset mercury }
+          body Earth   { preset earth }
+          body Jupiter { preset jupiter }
+        }
+        simulate 1 yr step 1 day using yoshida sample 4 day
+        """)
+        self.assertEqual(i.system.ephemeris[0], "horizons")
+        self.assertAlmostEqual(i.system.epoch_jd, 2461295.5, places=3)
+        traj = i.run
+        # elements recovered from the real state vectors must match the real ones
+        for name, a, e, inc in (("Mercury", 0.38710, 0.2056, 7.004),
+                                ("Earth", 1.00000, 0.0167, 0.0),
+                                ("Jupiter", 5.2029, 0.0484, 1.304)):
+            el = kepler.state_to_elements(
+                units.G * (1.0 + traj.masses[traj.body_index(name)]),
+                tuple(traj.pos[0][traj.body_index(name)][k] -
+                      traj.pos[0][traj.body_index("Sun")][k] for k in range(3)),
+                tuple(traj.vel[0][traj.body_index(name)][k] -
+                      traj.vel[0][traj.body_index("Sun")][k] for k in range(3)))
+            self.assertAlmostEqual(el["a"], a, delta=0.003, msg=name + " a")
+            self.assertAlmostEqual(el["e"], e, delta=0.004, msg=name + " e")
+            self.assertAlmostEqual(math.degrees(el["i"]), inc, delta=0.05,
+                                   msg=name + " i")
+        # the Sun is displaced from the origin by the giant planets
+        sun = i.system.by_name("Sun")
+        self.assertGreater(math.sqrt(sum(c * c for c in sun.position)), 1e-4)
+
+    def test_missing_ephemeris_falls_back_instead_of_failing(self):
+        i = run("""
+        system "S" {
+          ephemeris horizons at "1066-10-14"
+          body Sun { preset sun }
+          body Earth { preset earth }
+        }
+        """, )
+        # whatever happened, a usable system came out of it
+        self.assertEqual(len(i.system.bodies), 2)
+        earth = i.system.by_name("Earth")
+        self.assertGreater(math.sqrt(sum(c * c for c in earth.position)), 0.9)
+
+
+class TestRenderer(unittest.TestCase):
+    """The WebGL scene: data plumbing, and - if a browser is available - that it
+    really compiles its shaders and draws something."""
+
+    SRC = """
+    system "Sol" {
+      body Sun     { preset sun }
+      body Earth   { preset earth }
+      body Saturn  { preset saturn }
+    }
+    simulate 2 yr step 1 day sample 4 day
+    view orbits into "scene.html" trail 300
+    """
+
+    def _write(self, d, src=None):
+        run(src or self.SRC, out_dir=d)
+        with open(os.path.join(d, "scene.html"), encoding="utf-8") as fh:
+            return fh.read()
+
+    @staticmethod
+    def _payload(html):
+        import json
+        import re
+        return json.loads(re.search(r"const D = (\{.*?\});", html, re.S).group(1))
+
+    def test_appearance_is_inferred_from_the_physics(self):
+        i = run("""
+        system "S" {
+          body A { mass 1 Msun }
+          body B { mass 1 Mjup;   at (5 AU,0,0); velocity circular around A }
+          body C { mass 1 Mearth; at (1 AU,0,0); velocity circular around A }
+          body D { mass 0.01 Mearth; at (2 AU,0,0); velocity circular around A }
+          body E { mass 1 Mearth; appearance ice; at (9 AU,0,0); velocity circular around A }
+        }
+        """)
+        looks = {b.name: b.appearance() for b in i.system.bodies}
+        self.assertEqual(looks, {"A": "star", "B": "gas", "C": "rocky",
+                                 "D": "moon", "E": "ice"})
+
+    def test_catalog_supplies_real_appearance(self):
+        i = run('system "S" { body Sun { preset sun } body Saturn { preset saturn } }')
+        sat = i.system.by_name("Saturn")
+        self.assertEqual(sat.appearance(), "gas")
+        self.assertEqual(sat.rings, (1.24, 2.27))
+        self.assertAlmostEqual(math.degrees(sat.tilt), 26.73, places=2)
+        self.assertAlmostEqual(sat.rotation * 365.25, 0.44401, places=4)
+        self.assertGreater(i.system.by_name("Sun").luminosity, 0)
+
+    def test_scene_payload(self):
+        with tempfile.TemporaryDirectory() as d:
+            html = self._write(d)
+            self.assertTrue(html.startswith("<!doctype html>"))
+            self.assertNotIn("__DATA__", html)
+            self.assertNotIn("<script src", html)      # nothing external
+            self.assertNotIn("http://", html)
+            self.assertIn("webgl2", html)
+            d = self._payload(html)
+            self.assertEqual(d["names"], ["Sun", "Earth", "Saturn"])
+            self.assertEqual(d["kinds"], [0, 1, 2])           # star, rocky, gas
+            self.assertEqual(d["rings"][2], [1.24, 2.27])
+            self.assertEqual(d["surf1"], ["#fff4d6", "#4e7a3a", "#e6ca92"])
+            self.assertEqual(d["lums"][0], 1.0)
+            self.assertAlmostEqual(d["atmos"][1], 0.026)
+            self.assertEqual(d["focus"], 2)                   # the biggest globe
+            self.assertEqual(len(d["frames"][0]), 3)
+            for tag in ("BG_FS", "BODY_FS", "GLARE_FS", "TRAIL_FS"):
+                self.assertIn(tag, html)
+
+    def test_custom_appearance_reaches_the_scene(self):
+        with tempfile.TemporaryDirectory() as d:
+            html = self._write(d, """
+            system "S" {
+              body Star { mass 1 Msun; radius 1 Rsun }
+              body Bob  { mass 1 Mjup; radius 1 Rjup; appearance ice
+                          surface "#112233"; surface2 "#445566"; rings 3.1
+                          rotation 10 hour; tilt 40 deg
+                          orbit Star { a 3 AU } }
+            }
+            simulate 1 yr step 1 day sample 4 day
+            view orbits into "scene.html"
+            """)
+            d = self._payload(html)
+            self.assertEqual(d["kinds"], [0, 3])              # star, ice
+            self.assertEqual(d["surf1"][1], "#112233")
+            self.assertEqual(d["surf2"][1], "#445566")
+            self.assertEqual(d["rings"][1], [1.25, 3.1])
+            self.assertAlmostEqual(d["spins"][1] * 365.25 * 24, 10.0, places=4)
+
+    # -- the real thing, when a browser is around ----------------------
+    @staticmethod
+    def _chrome():
+        import glob as _glob
+        import shutil
+        for name in ("chromium", "chromium-browser", "google-chrome",
+                     "google-chrome-stable"):
+            found = shutil.which(name)
+            if found:
+                return found
+        for pat in (os.path.expanduser("~/.cache/ms-playwright/chromium-*/chrome-linux*/chrome"),
+                    "/usr/lib/chromium/chromium"):
+            hits = sorted(_glob.glob(pat))
+            if hits:
+                return hits[-1]
+        return None
+
+    def test_it_actually_renders(self):
+        chrome = self._chrome()
+        if not chrome:
+            self.skipTest("no chromium available to render with")
+        import subprocess
+        with tempfile.TemporaryDirectory() as d:
+            self._write(d)
+            shot = os.path.join(d, "shot.png")
+            cmd = [chrome, "--headless", "--disable-gpu", "--enable-unsafe-swiftshader",
+                   "--no-sandbox", "--virtual-time-budget=6000", "--hide-scrollbars",
+                   "--window-size=640,420", "--screenshot=" + shot,
+                   "--dump-dom", "file://" + os.path.join(d, "scene.html") + "#play=0&frame=40"]
+            try:
+                dom = subprocess.run(cmd, capture_output=True, timeout=180).stdout.decode(
+                    "utf-8", "replace")
+            except Exception as exc:
+                self.skipTest("could not run chromium: %s" % exc)
+            # the page only sets this title once every shader has compiled and linked
+            self.assertIn("ready</title>", dom,
+                          "shaders did not compile or link:\n" + dom[-2500:])
+            self.assertTrue(os.path.exists(shot), "no screenshot was produced")
+            self.assertGreater(os.path.getsize(shot), 8000, "the frame looks empty")
+
+
+class TestObservations(unittest.TestCase):
+    SRC = """
+    system "HJ" {
+      body Star   { mass 1 Msun; radius 1 Rsun }
+      body Planet { mass 1 Mjup; radius 1 Rjup; orbit Star { period 4 day; i 90 deg } }
+    }
+    observer { toward (0, 0, 1) }
+    simulate 8 day step 30 s sample 2 min
+    observe transits
+    observe light curve
+    observe radial velocity of Star
+    """
+
+    def test_transit_depth_and_count(self):
+        i = run(self.SRC)
+        events = i.obs["transits"]
+        self.assertEqual(len(events), 2)
+        expected = (units.lookup_unit("Rjup")[0] / units.lookup_unit("Rsun")[0]) ** 2
+        self.assertAlmostEqual(events[0]["depth"], expected, delta=0.1 * expected)
+        self.assertLess(events[0]["impact_parameter"], 0.05)
+
+    def test_rv_semi_amplitude_matches_theory(self):
+        i = run(self.SRC)
+        times, rv, body = i.obs["rv"]
+        k_sim = (max(rv) - min(rv)) / 2
+        a = (units.G * (1.0 + units.lookup_unit("Mjup")[0]) *
+             (4 / 365.25 / (2 * math.pi)) ** 2) ** (1 / 3)
+        k_theory = observe.rv_semi_amplitude(1.0, units.lookup_unit("Mjup")[0], a)
+        self.assertAlmostEqual(k_sim, k_theory, delta=0.03 * k_theory)
+
+    def test_face_on_orbit_has_no_transits(self):
+        i = run(self.SRC.replace("i 90 deg", "i 0 deg"))
+        self.assertEqual(len(i.obs["transits"]), 0)
+
+    def test_retrograde_motion_of_mars(self):
+        i = run("""
+        system "S" { body Sun { preset sun } body Earth { preset earth } body Mars { preset mars } }
+        simulate 3 yr step 0.5 day sample 1 day
+        observe sky track of Mars from Earth
+        """)
+        times, lon, lat, dist, target, origin = i.obs["sky"]
+        steps = [((lon[k + 1] - lon[k] + math.pi) % (2 * math.pi)) - math.pi
+                 for k in range(len(lon) - 1)]
+        back = sum(1 for s in steps if s < 0)
+        self.assertGreater(back, 50)       # Mars really does loop backwards
+        self.assertLess(back, 120)
+
+
+class TestStellar(unittest.TestCase):
+    def test_solar_values(self):
+        self.assertAlmostEqual(stellar.ms_luminosity(1.0), 1.0, places=6)
+        self.assertAlmostEqual(stellar.ms_teff(1.0), 5772.0, places=3)
+        self.assertAlmostEqual(stellar.ms_lifetime(1.0) / 1e9, 10.0, delta=0.1)
+
+    def test_massive_stars_die_young(self):
+        self.assertLess(stellar.ms_lifetime(20.0), stellar.ms_lifetime(2.0))
+        self.assertGreater(stellar.ms_lifetime(20.0), 3e6)
+
+    def test_imf_mean_mass(self):
+        ms = stellar.sample_imf("kroupa", 20000, 0.08, 100.0, seed=7)
+        self.assertAlmostEqual(sum(ms) / len(ms), 0.6, delta=0.1)
+        self.assertTrue(all(0.08 <= m <= 100.0 for m in ms))
+
+    def test_plummer_half_mass_radius(self):
+        masses = [1.0] * 500
+        pos, vel = stellar.plummer_sphere(masses, 1.0, seed=11)
+        self.assertAlmostEqual(stellar.half_mass_radius(pos, masses), 1.305, delta=0.25)
+        px = sum(v[0] for v in vel)
+        self.assertAlmostEqual(px, 0.0, places=9)
+
+    def test_turnoff_mass(self):
+        # the Pleiades are ~120 Myr old and turn off around 5 Msun
+        self.assertAlmostEqual(stellar.turnoff_mass(120e6), 5.0, delta=1.0)
+        self.assertAlmostEqual(stellar.turnoff_mass(10e9), 1.0, delta=0.15)
+        self.assertGreater(stellar.turnoff_mass(1e6), stellar.turnoff_mass(1e9))
+
+    def test_remnants(self):
+        self.assertEqual(stellar.remnant(1.0)[0], "white dwarf")
+        self.assertEqual(stellar.remnant(12.0)[0], "neutron star")
+        self.assertEqual(stellar.remnant(40.0)[0], "black hole")
+
+
+class TestLanguage(unittest.TestCase):
+    def test_barycentric_frame_zeroes_momentum(self):
+        i = run("""
+        system "B" {
+          body A { mass 1 Msun; at (0,0,0); velocity (1 AU/yr, 0, 0) }
+          body B { mass 1 Msun; at (1 AU, 0, 0); velocity (0, 3 AU/yr, 0) }
+        }
+        """)
+        p = [sum(b.mass * b.velocity[k] for b in i.system.bodies) for k in range(3)]
+        for c in p:
+            self.assertAlmostEqual(c, 0.0, places=12)
+
+    def test_frame_origin_keeps_positions(self):
+        i = run("""
+        system "B" {
+          frame origin
+          body A { mass 1 Msun; at (0,0,0) }
+          body B { mass 1 Msun; at (1 AU, 0, 0) }
+        }
+        """)
+        self.assertEqual(i.system.by_name("A").position, (0.0, 0.0, 0.0))
+
+    def test_period_and_semimajor_are_interchangeable(self):
+        i = run("""
+        system "B" {
+          body S { mass 1 Msun }
+          body P { mass 1e-12 Msun; orbit S { period 8 yr } }
+        }
+        """)
+        r = i.system.by_name("P").position
+        self.assertAlmostEqual(math.sqrt(sum(c * c for c in r)), 4.0, delta=1e-3)
+
+    def test_circular_velocity_shorthand(self):
+        i = run("""
+        system "B" {
+          body S { mass 1 Msun }
+          body P { mass 1e-12 Msun; at (1 AU, 0, 0); velocity circular around S }
+        }
+        """)
+        v = i.system.by_name("P").velocity
+        self.assertAlmostEqual(math.sqrt(sum(c * c for c in v)), 2 * math.pi, delta=1e-4)
+
+    def test_units_block_changes_csv_units(self):
+        with tempfile.TemporaryDirectory() as d:
+            run("""
+            system "B" {
+              units { length: km }
+              body S { mass 1 Msun }
+              body P { mass 1e-12 Msun; at (1 AU, 0, 0); velocity circular around S }
+            }
+            simulate 1 yr step 1 day
+            record P.position every 30 day into "p.csv"
+            """, out_dir=d)
+            with open(os.path.join(d, "p.csv")) as fh:
+                lines = fh.readlines()
+            self.assertIn("P.x[km]", lines[0])
+            self.assertAlmostEqual(float(lines[1].split(",")[1]) / 1.495978707e8, 1.0, places=4)
+
+    def test_missing_parent_is_a_helpful_error(self):
+        with self.assertRaises(IBScriptError) as ctx:
+            run('system "B" { body P { mass 1 Msun; orbit Nowhere { a 1 AU } } }')
+        self.assertIn("Nowhere", str(ctx.exception))
+        self.assertIn("declare the central body", ctx.exception.render())
+
+    def test_plot_without_simulate_explains_itself(self):
+        with self.assertRaises(IBScriptError) as ctx:
+            run('system "B" { body S { mass 1 Msun } }\nplot orbits into "x.svg"')
+        self.assertIn("simulate", ctx.exception.render())
+
+    def test_dimension_mismatch_is_caught(self):
+        with self.assertRaises(IBScriptError) as ctx:
+            run('system "B" { body S { mass 1 AU } }')
+        self.assertIn("mass", str(ctx.exception))
+
+    def test_presets(self):
+        i = run('system "S" { body Sun { preset sun } body Earth { preset earth } }')
+        earth = i.system.by_name("Earth")
+        self.assertAlmostEqual(math.sqrt(sum(c * c for c in earth.position)), 1.0, delta=0.02)
+
+    def test_expressions_and_functions(self):
+        i = run("""
+        let a = 2 AU
+        let b = sqrt(4 AU^2)
+        let ang = deg(rad(45))
+        let n = mag((3 AU, 4 AU, 0))
+        """)
+        self.assertAlmostEqual(i.env["b"].to("AU"), 2.0, places=9)
+        self.assertAlmostEqual(i.env["ang"].value, 45.0, places=9)
+        self.assertAlmostEqual(i.env["n"].to("AU"), 5.0, places=9)
+
+
+class TestDisplay(unittest.TestCase):
+    def test_composite_units_print_readably(self):
+        i = run('let a = 9.8 m/s^2\nlet w = 1 Msun*AU^2/yr^2\nprint a, w')
+        self.assertIn("AU/yr^2", i.lines[0])
+        self.assertIn("AU^2", i.lines[0])
+
+    def test_display_units_flow_into_csv_headers(self):
+        with tempfile.TemporaryDirectory() as d:
+            run("""
+            system "U" {
+              units { length: km, time: day, mass: Mearth }
+              body S { mass 1 Msun }
+              body P { mass 1e-9 Msun; orbit S { a 1 AU } }
+            }
+            simulate 30 day step 1 hour
+            record P.position, P.velocity every 1 day into "u.csv"
+            """, out_dir=d)
+            with open(os.path.join(d, "u.csv")) as fh:
+                head = fh.readline()
+            self.assertIn("time[day]", head)
+            self.assertIn("P.x[km]", head)
+            self.assertIn("P.vx[km/day]", head)
+
+    def test_across_selects_the_star(self):
+        i = run("""
+        system "A" {
+          body Star { mass 1 Msun; radius 1 Rsun }
+          body B    { mass 1 Mjup; radius 1 Rjup; orbit Star { period 3 day; i 90 deg } }
+        }
+        simulate 4 day step 60 s sample 5 min
+        observe transits of B across Star
+        """)
+        self.assertEqual(len(i.obs["transits"]), 2)
+        self.assertEqual(i.obs["transits"][0]["star"], "Star")
+
+
+class TestCLI(unittest.TestCase):
+    def test_check_and_run(self):
+        from ibscript import cli
+        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        path = os.path.join(here, "examples", "07_retrograde_mars.ibs")
+        self.assertEqual(cli.main(["check", path]), 0)
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(cli.main(["run", path, "-o", d, "-q"]), 0)
+            self.assertTrue(os.path.exists(os.path.join(d, "out", "mars_sky.csv")))
+
+    def test_bad_script_exits_nonzero(self):
+        from ibscript import cli
+        with tempfile.NamedTemporaryFile("w", suffix=".ibs", delete=False) as fh:
+            fh.write("simulate 3 parsecs\n")
+            name = fh.name
+        try:
+            self.assertEqual(cli.main(["run", name, "-q"]), 1)
+        finally:
+            os.unlink(name)
+
+
+class TestOutputs(unittest.TestCase):
+    def test_end_to_end_writes_files(self):
+        with tempfile.TemporaryDirectory() as d:
+            i = run("""
+            system "S" {
+              body Sun   { preset sun }
+              body Earth { preset earth }
+              body Mars  { preset mars }
+            }
+            simulate 2 yr step 1 day sample 2 day
+            record all positions every 10 day into "traj.csv"
+            record energy every 10 day into "energy.csv"
+            plot orbits into "orbits.svg"
+            plot energy into "energy.svg"
+            plot separation of Earth, Mars into "sep.svg"
+            animate orbits into "movie.svg" frames 100
+            """, out_dir=d)
+            for name in ("traj.csv", "energy.csv", "orbits.svg", "energy.svg",
+                         "sep.svg", "movie.svg"):
+                self.assertTrue(os.path.exists(os.path.join(d, name)), name)
+            self.assertEqual(len(i.outputs), 6)
+            with open(os.path.join(d, "traj.csv")) as fh:
+                head = fh.readline().strip().split(",")
+            self.assertEqual(len(head), 10)      # time + 3 bodies x 3 components
+
+    def test_svg_is_well_formed(self):
+        import xml.dom.minidom as minidom
+        with tempfile.TemporaryDirectory() as d:
+            run("""
+            population C { count 60; imf salpeter between 0.2 Msun and 20 Msun; seed 3
+                           profile plummer radius 1 pc; age 50 Myr }
+            plot hr diagram of C into "hr.svg"
+            plot mass function of C into "imf.svg"
+            plot cluster of C into "xy.svg"
+            """, out_dir=d)
+            for name in ("hr.svg", "imf.svg", "xy.svg"):
+                minidom.parse(os.path.join(d, name))
+
+    def test_population_to_nbody(self):
+        i = run("""
+        population C { count 30; imf kroupa between 0.3 Msun and 5 Msun; seed 5
+                       profile plummer radius 0.5 pc }
+        system "C-body" { from population C }
+        simulate 0.2 Myr step 200 yr softening 500 AU
+        """)
+        self.assertEqual(len(i.system.bodies), 30)
+        self.assertLess(i.run.energy_drift(), 1e-3)
+
+
+class TestPlanetModels(unittest.TestCase):
+    """Planets built from their layers: the solver against the Solar System."""
+
+    def test_solar_system_radii(self):
+        from ibscript.physics import planet as PL
+        for name, tol in (("earth", 0.015), ("venus", 0.02), ("mars", 0.015),
+                          ("mercury", 0.015), ("moon", 0.015), ("jupiter", 0.03),
+                          ("saturn", 0.03), ("uranus", 0.03), ("neptune", 0.03)):
+            pm = PL.build_preset(name)
+            ref = PL.PLANET_PRESETS[name]["radius"]
+            self.assertLess(abs(pm.radius / ref - 1), tol, name)
+
+    def test_earth_interior_and_shape(self):
+        from ibscript.physics import planet as PL
+        pm = PL.build_preset("earth")
+        core = pm.layers[0]
+        self.assertAlmostEqual(core.r_outer / 1e3, 3480, delta=80)        # CMB
+        self.assertAlmostEqual(core.p_top / 1e9, 136, delta=10)
+        self.assertAlmostEqual(pm.central_pressure / 1e9, 364, delta=25)
+        self.assertAlmostEqual(pm.inertia, 0.3307, delta=0.006)
+        self.assertAlmostEqual(pm.j2, 1.0826e-3, delta=0.06e-3)
+        self.assertAlmostEqual(pm.k2, 0.299, delta=0.03)
+        self.assertAlmostEqual(1 / pm.flattening, 298.3, delta=12)
+
+    def test_earth_atmosphere_and_environment(self):
+        from ibscript.physics import planet as PL
+        pm = PL.build_preset("earth")
+        a = pm.atmosphere
+        self.assertAlmostEqual(a["mu"], 28.97, delta=0.1)
+        self.assertAlmostEqual(a["t_surface"], 288, delta=3)
+        self.assertAlmostEqual(a["scale_height"] / 1e3, 8.4, delta=0.4)
+        self.assertAlmostEqual(a["mass"], 5.1e18, delta=0.2e18)
+        kept = {g for g, _v, _r, k in a["escape"] if k}
+        self.assertIn("N2", kept)
+        self.assertNotIn("H", kept)
+        self.assertAlmostEqual(pm.magnetopause, 10, delta=1.5)
+        self.assertIn("conservative", pm.hz)
+
+    def test_giants_moment_and_fluid_love_number(self):
+        from ibscript.physics import planet as PL
+        jup = PL.build_preset("jupiter")
+        self.assertAlmostEqual(jup.inertia, 0.254, delta=0.01)
+        self.assertEqual(jup.rigidity, 0.0)             # fluid all the way out
+        self.assertGreater(jup.k2, 0.4)
+
+    def test_puffy_envelope_converges(self):
+        from ibscript.physics import planet as PL
+        m = 2 * PL.M_EARTH
+        rs = [PL.radius_of(m, [("core", "alloy", 0.1), ("mantle", "silicate", 0.9 - f),
+                               ("envelope", "hhe", f)], 1e5) for f in (0.01, 0.05, 0.2)]
+        self.assertTrue(rs[0] < rs[1] < rs[2])
+
+    def test_language_planet_declaration(self):
+        i = run("""
+        planet Terra {
+          mass 1 Mearth
+          rotation 23.93 hour
+          insolation 1
+          interior { core alloy 32.5 percent; mantle silicate rest; rigidity 78 GPa }
+          atmosphere { pressure 1 bar; N2 78 percent; O2 21 percent; Ar 1 percent
+                       greenhouse 0.83; lapse 6.5 K/km; clouds 60 percent }
+          surface { albedo 0.3; ocean 70 percent; magnetic field 0.3 gauss }
+        }
+        let r = radius_of("Terra")
+        let g = gravity_of("Terra")
+        report planet Terra
+        """)
+        self.assertAlmostEqual(i.env["r"].to("km"), 6316, delta=40)
+        self.assertAlmostEqual(i.env["g"].to("m/s^2"), 9.99, delta=0.1)
+        pm = i.planets["terra"].model
+        self.assertAlmostEqual(pm.atmosphere["lapse"], 0.0065, places=6)
+        self.assertAlmostEqual(pm.field, 3e-5, delta=1e-7)
+        self.assertAlmostEqual(pm.ocean, 0.7)
+        self.assertTrue(any("moment C/MR^2" in ln for ln in i.lines))
+
+    def test_fit_core_to_radius(self):
+        i = run("""
+        planet Dense { mass 1 Mearth; radius 0.95 Rearth
+          interior { core alloy fit; mantle silicate rest } }
+        planet Light { mass 1 Mearth; radius 1.03 Rearth
+          interior { core alloy fit; mantle silicate rest } }
+        """)
+        dense = i.planets["dense"].model.fitted["core"]
+        light = i.planets["light"].model.fitted["core"]
+        self.assertGreater(dense, light)
+        self.assertAlmostEqual(i.planets["dense"].model.radius / 6.371e6, 0.95, delta=0.003)
+
+    def test_impossible_radius_is_explained(self):
+        with self.assertRaises(IBScriptError) as cm:
+            run("""planet X { mass 1 Mearth; radius 3 Rearth
+                   interior { core alloy fit; mantle silicate rest } }""")
+        self.assertIn("less dense", cm.exception.message)
+
+    def test_bad_layer_totals(self):
+        with self.assertRaises(IBScriptError):
+            run("planet X { mass 1 Mearth\n interior { core iron 70 percent; "
+                "mantle silicate 60 percent } }")
+        with self.assertRaises(IBScriptError):
+            run("planet X { mass 1 Mearth\n interior { core unobtainium 50 percent; "
+                "mantle silicate rest } }")
+        with self.assertRaises(IBScriptError):
+            run("planet X { mass 1 Mearth\n atmosphere { N2 100 percent } }")
+
+    def test_model_feeds_the_nbody_bodies(self):
+        i = run("""
+        planet Aqua { mass 1.5 Mearth; rotation 20 hour
+          interior { core alloy 25 percent; mantle silicate rest }
+          atmosphere { pressure 1 bar; N2 80 percent; O2 20 percent; greenhouse 0.8 } }
+        system "S" {
+          body Star { mass 1 Msun; luminosity 1 Lsun; temperature 5772 K }
+          body Aqua { model Aqua; orbit Star { a 2 AU } }
+          body Inner { mass 0.5 Mearth; rotation 30 hour; orbit Star { a 0.5 AU }
+                       interior { core iron 40 percent; mantle silicate rest } }
+        }
+        simulate 0.1 yr step 0.001 yr
+        """)
+        aqua = i.system.by_name("Aqua")
+        pm = i.planets["aqua"].model
+        self.assertAlmostEqual(aqua.radius * units.AU_M, pm.radius, delta=1.0)
+        self.assertAlmostEqual(aqua.j2, pm.j2)
+        self.assertAlmostEqual(aqua.k2, pm.k2)
+        # starlight comes from the system: 1/4 of Earth's at 2 AU
+        self.assertAlmostEqual(pm.insolation / 1361.0, 0.25, delta=0.01)
+        inner = i.planets["inner"].model
+        self.assertAlmostEqual(inner.insolation / 1361.0, 4.0, delta=0.1)
+        self.assertGreater(inner.t_eq, pm.t_eq)
+
+    def test_preset_by_name_and_render_data(self):
+        i = run('planet Mars { tilt 25 deg }\nplanet Venus { }')
+        mars = i.planets["mars"]
+        self.assertEqual(mars.source, "preset mars")
+        self.assertAlmostEqual(mars.model.radius / 1e3, 3390, delta=40)
+        from ibscript.interpreter import Body
+        b = Body("Venus")
+        i.apply_world(b, i.planets["venus"])
+        w = i.world_render(b)
+        self.assertEqual(len(w), 8)
+        self.assertGreater(w[7], 700)                    # hot surface for the glow
+
+    def test_planet_plots(self):
+        with tempfile.TemporaryDirectory() as d:
+            run("""
+            planet Terra { preset earth }
+            plot interior of Terra into "i.svg"
+            plot structure of Terra into "s.svg"
+            plot atmosphere of Terra into "a.svg"
+            plot mass radius of Terra into "m.svg"
+            view planet Terra into "v.html"
+            """, out_dir=d)
+            for f in ("i.svg", "s.svg", "a.svg", "m.svg", "v.html"):
+                path = os.path.join(d, f)
+                self.assertTrue(os.path.getsize(path) > 1000, f)
+            with open(os.path.join(d, "v.html"), encoding="utf-8") as fh:
+                self.assertIn('"worlds"', fh.read())
+
+    def test_parse_errors_point_at_the_problem(self):
+        with self.assertRaises(ParseError):
+            ibscript.check_source("planet X { interior { core iron } }")
+
+
+class TestExamples(unittest.TestCase):
+    def test_all_examples_parse(self):
+        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        ex = os.path.join(here, "examples")
+        files = [f for f in sorted(os.listdir(ex)) if f.endswith(".ibs")]
+        self.assertGreaterEqual(len(files), 5)
+        for f in files:
+            with open(os.path.join(ex, f), encoding="utf-8") as fh:
+                ibscript.check_source(fh.read(), f)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

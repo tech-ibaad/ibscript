@@ -1,0 +1,31 @@
+# The first test of general relativity, done from scratch.
+#
+# Newtonian gravity leaves a two-body orbit's perihelion exactly where it is.
+# The first post-Newtonian correction advances it by
+#
+#     6 pi G M / (c^2 a (1 - e^2))  per orbit
+#
+# which for Mercury is 42.98 arcseconds per century - the number Einstein
+# computed in 1915. Run this and compare the two blocks below.
+
+system "Mercury, Newtonian" {
+  body Sun     { mass 1 Msun }
+  body Mercury { mass 1.66012e-7 Msun
+                 orbit Sun { a 0.38709893 AU; e 0.20563069; i 7.005 deg } }
+}
+simulate 300 yr step 2 day using whfast sample 0.5 yr
+record Mercury.elements every 0.5 yr into "out/mercury_newtonian.csv"
+report energy drift
+
+system "Mercury, with relativity" {
+  relativity                        # 1PN correction from the dominant mass
+  body Sun     { mass 1 Msun }
+  body Mercury { mass 1.66012e-7 Msun
+                 orbit Sun { a 0.38709893 AU; e 0.20563069; i 7.005 deg } }
+}
+simulate 300 yr step 2 day using whfast sample 0.5 yr
+report forces
+record Mercury.elements every 0.5 yr into "out/mercury_relativistic.csv"
+plot periapsis of Mercury into "out/mercury_precession.svg" \
+     title "Mercury's perihelion, with the 1PN correction"
+report energy drift

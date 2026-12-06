@@ -1,0 +1,123 @@
+{
+ "earth": {
+  "bytes": 69138,
+  "credit": "NASA",
+  "file": "earth.jpg",
+  "h": 512,
+  "kind": "equirect",
+  "licence": "public domain",
+  "note": "Blue Marble: Next Generation, NASA Earth Observatory",
+  "source": "https://eoimages.gsfc.nasa.gov/images/imagerecords/57000/57752/land_shallow_topo_2048.tif",
+  "w": 1024
+ },
+ "jupiter": {
+  "bytes": 67818,
+  "credit": "Solar System Scope (solarsystemscope.com)",
+  "file": "jupiter.jpg",
+  "h": 512,
+  "kind": "equirect",
+  "licence": "CC BY 4.0",
+  "note": "based on Cassini/Juno imagery",
+  "source": "https://www.solarsystemscope.com/textures/download/2k_jupiter.jpg",
+  "w": 1024
+ },
+ "mars": {
+  "bytes": 84864,
+  "credit": "Solar System Scope (solarsystemscope.com)",
+  "file": "mars.jpg",
+  "h": 512,
+  "kind": "equirect",
+  "licence": "CC BY 4.0",
+  "note": "based on Viking/MGS imagery",
+  "source": "https://www.solarsystemscope.com/textures/download/2k_mars.jpg",
+  "w": 1024
+ },
+ "mercury": {
+  "bytes": 107360,
+  "credit": "Solar System Scope (solarsystemscope.com)",
+  "file": "mercury.jpg",
+  "h": 512,
+  "kind": "equirect",
+  "licence": "CC BY 4.0",
+  "note": "based on MESSENGER imagery",
+  "source": "https://www.solarsystemscope.com/textures/download/2k_mercury.jpg",
+  "w": 1024
+ },
+ "moon": {
+  "bytes": 120851,
+  "credit": "NASA",
+  "file": "moon.jpg",
+  "h": 512,
+  "kind": "equirect",
+  "licence": "public domain",
+  "note": "LROC WAC colour mosaic, NASA/GSFC/Arizona State University",
+  "source": "https://svs.gsfc.nasa.gov/vis/a000000/a004700/a004720/lroc_color_poles_1k.jpg",
+  "w": 1024
+ },
+ "neptune": {
+  "bytes": 14591,
+  "credit": "Solar System Scope (solarsystemscope.com)",
+  "file": "neptune.jpg",
+  "h": 512,
+  "kind": "equirect",
+  "licence": "CC BY 4.0",
+  "note": "based on Voyager 2 imagery",
+  "source": "https://www.solarsystemscope.com/textures/download/2k_neptune.jpg",
+  "w": 1024
+ },
+ "saturn": {
+  "bytes": 27571,
+  "credit": "Solar System Scope (solarsystemscope.com)",
+  "file": "saturn.jpg",
+  "h": 512,
+  "kind": "equirect",
+  "licence": "CC BY 4.0",
+  "note": "based on Cassini imagery",
+  "source": "https://www.solarsystemscope.com/textures/download/2k_saturn.jpg",
+  "w": 1024
+ },
+ "saturn_rings": {
+  "bytes": 1284,
+  "credit": "Solar System Scope (solarsystemscope.com)",
+  "file": "saturn_rings.png",
+  "h": 1,
+  "kind": "radial",
+  "licence": "CC BY 4.0",
+  "note": "ring optical profile, radial",
+  "source": "https://www.solarsystemscope.com/textures/download/2k_saturn_ring_alpha.png",
+  "w": 512
+ },
+ "sun": {
+  "bytes": 108866,
+  "credit": "Solar System Scope (solarsystemscope.com)",
+  "file": "sun.jpg",
+  "h": 512,
+  "kind": "equirect",
+  "licence": "CC BY 4.0",
+  "note": "photosphere granulation",
+  "source": "https://www.solarsystemscope.com/textures/download/2k_sun.jpg",
+  "w": 1024
+ },
+ "uranus": {
+  "bytes": 7711,
+  "credit": "Solar System Scope (solarsystemscope.com)",
+  "file": "uranus.jpg",
+  "h": 512,
+  "kind": "equirect",
+  "licence": "CC BY 4.0",
+  "note": "",
+  "source": "https://www.solarsystemscope.com/textures/download/2k_uranus.jpg",
+  "w": 1024
+ },
+ "venus": {
+  "bytes": 31493,
+  "credit": "Solar System Scope (solarsystemscope.com)",
+  "file": "venus.jpg",
+  "h": 512,
+  "kind": "equirect",
+  "licence": "CC BY 4.0",
+  "note": "cloud tops",
+  "source": "https://www.solarsystemscope.com/textures/download/2k_venus_atmosphere.jpg",
+  "w": 1024
+ }
+}

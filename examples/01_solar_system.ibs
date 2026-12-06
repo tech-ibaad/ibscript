@@ -1,0 +1,28 @@
+# The inner solar system from built-in J2000 elements.
+
+system "Inner Solar System" {
+  units { length: AU, time: yr, mass: Msun }
+
+  body Sun     { preset sun }
+  body Mercury { preset mercury }
+  body Venus   { preset venus }
+  body Earth   { preset earth }
+  body Mars    { preset mars }
+}
+
+simulate 12 yr step 0.5 day using yoshida sample 2 day
+
+report summary
+report elements of Mercury, Venus, Earth, Mars
+report energy drift
+
+record Earth.position, Mars.position every 5 day into "out/inner_planets.csv"
+record Mercury.elements every 30 day into "out/mercury_elements.csv"
+
+plot orbits into "out/inner_orbits.svg" title "Inner solar system, 12 years"
+plot energy into "out/inner_energy.svg"
+animate orbits into "out/inner_orbits_animated.svg" frames 300
+
+# ...and the same run in three dimensions
+plot orbits into "out/inner_orbits_3d.svg" projection 3d elevation 30 deg zoom 1.1
+view orbits into "out/inner_solar_system.html" trail 500

@@ -1,0 +1,52 @@
+# How much does the integrator matter? Same eccentric orbit, same step size -
+# and then two integrators that choose their own step instead.
+#
+# Watch the difference between the symplectic schemes (euler, leapfrog,
+# yoshida, pefrl, whfast), whose energy error oscillates inside a fixed
+# envelope forever, and the others (rk4, and the adaptive bs and dp54), whose
+# error ratchets steadily upward. For a long orbital integration that
+# distinction matters far more than the order of the method.
+
+system "Eccentric test" {
+  body Star   { mass 1 Msun }
+  body Comet  { mass 1e-12 Msun; orbit Star { a 1 AU; e 0.7 } }
+}
+
+simulate 200 yr step 2 day using euler
+report energy drift
+plot energy into "out/int_euler.svg" title "symplectic Euler, dt = 2 day"
+plot orbits into "out/int_euler_orbit.svg" title "symplectic Euler"
+
+simulate 200 yr step 2 day using leapfrog
+report energy drift
+plot energy into "out/int_leapfrog.svg" title "leapfrog, dt = 2 day"
+
+simulate 200 yr step 2 day using rk4
+report energy drift
+plot energy into "out/int_rk4.svg" title "RK4, dt = 2 day"
+
+simulate 200 yr step 2 day using yoshida
+report energy drift
+plot energy into "out/int_yoshida.svg" title "Yoshida 4th order, dt = 2 day"
+plot orbits into "out/int_yoshida_orbit.svg" title "Yoshida 4th order"
+
+simulate 200 yr step 2 day using pefrl
+report energy drift
+plot energy into "out/int_pefrl.svg" title "PEFRL 4th order, dt = 2 day"
+
+# Wisdom-Holman: the two-body motion is solved exactly and only the small
+# interaction terms are stepped, so the step can be far longer.
+simulate 200 yr step 2 day using whfast
+report energy drift
+plot energy into "out/int_whfast.svg" title "Wisdom-Holman, dt = 2 day"
+
+# Adaptive: name an accuracy instead of a step, and let the integrator work
+# out how short a step it needs near perihelion.
+simulate 200 yr using bs tolerance 1e-12
+report energy drift
+report forces
+plot energy into "out/int_bs.svg" title "Bulirsch-Stoer, tolerance 1e-12"
+
+simulate 200 yr using dp54 tolerance 1e-10
+report energy drift
+plot energy into "out/int_dp54.svg" title "Dormand-Prince 5(4), tolerance 1e-10"

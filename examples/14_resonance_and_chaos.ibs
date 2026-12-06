@@ -1,0 +1,54 @@
+# Is a system regular or chaotic, and will it hold together?
+#
+# The Galilean moons are the textbook resonant chain: Io, Europa and Ganymede
+# are locked in a 1:2:4 Laplace resonance, which is why Io is volcanic. This
+# finds the commensurabilities from the integration itself, measures whether
+# the resonant angles librate or circulate, and then asks two separate
+# stability questions - the geometric one (Hill separations) and the secular
+# one (angular momentum deficit).
+
+system "Galilean moons" {
+  units { length: km, time: day, mass: Mjup }
+
+  # Take the equator as the reference plane. Drop the `tilt` line and the
+  # moons' inclinations will swing by twice Jupiter's 2.2 degree obliquity,
+  # because their orbits precess about Jupiter's equator, not the ecliptic.
+  body Jupiter  { mass 9.54791e-4 Msun; radius 71492 km; j2 1.4696e-2
+                  tilt 0 deg }
+  body Io       { mass 4.4918e-8 Msun; radius 1821 km
+                  orbit Jupiter { a 421700 km; e 0.0041; i 0.036 deg } }
+  body Europa   { mass 2.4139e-8 Msun; radius 1561 km
+                  orbit Jupiter { a 671034 km; e 0.0094; i 0.466 deg
+                                  anomaly 180 deg } }
+  body Ganymede { mass 7.4524e-8 Msun; radius 2631 km
+                  orbit Jupiter { a 1070412 km; e 0.0013; i 0.177 deg } }
+  body Callisto { mass 5.4108e-8 Msun; radius 2410 km
+                  orbit Jupiter { a 1882709 km; e 0.0074; i 0.192 deg } }
+}
+
+simulate 40 yr step 0.05 day using whfast sample 0.5 day
+
+report elements of Io, Europa, Ganymede, Callisto
+report resonances
+report stability
+report energy drift
+
+record Io.elements, Europa.elements every 1 day into "out/galilean_elements.csv"
+plot eccentricity of Io, Europa, Ganymede into "out/galilean_e.svg"
+plot semimajor of Io, Europa, Ganymede into "out/galilean_a.svg"
+view orbits into "out/galilean.html" trail 600
+
+# --- and the same questions asked of a system that does not survive ---
+system "Too close together" {
+  body Star { mass 1 Msun }
+  body b    { mass 2e-3 Msun; orbit Star { a 1.00 AU; e 0.05 } }
+  body c    { mass 2e-3 Msun; orbit Star { a 1.15 AU; e 0.05; anomaly 40 deg } }
+}
+
+# These two have close encounters, so the Wisdom-Holman mapping is the wrong
+# tool - an adaptive integrator shortens its step through each encounter.
+simulate 400 yr using bs tolerance 1e-11 sample 0.5 yr
+report stability
+report chaos over 400 yr step 1 day
+plot megno into "out/packed_megno.svg"
+plot eccentricity of b, c into "out/packed_e.svg"

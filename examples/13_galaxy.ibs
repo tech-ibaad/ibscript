@@ -1,0 +1,48 @@
+# Orbits in a galaxy, not around a star.
+#
+# `potential` puts a smooth mass distribution in the background, so bodies feel
+# a field rather than a list of point masses. The Milky Way model here is the
+# three-component one of Johnston, Spergel & Hernquist (1995): a Hernquist
+# bulge, a Miyamoto-Nagai disc and a logarithmic halo.
+
+system "Solar neighbourhood" {
+  units { length: pc, time: Myr, mass: Msun }
+  potential milkyway
+
+  # the Sun, on a slightly eccentric orbit, kicked 20 km/s out of the plane
+  body Sun { mass 1 Msun; at (8200 pc, 0, 0)
+             velocity (-11 km/s, 232 km/s, 20 km/s) }
+}
+
+simulate 2000 Myr step 0.2 Myr using leapfrog sample 2 Myr
+
+report summary
+report forces
+report energy drift
+
+plot rotation curve into "out/mw_rotation.svg" until 60000 pc
+plot orbits into "out/mw_orbit.svg" projection xz
+record Sun.position every 5 Myr into "out/mw_orbit.csv"
+
+# A globular cluster falling through the same galaxy, losing stars to the tide.
+population Globular {
+  count 120
+  imf kroupa between 0.2 Msun and 5 Msun
+  profile plummer radius 0.8 pc     # compact enough to hold itself together
+  seed 31415
+  at (15000 pc, 0, 2000 pc)          # out in the halo...
+  velocity (0, 120 km/s, 40 km/s)    # ...on an inclined, plunging orbit
+}
+
+system "Cluster in the halo" {
+  units { length: pc, time: Myr, mass: Msun }
+  potential milkyway
+  frame origin
+  from population Globular
+}
+
+simulate 400 Myr step 0.1 Myr using leapfrog softening 0.05 pc sample 5 Myr
+report cluster
+report energy drift
+plot orbits into "out/globular_orbit.svg" projection xz
+record all positions every 20 Myr into "out/globular.csv"

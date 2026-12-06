@@ -1,0 +1,268 @@
+# The physics, and how it is checked
+
+Every capability below is verified against an analytic result or a published
+number, by a test in `tests/test_ibscript.py`. Where IBScript approximates, it
+says so here and in the report that uses it.
+
+## Validation summary
+
+| what | IBScript | reference |
+|---|---|---|
+| Mercury's perihelion advance (1PN) | **42.99 ″/century** | 42.98 ″/century (Einstein 1915) |
+| ...with relativity off | 0.000 ″/century | exactly zero in Newtonian gravity |
+| Universal Kepler propagation, e = 0 → 4 | rel. error < 1e-13 | exact two-body solution |
+| Integrator convergence orders | 2.00, 3.99, 4.00, 4.75 | leapfrog 2, yoshida 4, PEFRL 4, RK4 4 |
+| Barnes–Hut at θ = 0 | 5e-16 force error | identical to direct summation |
+| Poynting–Robertson decay | da/dt within 12% | −2βGM/(ca), i.e. 400a²/β yr |
+| MEGNO, two-body orbit | 1.99 | 2 for a regular orbit |
+| MEGNO, Jupiter + Saturn | 2.02 | regular on this timescale |
+| MEGNO, pair at 3.4 Hill radii | 291, t_λ = 0.66 yr | chaotic below ~2√3 Hill radii |
+| AMD stability of the solar system | inner unstable, giants stable | Laskar & Petit (2017) |
+| Jupiter–Saturn separation | 7.9 mutual Hill radii | ≈ 8 |
+| Jupiter–Saturn commensurability | 5:2 found, circulating | the Great Inequality |
+| Milky Way v_circ at 8.2 kpc | 211 km/s, period 239 Myr | 220 ± 20 km/s, ~230 Myr |
+| Plummer sphere virial ratio | 1.0 ± 0.25 | 1 by construction |
+| Plummer half-mass radius | 1.30 a | 1.305 a analytically |
+| Lomb–Scargle on 150 noisy points | P = 4.230 d | injected 4.23 d |
+| Horizons round trip, 8 planets | a = 0.38709 … 30.008 AU | the published elements |
+| **Lunar recession under tides** | **3.87 cm/yr** | **3.830 cm/yr (lunar laser ranging)** |
+| Recession scaling with Q | exactly 1/Q | analytic |
+| Hot-Jupiter circularisation | 0.15 Gyr | 0.18 Gyr from (2/21)(Q/k₂)(m/M)(a/R)⁵/n |
+| Hybrid through a scattering | ΔE = 3e-7 | WHFast alone gives 2.7 |
+| TRAPPIST-1 from the archive | 3:2, 5:3, 8:5, 4:3 chain | the published resonances |
+| TRAPPIST-1 transit periods | 1.5111, 6.0976 d | 1.5108, 6.1010 d (archive) |
+| Parallel sweep vs serial | byte-identical | — |
+| **Planet radii from composition** | Earth −0.9%, Venus −1.1%, Mars 0.0%, Mercury −0.9%, Moon +0.4% | measured radii |
+| Giant radii at 1 bar | Jupiter −1.8%, Saturn −0.5%, Uranus +1.6%, Neptune +2.0% | measured radii |
+| Earth's core–mantle boundary | 3500 km, 139 GPa | 3480 km, 136 GPa (PREM) |
+| Earth's central pressure | 352 GPa | 364 GPa (PREM) |
+| Earth C/MR² | 0.3325 | 0.3307 |
+| Earth J2 from k2 and spin | 1.058 × 10⁻³ | 1.0826 × 10⁻³ |
+| Earth Love number k2 | 0.307 | 0.299 |
+| Moon, Mars, Jupiter C/MR² | 0.395, 0.357, 0.252 | 0.393, 0.3645, 0.254 |
+| Earth's atmosphere | 287 K, H = 8.2 km, 5.0 × 10¹⁸ kg | 288 K, 8.5 km, 5.15 × 10¹⁸ kg |
+| Earth's magnetopause | 9.6 R⊕ | ≈ 10 R⊕ |
+| TRAPPIST-1 e, core fitted to radius | 16% iron | ~20% (Agol et al. 2021) |
+| Kepler-11 f, envelope fitted | 2.4% H/He | a few percent (Lissauer et al. 2013) |
+
+## Integrators
+
+| name | order | symplectic | step | use it for |
+|---|---|---|---|---|
+| `euler` | 1 | yes | fixed | showing why the others exist |
+| `leapfrog` | 2 | yes | fixed | the cheap default |
+| `yoshida` | 4 | yes | fixed | long runs needing more accuracy |
+| `pefrl` | 4 | yes | fixed | the best fixed-step symplectic here |
+| `rk4` | 4 | no | fixed | short, smooth problems |
+| `whfast` | 2 | yes | fixed | **planetary systems**, million-year spans |
+| `hybrid` | 2 | yes | fixed | planetary systems **with close encounters** |
+| `bs` | adaptive | no | adaptive | **close encounters, high eccentricity** |
+| `dp54` | 5(4) | no | adaptive | general-purpose tolerance control |
+
+The same e = 0.7 orbit, 200 years, 2-day step (or the stated tolerance):
+
+```
+euler     3.0e-01      yoshida   3.6e-04      whfast    2.0e-13
+leapfrog  3.1e-02      pefrl     5.9e-05      bs        4.1e-11  (tol 1e-12)
+rk4       2.6e-02                             dp54      2.1e-08  (tol 1e-10)
+```
+
+The number that matters for a long integration is not the size of the error but
+its **shape**. A symplectic scheme's error oscillates inside a fixed envelope
+forever; `rk4`, `bs` and `dp54` ratchet upward. `report energy drift` prints the
+worst and the final error precisely so you can tell which you are looking at.
+
+**Wisdom–Holman** (`whfast`) splits the Hamiltonian into exact Kepler motion
+about the dominant mass, the small mutual interactions, and the central body's
+momentum coupling, using democratic heliocentric coordinates (Duncan, Levison &
+Lee 1998). Kepler motion is advanced with a universal-variable propagator, exact
+to machine precision for any eccentricity including hyperbolic. This is what
+makes million-year planetary integrations affordable — but it assumes
+well-separated orbits, and it will tell you plainly when a close encounter
+breaks that assumption. Use `bs` there instead.
+
+**Bulirsch–Stoer** (`bs`) is modified-midpoint plus Richardson extrapolation, so
+its order rises with the smoothness of the solution. Ask for a tolerance and it
+finds the step, shortening it automatically through perihelion and close
+encounters.
+
+## Forces
+
+| force | how to ask for it | notes |
+|---|---|---|
+| Newtonian point masses | always on | direct summation, or `tree` |
+| Softening | `softening 100 AU` | Plummer softening |
+| Oblateness | `j2 1.08e-3` on a body | zonal J2 with an arbitrary spin pole, reaction included |
+| Relativity | `relativity` in the system | 1PN from the dominant mass, with back-reaction |
+| Radiation + PR drag | `beta 0.05` on a body | Burns, Lamy & Soter (1979) |
+| External potential | `potential milkyway` | see below |
+| Equilibrium tides | `k2` + `q` on a body | Mignard/Hut constant-lag, with spin evolution |
+
+**Potentials**: `point`, `plummer`, `hernquist`, `nfw`, `disc`
+(Miyamoto–Nagai), `logarithmic`, `isothermal`, and `milkyway` — a Hernquist
+bulge plus a Miyamoto–Nagai disc plus a logarithmic halo with the parameters of
+Johnston, Spergel & Hernquist (1995). Declaring a potential moves the default
+frame to `origin`, because the field, not the bodies, now defines where the
+centre is.
+
+Velocity-dependent forces (relativity, radiation) make the symplectic
+integrators only approximately symplectic. `simulate` says so when it applies.
+
+## Tides
+
+`k2` plus `q` (or `tidal_lag`) raises a lagged equilibrium bulge:
+
+    F_c = -3 k2 G m_j² R⁵ / r⁷ · r̂                        the static bulge
+    F_d = -(3 k2 Δt G m_j² R⁵ / r¹⁰)
+          · [ 2 r (r·v) + r² ( r × Ω + v ) ]                the lag
+
+The reaction torque drives the spin, so angular momentum is conserved between
+spin and orbit. With a quality factor the lag is Δt = 1/(Q·f), where f is the
+tidal frequency 2|Ω − n| **floored at n**: the semidiurnal frequency vanishes at
+synchronous rotation and would otherwise send the lag to infinity, while the
+eccentricity tides still run at about n. For a fast rotator like the Earth the
+floor never binds.
+
+This is the equilibrium tide only — no dynamical tides, no inertial waves, no
+frequency-dependent Q.
+
+## Analysis
+
+**Chaos.** `report chaos` integrates the linearised (tangent) equations
+alongside the orbit and forms MEGNO (Cincotta & Simó 2000). A quasi-periodic
+orbit converges to 2; a chaotic one grows linearly, and the growth rate gives
+the Lyapunov time.
+
+**Resonances.** `report resonances` finds integer period commensurabilities
+from the integration itself, then tracks the resonant argument
+φ = pλ_out − qλ_in − (p−q)ϖ_in and reports whether it librates or circulates.
+Only *pairwise* arguments are tested: a three-body Laplace resonance like
+Io–Europa–Ganymede will show its pairwise 2:1 pairs, but the librating
+combination λ₁ − 3λ₂ + 2λ₃ is not among them. The report also refuses to call
+libration when the run is shorter than a few resonant periods.
+
+**Stability.** `report stability` gives two independent answers. The *Hill
+separation* is geometric: a pair needs about 2√3 ≈ 3.46 mutual Hill radii to be
+Hill stable and roughly 10 to survive indefinitely. The *AMD criterion* (Laskar
+& Petit 2017) is secular: below β = 1 no redistribution of the system's angular
+momentum deficit can bring the pair to crossing orbits. They answer different
+questions and can disagree — a tightly packed pair can be AMD stable and still
+go chaotic through resonance overlap, which is exactly what
+`examples/14_resonance_and_chaos.ibs` shows.
+
+**Periods.** `observe periodogram` runs a Lomb–Scargle search over unevenly
+sampled data with the standard [0, 1] normalisation, plus an analytic
+false-alarm probability. Treat the FAP as a sanity threshold, not a substitute
+for a bootstrap.
+
+**Transit timing.** `observe transit timing` fits T(n) = T₀ + nP by least
+squares and reports the residuals in minutes. Note that a system built with
+`from archive` uses the archive's *composite* parameters, compiled from
+different papers rather than fitted as one dynamical solution, so it starts a
+little off its true configuration and its timing variations come out larger
+than the published ones.
+
+**Clusters.** `report cluster` gives the virial ratio measured in the
+centre-of-mass frame (so a cluster orbiting inside a galaxy is judged on its own
+internal state), Lagrangian radii, mass segregation by shell, the unbound
+fraction, and the half-mass relaxation time.
+
+## Collisions
+
+`simulate ... collisions` sweeps every step for overlapping pairs, testing the
+closest approach *within* the step rather than sampling its endpoints, so a fast
+encounter cannot pass straight through another body between checks. A merger
+conserves mass and momentum exactly and sums volumes. It does not conserve
+energy: the relative kinetic energy is lost inelastically, and collapsing two
+bodies onto their centre of mass shifts the potential because gravity is not
+linear in position. `report energy drift` measures the integration error
+*between* mergers and reports the merger bookkeeping separately, so the two are
+never confused.
+
+## Scaling
+
+Direct summation is O(N²) and vectorised through NumPy in row blocks, so memory
+stays bounded (~67 MB) no matter how large N gets. Below 12 bodies plain Python
+is faster than NumPy and is used instead. `tree` switches to Barnes–Hut,
+O(N log N), with `theta` controlling the accuracy trade (θ = 0 is exact,
+θ = 0.5 costs about 0.4% force error). The tree walk is pure Python, so it only
+wins over the vectorised direct sum at large N; its real use is problems too big
+for an N² pair array.
+
+## Planet interiors and atmospheres
+
+`planet` declarations are solved by `ibscript/physics/planet.py`, in SI.
+
+**Structure.** Hydrostatic equilibrium and mass continuity,
+dP/dr = −G m ρ / r², dm/dr = 4π r² ρ, integrated outward with RK4 from a
+trial central pressure; the layer changes where the enclosed mass crosses its
+share, and the integration lands exactly on the surface pressure (zero for a
+rocky body, 1 bar for a giant). The central pressure is found by bisection in
+log P until the enclosed mass matches to 10⁻⁷. Step sizes are fixed for the
+whole bisection — letting them depend on the previous trial made the
+bisection chase a moving target in puffy envelopes.
+
+**Equations of state.** Iron, perovskite and water use the modified
+polytropes of Seager et al. (2007), ρ = ρ₀ + c Pⁿ. The upper mantle is
+olivine, a third-order Birch–Murnaghan fit (ρ₀ 3350, K₀ 130 GPa, K′ 4.3),
+switching to perovskite at 23.8 GPa — without that phase, Earth came out 4%
+small. `alloy` is iron 5% lighter, since real cores contain S, O and Si.
+Thermal expansion: ρ(P,T) = ρ_cold / (1 + α(T − 300 K)), with α falling with
+compression as α₀(ρ₀/ρ)^δ; the structure and the temperature profile are
+iterated three times. H/He is P = K ρ² with K calibrated on Jupiter and scaled
+in proportion to the 1-bar temperature, which brings the ice giants within
+2%.
+
+**Temperature.** An adiabat from the surface down, dT/dP = α T / (ρ c_p), with
+a step (default 1000 K) at each layer boundary for the thermal boundary layer,
+or the `potential temperature` of the mantle if given. A giant's 1-bar
+temperature is 1.35 (T_eq⁴ + T_int⁴)^¼ with T_int ≈ 100 K (M/M_J)^0.3,
+roughly the internal heat left after 4.5 Gyr.
+
+**Shape and response.** C/MR² is integrated from the profile. The fluid Love
+number comes from Radau's equation, dη/dr solved outward through the density
+profile; J2 = k2,fluid q / 3 with q = Ω²R³/GM, and the flattening
+f = 3/2 J2 + q/2. The tidal k2 is the fluid value reduced by the rigidity of
+the outermost layer, k2 = k2,fluid / (1 + 19μ/(2ρgR)); a fluid envelope has
+none. Q defaults to 12 for an ocean world (like the Earth, whose Q is set by
+its oceans), 100 for rock or ice and 3 × 10⁴ for giants.
+
+**Atmosphere.** A grey two-stream greenhouse, T_s⁴ = T_eq⁴ (1 + ¾τ), with
+T_eq from the insolation and albedo (full redistribution). The troposphere
+follows the dry adiabat g/c_p (or the `lapse` you give) up to the skin
+temperature T_eq 2^−¼, isothermal above; the pressure profile integrates
+hydrostatic balance with gravity falling off with height. Mean molecular
+weight and c_p come from the gas mixture. Jeans escape compares the escape
+speed with each gas's thermal speed at the exosphere (default five times the
+skin temperature); a ratio above 6 keeps a gas for billions of years. The
+transmission-spectrum feature is 2HR/R⋆² per scale height.
+
+**Environment.** Water's phase uses the Clausius–Clapeyron boiling point at
+the surface pressure. The ice line comes from an annual-mean latitude profile
+T(φ) = T + 40 K (⅓ − sin²φ). The magnetopause stand-off is the
+Chapman–Ferraro pressure balance, r/R = (2B²/(μ₀ p_wind))^⅙, with the wind
+pressure scaled with the insolation. Habitable-zone limits are Kopparapu et
+al. (2013).
+
+## What is approximate
+
+- Relativity is the 1PN term from the dominant mass, not the full
+  Einstein–Infeld–Hoffmann problem.
+- The IAU rotation model drops the small secular and periodic terms.
+- Stellar structure and evolution are analytic fits (see `docs/LANGUAGE.md`).
+- The logarithmic halo has no outer truncation, so escape speeds far from the
+  centre come out high.
+- Merger energy, as described above.
+- `hybrid` switches method rather than smoothly changing the Hamiltonian, so
+  each encounter costs a small energy jump; away from encounters the error
+  stays bounded as under plain WHFast.
+- Planet interiors are spherical, layered and adiabatic; the Love number uses
+  the rigidity of the outermost layer only, so a thin shell over a liquid core
+  (Mercury, k2 ≈ 0.5) or an ice shell over an ocean (Titan) comes out too
+  stiff — set `rigidity` by hand. Uranus and Neptune's C/MR² come out low
+  (0.17 vs 0.22), because real ice giants are not three clean layers. The
+  atmosphere is grey and cloud-free in its radiative transfer; `clouds` only
+  affects the rendering.
+- Tides are the equilibrium model with a single lag, and AMD stability ignores
+  resonances, which can protect a chain it calls unstable (TRAPPIST-1 is the
+  standard example).

@@ -1,0 +1,42 @@
+# A real exoplanet system, straight from the NASA Exoplanet Archive.
+#
+# `from archive` pulls the host star and every confirmed planet - masses,
+# radii, semi-major axes, eccentricities, inclinations, arguments of
+# periastron - and places them using their measured transit epochs, so the
+# configuration you integrate is the published one. It is cached, so this
+# touches the network once.
+#
+# TRAPPIST-1 is seven Earth-sized planets around an M8 dwarf, locked in the
+# longest resonant chain known. None of the resonances below are put in by
+# hand: they fall out of the integration.
+
+system "TRAPPIST-1" {
+  from archive "TRAPPIST-1"
+}
+
+observer { toward (0, 0, 1) }     # the system transits, so we are edge-on
+
+# The innermost planet orbits in 1.51 days, so the step has to be a small
+# fraction of that.
+simulate 8 yr step 0.0001 yr using whfast sample 0.0001 yr
+
+report summary
+report resonances
+report stability
+report energy drift
+
+# Transit timing: the planets pull on each other, so the transits do not come
+# on a perfectly regular clock. Measuring that wobble is how the masses in the
+# archive were obtained in the first place.
+observe transit timing into "out/trappist_ttv.csv"
+plot ttv into "out/trappist_ttv.svg" title "TRAPPIST-1 transit timing variations"
+
+record b.elements, e.elements every 0.05 yr into "out/trappist_elements.csv"
+plot eccentricity of b, c, d, e into "out/trappist_e.svg"
+view orbits into "out/trappist.html" trail 900
+
+print ""
+print "A caution: the archive's composite parameters are compiled from"
+print "different papers and are not a self-consistent dynamical solution, so"
+print "a system started from them sits a little off its true configuration."
+print "Expect the timing variations to be larger than the published ones."

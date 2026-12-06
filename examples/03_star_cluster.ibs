@@ -1,0 +1,30 @@
+
+
+population Pleiades {
+  count 250
+  imf kroupa between 0.15 Msun and 40 Msun
+  profile plummer radius 1.2 pc
+  age 120 Myr
+  seed 20260912
+}
+
+report population Pleiades
+
+plot hr diagram of Pleiades into "out/cluster_hr.svg"
+plot mass function of Pleiades into "out/cluster_imf.svg"
+plot cluster of Pleiades into "out/cluster_xy.svg"
+plot cluster of Pleiades into "out/cluster_3d.svg" projection 3d elevation 18 deg
+view cluster of Pleiades into "out/cluster_scene.html"
+
+# Now hand the same stars to the N-body integrator.
+system "Pleiades N-body" {
+  units { length: pc, time: Myr, mass: Msun }
+  from population Pleiades
+}
+
+simulate 1.5 Myr step 500 yr using leapfrog softening 2000 AU sample 20 kyr
+
+report energy drift
+plot orbits into "out/cluster_paths.svg" title "250 stars, 1.5 Myr"
+record energy every 50 kyr into "out/cluster_energy.csv"
+view orbits into "out/cluster_motion.html" trail 40 elevation 18 deg

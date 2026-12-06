@@ -1,0 +1,57 @@
+# Tides: the force that moves moons and circularises hot Jupiters.
+#
+# A body with a Love number `k2` and a dissipation quality `q` raises a lagged
+# tidal bulge on itself. The lag exchanges angular momentum between spin and
+# orbit: a primary spinning faster than its companion orbits pushes that
+# companion outward and slows its own rotation.
+#
+# The Earth-Moon system is the one case where the answer has been measured
+# directly - lunar laser ranging has tracked the Moon receding at
+# 3.830 cm/yr since 1969.
+
+system "Earth and Moon" {
+  body Terra  { mass 1 Mearth; radius 6371 km
+                k2 0.299                 # Earth's Love number
+                q 12                     # its quality factor at the lunar tide
+                inertia 0.3307           # I = 0.3307 M R^2
+                rotation 23.9345 hour    # a sidereal day
+                tilt 0 deg }             # equator as the reference plane
+  body Selene { mass 0.0123000371 Mearth
+                orbit Terra { a 384748 km; e 0.0549; i 5.145 deg } }
+}
+
+# The signal is a few centimetres a year against a 385000 km orbit, so the
+# integrator has to hold the semi-major axis to a part in 10^11.
+simulate 40 yr using bs tolerance 1e-13 sample 0.2 yr
+
+report forces
+report tides
+record Selene.elements every 0.5 yr into "out/lunar_recession.csv"
+plot semimajor of Selene into "out/lunar_recession.svg" \
+     title "The Moon receding under tidal torque"
+
+# --- the same physics, running the other way ------------------------------
+#
+# A hot Jupiter orbits faster than its star spins, so the torque drags it
+# inward and damps its eccentricity instead. Here the tide is raised on the
+# planet, which is the one that matters for circularisation.
+
+system "Hot Jupiter" {
+  body Star   { mass 1 Msun; radius 1 Rsun; rotation 25 day; tilt 0 deg }
+  body Planet { mass 1 Mjup; radius 1 Rjup
+                k2 0.38                  # Jupiter's Love number
+                q 3e4                    # gas giants dissipate weakly
+                inertia 0.25
+                rotation 4.1 day         # tidally locked, as they are
+                tilt 0 deg
+                orbit Star { a 0.05 AU; e 0.15 } }
+}
+
+simulate 40 yr using bs tolerance 1e-11 sample 0.5 yr
+report tides
+plot eccentricity of Planet into "out/hot_jupiter_e.svg" \
+     title "Tidal circularisation of a hot Jupiter"
+
+# The e-folding time should land near the analytic
+# (2/21)(Q/k2)(m_p/M)(a/R_p)^5 / n = 0.18 Gyr, which is why the hot Jupiters
+# we actually observe have almost circular orbits.

@@ -1,0 +1,202 @@
+"""AST node definitions for IBScript."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Dict, List, Optional, Tuple
+
+
+@dataclass
+class Node:
+    line: int = 0
+    col: int = 0
+
+
+# --- expressions -----------------------------------------------------------
+@dataclass
+class Literal(Node):
+    value: Any = None            # a units.Quantity
+
+
+@dataclass
+class VectorLit(Node):
+    parts: List[Any] = field(default_factory=list)
+
+
+@dataclass
+class Name(Node):
+    name: str = ""
+
+
+@dataclass
+class Unary(Node):
+    op: str = ""
+    operand: Any = None
+
+
+@dataclass
+class Binary(Node):
+    op: str = ""
+    left: Any = None
+    right: Any = None
+
+
+@dataclass
+class Call(Node):
+    func: str = ""
+    args: List[Any] = field(default_factory=list)
+
+
+@dataclass
+class Attribute(Node):
+    """`Earth.position` - a dotted path used by record/plot targets."""
+    path: List[str] = field(default_factory=list)
+
+
+# --- declarations ----------------------------------------------------------
+@dataclass
+class Prop(Node):
+    """One `keyword value...` line inside a block."""
+    key: str = ""
+    value: Any = None            # expression or None
+    extra: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class BodyDecl(Node):
+    name: str = ""
+    props: List[Prop] = field(default_factory=list)
+
+
+@dataclass
+class SystemDecl(Node):
+    name: str = ""
+    units: Dict[str, str] = field(default_factory=dict)
+    bodies: List[BodyDecl] = field(default_factory=list)
+    options: List[Prop] = field(default_factory=list)
+
+
+@dataclass
+class StarDecl(Node):
+    name: str = ""
+    props: List[Prop] = field(default_factory=list)
+
+
+@dataclass
+class PopulationDecl(Node):
+    name: str = ""
+    props: List[Prop] = field(default_factory=list)
+
+
+@dataclass
+class InUnits(Node):
+    """`expr in km/s` inside a print: show a value in a chosen unit."""
+    expr: Any = None
+    label: str = ""
+    factor: float = 1.0
+    dims: Any = None
+
+
+@dataclass
+class PlanetDecl(Node):
+    """A planet designed from the inside out."""
+    name: str = ""
+    props: List[Prop] = field(default_factory=list)
+    blocks: Dict[str, List[Prop]] = field(default_factory=dict)
+
+
+@dataclass
+class ObserverDecl(Node):
+    props: List[Prop] = field(default_factory=list)
+
+
+# --- statements ------------------------------------------------------------
+@dataclass
+class LetStmt(Node):
+    name: str = ""
+    value: Any = None
+
+
+@dataclass
+class SimulateStmt(Node):
+    system: Optional[str] = None
+    duration: Any = None
+    step: Any = None
+    integrator: str = "leapfrog"
+    sample: Any = None
+    softening: Any = None
+    options: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class RecordStmt(Node):
+    targets: List[Attribute] = field(default_factory=list)
+    every: Any = None
+    path: str = ""
+
+
+@dataclass
+class PlotStmt(Node):
+    kind: str = ""
+    subjects: List[str] = field(default_factory=list)
+    path: str = ""
+    options: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class AnimateStmt(Node):
+    kind: str = "orbits"
+    subjects: List[str] = field(default_factory=list)
+    path: str = ""
+    options: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class ViewStmt(Node):
+    kind: str = "orbits"
+    subjects: List[str] = field(default_factory=list)
+    path: str = ""
+    options: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class ReportStmt(Node):
+    kind: str = ""
+    subjects: List[str] = field(default_factory=list)
+    options: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class ObserveStmt(Node):
+    kind: str = ""
+    subjects: List[str] = field(default_factory=list)
+    around: Optional[str] = None
+    path: Optional[str] = None
+    options: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class ForStmt(Node):
+    name: str = ""
+    start: Any = None
+    stop: Any = None
+    step: Any = None
+    count: Any = None
+    values: List[Any] = field(default_factory=list)
+    body: List[Any] = field(default_factory=list)
+    parallel: Any = None
+
+
+@dataclass
+class CollectStmt(Node):
+    columns: List[Any] = field(default_factory=list)   # (label, expression)
+    path: str = ""
+
+
+@dataclass
+class PrintStmt(Node):
+    parts: List[Any] = field(default_factory=list)
+
+
+@dataclass
+class Program(Node):
+    statements: List[Any] = field(default_factory=list)

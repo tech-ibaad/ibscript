@@ -1,0 +1,541 @@
+"""Running a simulation: build the force model, drive an integrator, keep the
+trajectory, and handle collisions.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import time as _time
+
+from ..errors import IBScriptError, PhysicsError
+from ..units import G
+from . import integrators as _int
+from .forces import (ForceModel, NUMPY_MIN_BODIES, newtonian_potential)
+
+try:                                        # pragma: no cover
+    import numpy as _np
+except Exception:                           # pragma: no cover
+    _np = None
+
+INTEGRATOR_NAMES = tuple(sorted(k for k, v in _int.SCHEMES.items() if v))
+
+
+# --- conserved quantities -------------------------------------------------
+def kinetic_energy(vel, masses):
+    return sum(0.5 * m * (v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+               for m, v in zip(masses, vel))
+
+
+def potential_energy(pos, masses, soft2=0.0):
+    return newtonian_potential(pos, masses, soft2)
+
+
+def total_energy(pos, vel, masses, soft2=0.0, oblate=()):
+    from .forces import j2_potential
+    e = kinetic_energy(vel, masses) + newtonian_potential(pos, masses, soft2)
+    if oblate:
+        e += j2_potential(pos, masses, oblate)
+    return e
+
+
+def angular_momentum(pos, vel, masses):
+    lx = ly = lz = 0.0
+    for m, r, v in zip(masses, pos, vel):
+        lx += m * (r[1] * v[2] - r[2] * v[1])
+        ly += m * (r[2] * v[0] - r[0] * v[2])
+        lz += m * (r[0] * v[1] - r[1] * v[0])
+    return (lx, ly, lz)
+
+
+def linear_momentum(vel, masses):
+    px = py = pz = 0.0
+    for m, v in zip(masses, vel):
+        px += m * v[0]
+        py += m * v[1]
+        pz += m * v[2]
+    return (px, py, pz)
+
+
+# --- trajectory -----------------------------------------------------------
+class Trajectory:
+    """Sampled output of one `simulate` statement."""
+
+    def __init__(self, system, integrator, dt, duration, softening):
+        self.system = system
+        self.names = [b.name for b in system.bodies]
+        self.index = {n.lower(): i for i, n in enumerate(self.names)}
+        self.masses = [b.mass for b in system.bodies]
+        self.radii = [b.radius for b in system.bodies]
+        self.colors = [b.color for b in system.bodies]
+        self.integrator = integrator
+        self.dt = dt
+        self.duration = duration
+        self.softening = softening
+        self.times = []
+        self.pos = []
+        self.vel = []
+        self.energy = []
+        self.steps = 0
+        self.wall_seconds = 0.0
+        self.oblate = []
+        self.force = None
+        self.tolerance = None
+        self.rejected = 0
+        self.evaluations = 0
+        self.collisions = []
+        self.encounter_steps = 0
+        self.encounters = 0
+        self.closest_hill = float("inf")
+        self.checkpoints = 0
+        self.resumed_from = None
+        self.merger_energy_change = 0.0
+        self.megno = None
+        self.lyapunov = None
+        self.notes = []
+
+    def __len__(self):
+        return len(self.times)
+
+    @property
+    def sample_dt(self):
+        if len(self.times) > 1:
+            return self.times[1] - self.times[0]
+        return self.dt
+
+    @property
+    def adaptive(self):
+        return self.tolerance is not None
+
+    def body_index(self, name):
+        try:
+            return self.index[name.lower()]
+        except KeyError:
+            raise PhysicsError("no body named %r in this simulation (have: %s)"
+                               % (name, ", ".join(self.names))) from None
+
+    def positions_of(self, name):
+        k = self.body_index(name)
+        return [p[k] for p in self.pos]
+
+    def velocities_of(self, name):
+        k = self.body_index(name)
+        return [v[k] for v in self.vel]
+
+    def energy_drift(self):
+        """Worst relative energy error, measured between collisions.
+
+        Merging conserves mass and momentum exactly but not energy: the
+        relative kinetic energy is lost inelastically, while collapsing two
+        bodies onto their centre of mass shifts the potential, because gravity
+        is not linear in position.  Those steps are excluded here and reported
+        separately as `merger_energy_change`.
+        """
+        if not self.energy:
+            return 0.0
+        breaks = sorted({0} | {c["snapshot"] for c in self.collisions
+                               if c.get("snapshot") is not None}
+                        | {len(self.energy)})
+        worst = 0.0
+        for a, b in zip(breaks, breaks[1:]):
+            seg = self.energy[a:b]
+            if len(seg) < 2:
+                continue
+            e0 = seg[0]
+            scale = abs(e0) if e0 else 1.0
+            worst = max(worst, max(abs(e - e0) for e in seg) / scale)
+        return worst
+
+    def sample_indices(self, every):
+        if every is None or every <= 0 or len(self.times) < 2:
+            return list(range(len(self.times)))
+        out = []
+        nxt = self.times[0]
+        for i, t in enumerate(self.times):
+            if t >= nxt - 1e-12:
+                out.append(i)
+                nxt += every
+        if out and out[-1] != len(self.times) - 1:
+            out.append(len(self.times) - 1)
+        return out
+
+
+# --- the driver -----------------------------------------------------------
+def _check_distinct(bodies):
+    """Two bodies at the same point make gravity infinite; say so clearly."""
+    seen = {}
+    for b in bodies:
+        key = tuple(round(c, 15) for c in b.position)
+        if key in seen:
+            raise PhysicsError(
+                "%s and %s start at the same position %s"
+                % (seen[key], b.name, tuple(round(c, 6) for c in b.position)),
+                hint="give each body an `at` or an `orbit` block - a body that "
+                     "gets neither stays at the origin. Softening also avoids "
+                     "the singularity if you meant them to overlap.")
+        seen[key] = b.name
+
+
+def build_force(system, softening=0.0, relativity=False, potentials=(),
+                use_tree=False, theta=0.5):
+    bodies = system.bodies
+    masses = [b.mass for b in bodies]
+    frozen = [bool(getattr(b, "fixed", False)) for b in bodies]
+    oblate = []
+    for i, b in enumerate(bodies):
+        if getattr(b, "j2", None) and b.radius:
+            pole = getattr(b, "pole", None) or (0.0, 0.0, 1.0)
+            norm = math.sqrt(sum(c * c for c in pole)) or 1.0
+            oblate.append((i, b.j2, b.radius, tuple(c / norm for c in pole)))
+
+    gr_sources = []
+    if relativity:
+        if isinstance(relativity, (list, tuple)):
+            gr_sources = list(relativity)
+        else:
+            gr_sources = [max(range(len(masses)), key=lambda i: masses[i])]
+
+    betas, light = {}, []
+    for i, b in enumerate(bodies):
+        beta = getattr(b, "beta", 0.0)
+        if beta:
+            betas[i] = beta
+    if betas:
+        lum = [(getattr(b, "luminosity", None) or 0.0) for b in bodies]
+        if max(lum) > 0:
+            light = [max(range(len(lum)), key=lambda i: lum[i])]
+        else:
+            light = [max(range(len(masses)), key=lambda i: masses[i])]
+
+    tidal, spins = [], []
+    for i, b in enumerate(bodies):
+        k2 = getattr(b, "k2", 0.0)
+        if not k2 or not b.radius:
+            continue
+        lag = getattr(b, "tidal_lag", 0.0)
+        quality = getattr(b, "tidal_q", 0.0)
+        if not lag and not quality:
+            continue
+        alpha = getattr(b, "inertia_factor", 0.33)
+        tidal.append((i, k2, b.radius, lag, quality, alpha))
+        pole = getattr(b, "pole", None) or (0.0, 0.0, 1.0)
+        norm = math.sqrt(sum(c * c for c in pole)) or 1.0
+        period = getattr(b, "rotation", 0.0)
+        rate = (2.0 * math.pi / period) if period else 0.0
+        spins.append([rate * c / norm for c in pole])
+
+    tree = None
+    if use_tree:
+        from .tree import BarnesHut
+        tree = BarnesHut(theta=theta)
+
+    return ForceModel(masses, softening=softening, oblate=oblate,
+                      gr_sources=gr_sources, potentials=list(potentials),
+                      betas=betas, light_sources=light, frozen=frozen, tree=tree,
+                      tidal=tidal, spins=spins)
+
+
+def save_checkpoint(path, system, force, t, integrator, dt):
+    """Write enough state to resume exactly where a run left off."""
+    tmp = path + ".part"
+    data = {
+        "format": "ibscript-checkpoint-1",
+        "time": t, "integrator": integrator, "dt": dt,
+        "system": system.name,
+        "bodies": [{"name": b.name, "mass": b.mass, "radius": b.radius,
+                    "position": list(b.position), "velocity": list(b.velocity)}
+                   for b in system.bodies],
+        "spins": [list(s) for s in getattr(force, "spins", [])],
+    }
+    d = os.path.dirname(os.path.abspath(path))
+    if d and not os.path.isdir(d):
+        os.makedirs(d, exist_ok=True)
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh)
+    os.replace(tmp, path)            # atomic, so a kill mid-write cannot corrupt it
+    return path
+
+
+def load_checkpoint(path, system):
+    """Restore a saved state onto `system`; returns the time it was saved at."""
+    with open(path, encoding="utf-8") as fh:
+        data = json.load(fh)
+    if data.get("format") != "ibscript-checkpoint-1":
+        raise PhysicsError("%r is not an IBScript checkpoint" % path)
+    saved = data["bodies"]
+    if len(saved) != len(system.bodies):
+        raise PhysicsError(
+            "the checkpoint has %d bodies but this system has %d"
+            % (len(saved), len(system.bodies)),
+            hint="a checkpoint only resumes the system it was written from")
+    for body, row in zip(system.bodies, saved):
+        if body.name != row["name"]:
+            raise PhysicsError("the checkpoint expects %r where this system has %r"
+                               % (row["name"], body.name))
+        body.mass = row["mass"]
+        body.radius = row["radius"]
+        body.position = tuple(row["position"])
+        body.velocity = tuple(row["velocity"])
+    return data["time"], data.get("spins") or []
+
+
+def simulate(system, duration, dt=None, integrator="leapfrog", sample_dt=None,
+             softening=0.0, max_snapshots=4000, tolerance=None,
+             relativity=False, potentials=(), collisions=False,
+             collision_factor=1.0, use_tree=False, theta=0.5, megno=False,
+             progress=None, checkpoint=None, checkpoint_every=None, resume=False):
+    """Integrate `system` forward and return a :class:`Trajectory`."""
+    bodies = system.bodies
+    n = len(bodies)
+    if n == 0:
+        raise PhysicsError("cannot simulate a system with no bodies")
+    if duration <= 0:
+        raise PhysicsError("simulation duration must be positive")
+
+    key = integrator.lower()
+    factory = _int.SCHEMES.get(key)
+    if factory is None:
+        raise PhysicsError("unknown integrator %r" % integrator)
+    adaptive = key in _int.ADAPTIVE
+
+    if adaptive:
+        tolerance = tolerance or 1e-11
+        if dt is None:
+            dt = duration / 1000.0
+    else:
+        if dt is None:
+            raise PhysicsError("this integrator needs a `step`")
+        if dt <= 0:
+            raise PhysicsError("time step must be positive")
+        if dt > duration:
+            raise PhysicsError("time step (%g yr) is longer than the run (%g yr)"
+                               % (dt, duration))
+
+    if not softening:
+        _check_distinct(bodies)
+    start_t = 0.0
+    saved_spins = []
+    if resume and checkpoint and os.path.exists(checkpoint):
+        start_t, saved_spins = load_checkpoint(checkpoint, system)
+        if start_t >= duration - 1e-12 * max(duration, 1.0):
+            raise PhysicsError(
+                "the checkpoint is already at t = %g yr, past this run's %g yr"
+                % (start_t, duration),
+                hint="ask for a longer duration, or delete the checkpoint to "
+                     "start over")
+
+    force = build_force(system, softening, relativity, potentials, use_tree, theta)
+    if saved_spins and len(saved_spins) == len(force.spins):
+        force.spins = [list(v) for v in saved_spins]
+    stepper = factory(force, dt=dt, tolerance=tolerance)
+
+    traj = Trajectory(system, key, dt, duration, softening)
+    traj.oblate = force.oblate
+    traj.force = force
+    traj.tolerance = tolerance if adaptive else None
+    if getattr(stepper, "warning", None):
+        traj.notes.append(stepper.warning)
+    if force.velocity_dependent and stepper.symplectic:
+        traj.notes.append("velocity-dependent forces make %s only approximately "
+                          "symplectic" % key)
+
+    traj.resumed_from = start_t if start_t else None
+    pos = [list(b.position) for b in bodies]
+    vel = [list(b.velocity) for b in bodies]
+    stepper.begin(pos, vel, start_t)
+
+    if sample_dt and sample_dt > 0:
+        sample = sample_dt
+    elif adaptive:
+        sample = duration / min(max_snapshots, 2000)
+    else:
+        nsteps = max(1, int(round(duration / dt)))
+        sample = dt * max(1, nsteps // max_snapshots)
+
+    def snapshot():
+        p, v = stepper.state()
+        p = tuple(tuple(float(c) for c in row) for row in p)
+        v = tuple(tuple(float(c) for c in row) for row in v)
+        traj.times.append(stepper.t)
+        traj.pos.append(p)
+        traj.vel.append(v)
+        traj.energy.append(force.energy(p, v))
+
+    t0 = _time.time()
+    snapshot()
+    eps = 1e-12 * max(duration, 1.0)
+    next_sample = start_t + sample
+    dt_next = dt
+    steps = 0
+    next_checkpoint = (start_t + checkpoint_every) if (checkpoint and checkpoint_every) \
+        else None
+
+    def maybe_checkpoint():
+        nonlocal next_checkpoint
+        if next_checkpoint is None or stepper.t < next_checkpoint - eps:
+            return
+        p_, v_ = stepper.state()
+        for b, q, w in zip(system.bodies, p_, v_):
+            b.position, b.velocity = tuple(q), tuple(w)
+        save_checkpoint(checkpoint, system, force, stepper.t, key, dt)
+        traj.checkpoints += 1
+        next_checkpoint += checkpoint_every
+
+    if adaptive:
+        while stepper.t < duration - eps:
+            limit = min(duration, next_sample)
+            dt_try = min(dt_next, limit - stepper.t)
+            if dt_try <= 0:
+                break
+            used, dt_next = stepper.step(dt_try)
+            steps += 1
+            if force.tidal:
+                p_, v_ = stepper.state()
+                force.advance_spin(p_, v_, used)
+            if collisions:
+                _resolve(traj, stepper, force, collision_factor, used)
+            if stepper.t >= next_sample - eps:
+                snapshot()
+                next_sample += sample
+            maybe_checkpoint()
+            if progress and steps % 512 == 0:
+                progress(stepper.t / duration)
+    else:
+        nsteps = max(1, int(round((duration - start_t) / dt)))
+        dt = (duration - start_t) / nsteps
+        traj.dt = dt
+        every = max(1, int(round(sample / dt)))
+        for step in range(1, nsteps + 1):
+            stepper.step(dt)
+            steps += 1
+            if force.tidal:
+                p_, v_ = stepper.state()
+                force.advance_spin(p_, v_, dt)
+            if collisions:
+                _resolve(traj, stepper, force, collision_factor, dt)
+            if step % every == 0 or step == nsteps:
+                snapshot()
+            maybe_checkpoint()
+            if progress and step % 4096 == 0:
+                progress(step / nsteps)
+
+    traj.steps = steps
+    closest = getattr(stepper, "closest_hill", float("inf"))
+    if closest < 3.0:
+        traj.notes.append(
+            "two bodies came within %.2f mutual Hill radii, where the "
+            "Wisdom-Holman assumption of clean Kepler orbits breaks down - "
+            "the result above is not trustworthy. Use `using hybrid`."
+            % closest)
+    traj.closest_hill = closest
+    traj.encounter_steps = getattr(stepper, "encounter_steps", 0)
+    traj.encounters = getattr(stepper, "encounters", 0)
+    traj.rejected = stepper.rejected
+    traj.evaluations = force.evaluations
+    traj.wall_seconds = _time.time() - t0
+    if checkpoint:
+        p_, v_ = stepper.state()
+        for b, q, w in zip(system.bodies, p_, v_):
+            b.position, b.velocity = tuple(q), tuple(w)
+        save_checkpoint(checkpoint, system, force, stepper.t, key, dt)
+        traj.checkpoints += 1
+    return traj
+
+
+def _resolve(traj, stepper, force, factor, dt=0.0):
+    """Merge any bodies that have touched, conserving mass and momentum.
+
+    The test sweeps the whole step rather than sampling its endpoints, so a
+    fast encounter cannot pass clean through the other body between checks.
+    """
+    pos, vel = stepper.state()
+    radii = traj.radii
+    n = len(pos)
+    hit = None
+    for i in range(n):
+        ri = radii[i]
+        if not ri:
+            continue
+        for j in range(i + 1, n):
+            rj = radii[j]
+            if not rj:
+                continue
+            reach = factor * (ri + rj)
+            dx0 = pos[i][0] - pos[j][0]
+            dx1 = pos[i][1] - pos[j][1]
+            dx2 = pos[i][2] - pos[j][2]
+            d2 = dx0 * dx0 + dx1 * dx1 + dx2 * dx2
+            if d2 <= reach * reach:
+                hit = (i, j)
+                break
+            if dt > 0.0:
+                dv0 = vel[i][0] - vel[j][0]
+                dv1 = vel[i][1] - vel[j][1]
+                dv2 = vel[i][2] - vel[j][2]
+                v2 = dv0 * dv0 + dv1 * dv1 + dv2 * dv2
+                if v2 > 0.0:
+                    # closest approach of two points moving in straight lines,
+                    # looking both one step back and one step forward
+                    tau = -(dx0 * dv0 + dx1 * dv1 + dx2 * dv2) / v2
+                    if -dt < tau < dt:
+                        m2 = ((dx0 + dv0 * tau) ** 2 + (dx1 + dv1 * tau) ** 2
+                              + (dx2 + dv2 * tau) ** 2)
+                        if m2 <= reach * reach:
+                            hit = (i, j)
+                            break
+        if hit:
+            break
+    if hit is None:
+        return
+    i, j = hit
+    if traj.masses[j] > traj.masses[i]:
+        i, j = j, i
+    mi, mj = traj.masses[i], traj.masses[j]
+    m = mi + mj
+    newpos = [(mi * pos[i][k] + mj * pos[j][k]) / m for k in range(3)]
+    newvel = [(mi * vel[i][k] + mj * vel[j][k]) / m for k in range(3)]
+    before = force.energy(pos, vel)
+    traj.collisions.append({
+        "time": stepper.t, "kept": traj.names[i], "absorbed": traj.names[j],
+        "mass": m, "speed": math.sqrt(sum((vel[i][k] - vel[j][k]) ** 2
+                                          for k in range(3))),
+        "snapshot": len(traj.energy), "energy_change": 0.0,
+    })
+    body_i = traj.system.bodies[i]
+    body_i.mass = m
+    if radii[i] and radii[j]:
+        body_i.radius = (radii[i] ** 3 + radii[j] ** 3) ** (1.0 / 3.0)
+    body_i.position = tuple(newpos)
+    body_i.velocity = tuple(newvel)
+    del traj.system.bodies[j]
+
+    # rebuild everything around the shorter body list
+    for attr in ("names", "masses", "radii", "colors"):
+        lst = getattr(traj, attr)
+        if attr == "masses":
+            lst[i] = m
+        elif attr == "radii":
+            lst[i] = body_i.radius
+        del lst[j]
+    traj.index = {nm.lower(): k for k, nm in enumerate(traj.names)}
+    newp = [list(p) for k, p in enumerate(pos) if k != j]
+    newv = [list(v) for k, v in enumerate(vel) if k != j]
+    newp[i] = newpos
+    newv[i] = newvel
+    for k, b in enumerate(traj.system.bodies):
+        b.position = tuple(newp[k])
+        b.velocity = tuple(newv[k])
+    force.__init__(traj.masses, softening=force.softening, oblate=force.oblate,
+                   gr_sources=[s for s in force.gr_sources if s != j],
+                   potentials=force.potentials,
+                   betas={(k if k < j else k - 1): v
+                          for k, v in force.betas.items() if k != j},
+                   light_sources=[s if s < j else s - 1 for s in force.light_sources
+                                  if s != j],
+                   frozen=[f for k, f in enumerate(force.frozen) if k != j],
+                   tree=force.tree)
+    stepper.__init__(force, dt=stepper.dt, tolerance=stepper.tolerance)
+    stepper.begin(newp, newv, traj.times[-1])
+    lost = before - force.energy(newp, newv)
+    traj.collisions[-1]["energy_change"] = -lost
+    traj.merger_energy_change += -lost

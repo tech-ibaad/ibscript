@@ -96,9 +96,51 @@ class Trajectory:
         self.stopped_at = None       # set when an `until` condition ended the run
         self.requested_duration = duration
         self.energy_breaks = []      # snapshots where a burn changed the energy
+        # Every snapshot holds every body, so an index means the same body all
+        # the way through. `active` lists the bodies still being integrated,
+        # in the integrator's order; a body absorbed in a merger is in `gone`
+        # and from then on sits at the position of the body that took it in.
+        self.active = list(range(len(self.names)))
+        self.gone = {}               # index -> {"time", "snapshot", "into"}
+        # (first snapshot, masses) each time a merger changed them; a body
+        # that no longer exists has mass 0 there
+        self.mass_history = [(0, tuple(self.masses))]
 
     def __len__(self):
         return len(self.times)
+
+    def expand(self, rows):
+        """Integrator rows (active bodies only) -> one row per body."""
+        if len(rows) == len(self.names) and not self.gone:
+            return tuple(tuple(float(c) for c in r) for r in rows)
+        full = [None] * len(self.names)
+        for slot, k in enumerate(self.active):
+            full[k] = tuple(float(c) for c in rows[slot])
+        for k in range(len(full)):
+            j = k
+            while full[j] is None:
+                j = self.gone[j]["into"]
+            full[k] = full[j]
+        return tuple(full)
+
+    def alive_until(self, k):
+        """The first snapshot in which body k no longer exists (or the end)."""
+        g = self.gone.get(k)
+        return g["snapshot"] if g else len(self.times)
+
+    def masses_at(self, i):
+        """Every body's mass as it was at snapshot i."""
+        if i < 0:
+            i += len(self.times)
+        current = self.mass_history[0][1]
+        for start, masses in self.mass_history:
+            if start > i:
+                break
+            current = masses
+        return current
+
+    def active_rows(self, rows):
+        return [rows[k] for k in self.active]
 
     @property
     def sample_dt(self):
@@ -177,7 +219,8 @@ class LiveState:
     def _get(self):
         if self._state is None:          # only pay for it if the condition asks
             p, v = self._stepper.state()
-            self._state = ([p], [v])
+            self._raw = (p, v)
+            self._state = ([self._traj.expand(p)], [self._traj.expand(v)])
         return self._state
 
     @property
@@ -192,11 +235,13 @@ class LiveState:
         return getattr(self._traj, name)
 
     def current_energy(self):
-        return self._force.energy(self.pos[0], self.vel[0])
+        self._get()
+        return self._force.energy(*self._raw)
 
     def set_body(self, k, position=None, velocity=None):
         """Change one body's position or velocity mid-run (a burn from an `on`
-        block) and restart the integrator from there."""
+        block) and restart the integrator from there. k counts every body."""
+        k = self._traj.active.index(k)
         p, v = self._stepper.state()
         p = [list(row) for row in p]
         v = [list(row) for row in v]
@@ -220,6 +265,13 @@ def restart_stepper(stepper, force, pos, vel, t):
 
 
 # --- the driver -----------------------------------------------------------
+def _private_copy(system):
+    import copy
+    mine = copy.copy(system)
+    mine.bodies = [copy.copy(b) for b in system.bodies]
+    return mine
+
+
 def _check_distinct(bodies):
     """Two bodies at the same point make gravity infinite; say so clearly."""
     seen = {}
@@ -354,6 +406,7 @@ def simulate(system, duration, dt=None, integrator="leapfrog", sample_dt=None,
     `start_time` starts the clock somewhere other than zero, for continuing an
     earlier run; `duration` is then the time to stop at, not the length.
     """
+    system = _private_copy(system)    # mergers and checkpoints change it
     bodies = system.bodies
     n = len(bodies)
     if n == 0:
@@ -441,8 +494,6 @@ def simulate(system, duration, dt=None, integrator="leapfrog", sample_dt=None,
 
     def snapshot():
         p, v = stepper.state()
-        p = tuple(tuple(float(c) for c in row) for row in p)
-        v = tuple(tuple(float(c) for c in row) for row in v)
         energy = force.energy(p, v)
         if not math.isfinite(energy):
             raise PhysicsError(
@@ -451,8 +502,8 @@ def simulate(system, duration, dt=None, integrator="leapfrog", sample_dt=None,
                 hint="usually a close encounter the step cannot resolve; use a "
                      "smaller `step`, `softening`, or `using bs tolerance 1e-12`")
         traj.times.append(stepper.t)
-        traj.pos.append(p)
-        traj.vel.append(v)
+        traj.pos.append(traj.expand(p))
+        traj.vel.append(traj.expand(v))
         traj.energy.append(energy)
 
     try:
@@ -579,7 +630,7 @@ def _resolve(traj, stepper, force, factor, dt=0.0):
     fast encounter cannot pass clean through the other body between checks.
     """
     pos, vel = stepper.state()
-    radii = traj.radii
+    radii = [traj.radii[k] for k in traj.active]
     n = len(pos)
     hit = None
     for i in range(n):
@@ -617,16 +668,17 @@ def _resolve(traj, stepper, force, factor, dt=0.0):
             break
     if hit is None:
         return
-    i, j = hit
-    if traj.masses[j] > traj.masses[i]:
-        i, j = j, i
-    mi, mj = traj.masses[i], traj.masses[j]
+    i, j = hit                       # integrator slots
+    fi, fj = traj.active[i], traj.active[j]
+    if traj.masses[fj] > traj.masses[fi]:
+        i, j, fi, fj = j, i, fj, fi
+    mi, mj = traj.masses[fi], traj.masses[fj]
     m = mi + mj
     newpos = [(mi * pos[i][k] + mj * pos[j][k]) / m for k in range(3)]
     newvel = [(mi * vel[i][k] + mj * vel[j][k]) / m for k in range(3)]
     before = force.energy(pos, vel)
     traj.collisions.append({
-        "time": stepper.t, "kept": traj.names[i], "absorbed": traj.names[j],
+        "time": stepper.t, "kept": traj.names[fi], "absorbed": traj.names[fj],
         "mass": m, "speed": math.sqrt(sum((vel[i][k] - vel[j][k]) ** 2
                                           for k in range(3))),
         "snapshot": len(traj.energy), "energy_change": 0.0,
@@ -638,33 +690,41 @@ def _resolve(traj, stepper, force, factor, dt=0.0):
     body_i.position = tuple(newpos)
     body_i.velocity = tuple(newvel)
     del traj.system.bodies[j]
+    traj.masses[fi] = m
+    traj.radii[fi] = body_i.radius
+    traj.gone[fj] = {"time": stepper.t, "snapshot": len(traj.energy), "into": fi}
+    traj.mass_history.append((len(traj.energy), tuple(
+        0.0 if k in traj.gone else traj.masses[k] for k in range(len(traj.names)))))
+    del traj.active[j]
 
-    # rebuild everything around the shorter body list
-    for attr in ("names", "masses", "radii", "colors"):
-        lst = getattr(traj, attr)
-        if attr == "masses":
-            lst[i] = m
-        elif attr == "radii":
-            lst[i] = body_i.radius
-        del lst[j]
-    traj.index = {nm.lower(): k for k, nm in enumerate(traj.names)}
     newp = [list(p) for k, p in enumerate(pos) if k != j]
     newv = [list(v) for k, v in enumerate(vel) if k != j]
-    newp[i] = newpos
-    newv[i] = newvel
+    i2 = i if i < j else i - 1
+    newp[i2] = newpos
+    newv[i2] = newvel
     for k, b in enumerate(traj.system.bodies):
         b.position = tuple(newp[k])
         b.velocity = tuple(newv[k])
-    force.__init__(traj.masses, softening=force.softening, oblate=force.oblate,
-                   gr_sources=[s for s in force.gr_sources if s != j],
+
+    def shift(k):
+        return k if k < j else k - 1
+
+    tidal, spins = [], []
+    for entry, spin in zip(force.tidal, force.spins):
+        if entry[0] != j:
+            tidal.append((shift(entry[0]),) + tuple(entry[1:]))
+            spins.append(spin)
+    force.__init__([traj.masses[k] for k in traj.active], softening=force.softening,
+                   oblate=[(shift(e[0]),) + tuple(e[1:]) for e in force.oblate
+                           if e[0] != j],
+                   gr_sources=[shift(s) for s in force.gr_sources if s != j],
                    potentials=force.potentials,
-                   betas={(k if k < j else k - 1): v
-                          for k, v in force.betas.items() if k != j},
-                   light_sources=[s if s < j else s - 1 for s in force.light_sources
-                                  if s != j],
+                   betas={shift(k): v for k, v in force.betas.items() if k != j},
+                   light_sources=[shift(s) for s in force.light_sources if s != j],
                    frozen=[f for k, f in enumerate(force.frozen) if k != j],
-                   tree=force.tree)
-    restart_stepper(stepper, force, newp, newv, traj.times[-1])
+                   tree=force.tree, tidal=tidal, spins=spins)
+    traj.oblate = force.oblate
+    restart_stepper(stepper, force, newp, newv, stepper.t)
     lost = before - force.energy(newp, newv)
     traj.collisions[-1]["energy_change"] = -lost
     traj.merger_energy_change += -lost

@@ -2588,12 +2588,13 @@ class Interpreter(WorldsMixin):
     def _state_system(self, traj, node):
         """A copy of the run's system with every body where the run left it."""
         import copy
-        if len(traj.system.bodies) != len(traj.pos[-1]):
+        if len(traj.system.bodies) != len(traj.active):
             self.fail("cannot continue: the run's bodies and its last snapshot "
                       "disagree", node)
         sysdef = copy.copy(traj.system)
         sysdef.bodies = []
-        for b, p, v in zip(traj.system.bodies, traj.pos[-1], traj.vel[-1]):
+        for b, p, v in zip(traj.system.bodies, traj.active_rows(traj.pos[-1]),
+                           traj.active_rows(traj.vel[-1])):
             nb = copy.copy(b)
             nb.position, nb.velocity = tuple(p), tuple(v)
             sysdef.bodies.append(nb)
@@ -2675,9 +2676,13 @@ class Interpreter(WorldsMixin):
                     if j != k and pos[j] == pos[k]:
                         self.fail("that puts %s on top of %s" % (traj.names[k],
                                                                  traj.names[j]), node)
+            if k in traj.gone:
+                self.fail("%s merged into %s and no longer exists"
+                          % (traj.names[k], traj.names[traj.gone[k]["into"]]), node)
             traj.pos[-1] = tuple(tuple(r) for r in pos)
             traj.vel[-1] = tuple(tuple(r) for r in vel)
-            energy = traj.force.energy(traj.pos[-1], traj.vel[-1]) if traj.force \
+            energy = traj.force.energy(traj.active_rows(traj.pos[-1]),
+                                       traj.active_rows(traj.vel[-1])) if traj.force \
                 else traj.energy[-1]
             if not math.isfinite(energy):
                 self.fail("that leaves the system with an undefined energy", node)
@@ -2793,7 +2798,7 @@ class Interpreter(WorldsMixin):
             w = csv.writer(fh)
             w.writerow([c[0] for c in columns])
             for i in idx:
-                w.writerow(["%.10g" % c[1](i) for c in columns])
+                w.writerow([_cell(c[1](i)) for c in columns])
         self.outputs.append(path)
         self.echo("wrote %s  (%d rows x %d columns)" % (node.path, len(idx), len(columns)))
 
@@ -2876,11 +2881,12 @@ class Interpreter(WorldsMixin):
             return [("energy[Msun*AU^2/yr^2]", lambda i: traj.energy[i])]
         if head == "momentum":
             def comp(k):
-                return lambda i: nbody.linear_momentum(traj.vel[i], traj.masses)[k]
+                return lambda i: nbody.linear_momentum(traj.vel[i], traj.masses_at(i))[k]
             return [("p%s" % ax, comp(k)) for k, ax in enumerate("xyz")]
         if head in ("angular_momentum", "angular"):
             def comp(k):
-                return lambda i: nbody.angular_momentum(traj.pos[i], traj.vel[i], traj.masses)[k]
+                return lambda i: nbody.angular_momentum(traj.pos[i], traj.vel[i],
+                                                        traj.masses_at(i))[k]
             return [("L%s" % ax, comp(k)) for k, ax in enumerate("xyz")]
 
         field = path[1] if len(path) > 1 else "position"
@@ -2894,6 +2900,15 @@ class Interpreter(WorldsMixin):
             return cols
 
         k = traj.body_index(target.path[0])
+        cols = self._body_columns(target, traj, k, field, lu, lf, vu, vf)
+        end = traj.alive_until(k)
+        if end >= len(traj.times):
+            return cols
+        # after a merger the body no longer exists: leave its cells empty
+        return [(label, (lambda f: lambda i: f(i) if i < end else "")(f))
+                for label, f in cols]
+
+    def _body_columns(self, target, traj, k, field, lu, lf, vu, vf):
         if field == "position":
             return [("%s.%s[%s]" % (target.path[0], ax, lu),
                      (lambda j: lambda i: traj.pos[i][k][j] / lf)(j)) for j, ax in enumerate("xyz")]
@@ -3098,9 +3113,10 @@ class Interpreter(WorldsMixin):
             k = traj.body_index(body)
             basis = _sky_basis(direction)
             times, xs, ys = list(traj.times), [], []
-            for snap in traj.pos:
-                mtot = sum(traj.masses[:len(snap)])
-                bary = [sum(m * p[j] for m, p in zip(traj.masses, snap)) / mtot
+            for i_snap, snap in enumerate(traj.pos):
+                ms = traj.masses_at(i_snap)
+                mtot = sum(ms)
+                bary = [sum(m * p[j] for m, p in zip(ms, snap)) / mtot
                         for j in range(3)]
                 d = tuple(snap[k][j] - bary[j] for j in range(3))
                 x, y, _ = _project(d, basis)
@@ -3529,7 +3545,7 @@ class Interpreter(WorldsMixin):
         pk = traj.body_index(primary.name)
         mu = G * (primary.mass + traj.masses[k])
         out = []
-        for i in range(len(traj)):
+        for i in range(traj.alive_until(k)):
             r = tuple(traj.pos[i][k][j] - traj.pos[i][pk][j] for j in range(3))
             v = tuple(traj.vel[i][k][j] - traj.vel[i][pk][j] for j in range(3))
             out.append(kepler.state_to_elements(mu, r, v)[key])
@@ -3756,9 +3772,9 @@ class Interpreter(WorldsMixin):
             self.echo("  final drift  %.3e" % (abs((e1 - e0) / e0) if e0 else abs(e1 - e0)))
         elif kind == "momentum" or kind == "angular_momentum":
             traj = self.need_run(node, "`report momentum`")
-            p = nbody.linear_momentum(traj.vel[-1], traj.masses)
-            l0 = nbody.angular_momentum(traj.pos[0], traj.vel[0], traj.masses)
-            l1 = nbody.angular_momentum(traj.pos[-1], traj.vel[-1], traj.masses)
+            p = nbody.linear_momentum(traj.vel[-1], traj.masses_at(-1))
+            l0 = nbody.angular_momentum(traj.pos[0], traj.vel[0], traj.masses_at(0))
+            l1 = nbody.angular_momentum(traj.pos[-1], traj.vel[-1], traj.masses_at(-1))
             self.echo("momentum")
             self.echo("  linear (final)    (%s)" % ", ".join(_fmt(c, 4) for c in p))
             self.echo("  angular (initial) (%s)" % ", ".join(_fmt(c, 8) for c in l0))
@@ -3979,8 +3995,8 @@ class Interpreter(WorldsMixin):
 
     def report_cluster(self, node):
         traj = self.need_run(node, "`report cluster`")
-        pos, vel = traj.pos[-1], traj.vel[-1]
-        masses = traj.masses
+        pos, vel = traj.active_rows(traj.pos[-1]), traj.active_rows(traj.vel[-1])
+        masses = traj.active_rows(traj.masses)
         soft2 = traj.softening ** 2
         pc = lookup_unit("pc")[0]
         q = anal.virial_ratio(pos, vel, masses, soft2)
@@ -4285,26 +4301,58 @@ def _sweep_worker(item):
 _KMS = 1e3 * YR_S / AU_M          # 1 km/s in AU/yr
 
 
+def _cell(v):
+    return v if isinstance(v, str) else "%.10g" % v
+
+
 def _append_run(traj, more):
-    """Fold the run `more`, which started where `traj` ended, into `traj`."""
+    """Fold the run `more`, which started where `traj` ended, into `traj`.
+
+    `more` was built from the bodies still alive, so its body k is
+    traj.active[k]; bodies merged away earlier follow whatever absorbed them.
+    """
     off = len(traj.energy) - 1
+    to_full = list(traj.active)                 # more's index -> traj's index
+
+    def widen(rows):
+        full = [None] * len(traj.names)
+        for k, row in enumerate(rows):
+            full[to_full[k]] = row
+        for k in range(len(full)):
+            j = k
+            while full[j] is None:
+                j = traj.gone[j]["into"]
+            full[k] = full[j]
+        return tuple(full)
+
     # the joining snapshot is the same state; take its energy as the new run
     # measured it, in case the forces changed, and measure drift from there
     traj.energy[off] = more.energy[0]
     traj.energy_breaks.append(off)
+    for k, g in more.gone.items():              # mergers during the new run
+        traj.gone[to_full[k]] = {"time": g["time"], "snapshot": g["snapshot"] + off,
+                                 "into": to_full[g["into"]]}
     traj.times.extend(more.times[1:])
-    traj.pos.extend(more.pos[1:])
-    traj.vel.extend(more.vel[1:])
+    traj.pos.extend(widen(r) for r in more.pos[1:])
+    traj.vel.extend(widen(r) for r in more.vel[1:])
     traj.energy.extend(more.energy[1:])
     for c in more.collisions:
         c = dict(c)
         if c.get("snapshot") is not None:
             c["snapshot"] += off
         traj.collisions.append(c)
+    for start, masses in more.mass_history[1:]:
+        full = list(traj.masses_at(off))
+        for k, m in enumerate(masses):
+            full[to_full[k]] = m
+        traj.mass_history.append((start + off, tuple(full)))
+    for k, m in enumerate(more.masses):
+        traj.masses[to_full[k]] = m
+        traj.radii[to_full[k]] = more.radii[k]
+    traj.active = [to_full[k] for k in more.active]
     traj.energy_breaks.extend(b + off for b in more.energy_breaks if b > 0)
-    for attr in ("names", "index", "masses", "radii", "colors", "system", "force",
-                 "integrator", "dt", "tolerance", "stopped_at", "duration",
-                 "requested_duration", "run_options", "oblate"):
+    for attr in ("system", "force", "integrator", "dt", "tolerance", "stopped_at",
+                 "duration", "requested_duration", "run_options", "oblate"):
         setattr(traj, attr, getattr(more, attr))
     for attr in ("steps", "evaluations", "wall_seconds", "rejected", "encounter_steps",
                  "encounters", "merger_energy_change", "checkpoints"):

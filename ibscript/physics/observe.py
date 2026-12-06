@@ -162,12 +162,13 @@ def radial_velocity(traj, body, direction, relative_to_barycentre=True):
     """Line-of-sight velocity in AU/yr; positive = receding from the observer."""
     d = normalize(direction)
     k = traj.body_index(body)
-    mtot = sum(traj.masses)
     out = []
-    for snap in traj.vel:
+    for i, snap in enumerate(traj.vel):
         v = snap[k]
+        masses = traj.masses_at(i) if hasattr(traj, "masses_at") else traj.masses
+        mtot = sum(masses)
         if relative_to_barycentre and mtot > 0:
-            vb = [sum(m * s[j] for m, s in zip(traj.masses, snap)) / mtot for j in range(3)]
+            vb = [sum(m * s[j] for m, s in zip(masses, snap)) / mtot for j in range(3)]
             v = tuple(v[j] - vb[j] for j in range(3))
         out.append(-_dot(v, d))
     return list(traj.times), out

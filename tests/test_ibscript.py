@@ -998,11 +998,68 @@ class TestSimulationCore(unittest.TestCase):
         tr = nbody.simulate(system, 2.0, 0.002, "leapfrog", sample_dt=0.01,
                             collisions=True)
         self.assertEqual(len(tr.collisions), 1)
-        self.assertEqual(len(tr.masses), 1)
-        self.assertAlmostEqual(sum(tr.masses), m0, places=12)
-        p1 = [sum(m * v[k] for m, v in zip(tr.masses, tr.vel[-1])) for k in range(3)]
+        self.assertEqual(tr.active, [0])
+        self.assertEqual(tr.gone[1]["into"], 0)
+        self.assertAlmostEqual(sum(tr.masses_at(-1)), m0, places=12)
+        p1 = [sum(m * v[k] for m, v in zip(tr.masses_at(-1), tr.vel[-1])) for k in range(3)]
         for a, b in zip(p0, p1):
             self.assertAlmostEqual(a, b, places=9)
+        # the declared system is untouched
+        self.assertEqual(len(system.bodies), 2)
+        self.assertEqual(system.bodies[0].mass, 1.0)
+
+    MERGE = """
+    system "M" {
+      frame origin
+      body Star { mass 1 Msun; radius 0.01 AU; at (0, 0, 0) }
+      body A { mass 1e-3 Msun; radius 0.001 AU; at (1 AU, 0, 0); velocity (0, 0.5 AU/yr, 0) }
+      body B { mass 1e-3 Msun; radius 0.001 AU; at (-1 AU, 0, 0); velocity (0, -6.28 AU/yr, 0) }
+    }
+    """
+
+    def test_bodies_keep_their_columns_through_a_merger(self):
+        with tempfile.TemporaryDirectory() as d:
+            i = run(self.MERGE + 'simulate 1 yr step 0.001 yr collisions\n'
+                    'record A.position, B.position every 0.1 yr into "m.csv"\n'
+                    'let eb = max_e(B)', out_dir=d)
+            with open(os.path.join(d, "m.csv")) as fh:
+                rows = list(csv_reader(fh))
+        self.assertEqual(len(i.run.collisions), 1)
+        self.assertEqual(rows[1][1:], ["1", "0", "0", "-1", "0", "0"])
+        self.assertEqual(rows[-1][1:4], ["", "", ""])       # A is gone by the end
+        self.assertNotEqual(rows[-1][4], "")
+        self.assertLess(i.env["eb"].value, 0.1)             # B's own nearly circular orbit
+
+    def test_rerunning_after_a_merger_starts_from_the_declared_system(self):
+        i = run(self.MERGE + 'simulate 1 yr step 0.001 yr collisions\n'
+                'simulate 0.01 yr step 0.001 yr')
+        self.assertEqual(len(i.run.collisions), 0)
+        self.assertEqual(i.run.active, [0, 1, 2])
+        self.assertAlmostEqual(i.run.pos[0][1][0], 1.0)
+
+    def test_continue_after_a_merger(self):
+        i = run(self.MERGE + 'simulate 0.5 yr step 0.001 yr collisions\n'
+                'continue 0.5 yr\nburn B 1 km/s\ncontinue 0.2 yr\n'
+                'let t = time()\nlet d = drift()')
+        self.assertAlmostEqual(i.env["t"].value, 1.2, places=9)
+        self.assertEqual(i.run.active, [0, 2])
+        self.assertEqual(i.run.pos[-1][1], i.run.pos[-1][0])   # A rides with Star
+        self.assertAlmostEqual(sum(i.run.masses_at(-1)), 1.002, places=12)
+        with self.assertRaises(IBScriptError):
+            run(self.MERGE + 'simulate 0.5 yr step 0.001 yr collisions\nburn A 1 km/s')
+
+    def test_merger_keeps_tides_and_j2_on_the_right_body(self):
+        src = """
+        system "T" {
+          frame origin
+          body Star { mass 1 Msun; radius 0.01 AU; at (0, 0, 0) }
+          body X { mass 1e-6 Msun; radius 0.001 AU; at (-0.02 AU, 0, 0); velocity (0, 0, 0) }
+          body P { mass 1e-3 Msun; radius 0.0005 AU; j2 0.01; orbit Star { a 0.5 AU } }
+        }
+        """
+        i = run(src + 'simulate 0.05 yr step 0.0001 yr collisions')
+        self.assertEqual(i.run.collisions[0]["absorbed"], "X")
+        self.assertEqual([e[0] for e in i.run.force.oblate], [1])    # P's slot after X left
 
     # -- external potentials -------------------------------------------
     def test_milky_way_rotation_curve(self):

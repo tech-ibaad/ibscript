@@ -81,6 +81,15 @@ running under every later 1.x.
 - User functions may recurse at most 100 deep.
 
 ### Fixed
+- After a merger, `record`, `plot` and the measurement functions read the
+  wrong body for every snapshot before the merger, because the body list
+  shrank. Every snapshot now holds every body; a merged-away body's `record`
+  cells are empty from the merger on, and momentum, barycentres and radial
+  velocities use the masses as they were at each snapshot.
+- A run with `collisions` changed the declared system, so a second
+  `simulate` started from the merged, moved bodies.
+- A merger reset the integrator's clock to the last snapshot, dropped tides
+  and spin, and left `j2` pointing at the wrong body.
 - In `record`, a column label `as "x"` at the end of a line, with `every` or
   `into` on the next, was taken for the file name.
 - Parallel sweeps printed every `print` line twice.

@@ -225,21 +225,9 @@ class IAS15:
                 f = r ** (k + 1)
                 self.b[k] = [c * f for c in self.b[k]]
         saved_b = [list(r) for r in self.b]
-        last_err, stalls = None, 0
         while True:
-            err = self._try(dt)
-            # a shorter step cuts a real error by orders of magnitude; one that
-            # three shorter steps in a row cannot reduce is rounding noise, so
-            # accept rather than shrink forever
-            stalls = stalls + 1 if last_err is not None and err > 0.5 * last_err else 0
-            if stalls >= 3:
-                new = dt
-                break
-            last_err = err
-            if err > 0 and math.isfinite(err):
-                new = dt * (self.tolerance / err) ** (1.0 / 7.0)
-            else:
-                new = dt / self.SAFETY
+            self._try(dt)
+            new = self._next_step(dt)
             if new < dt * self.SAFETY:
                 # too ambitious: retry the same step, shorter
                 self.rejected += 1
@@ -265,6 +253,46 @@ class IAS15:
         self._planned = new
         self.accepted += 1
         return dt, new
+
+    def _next_step(self, dt):
+        """The step that the converged polynomial asks for next.
+
+        Pham, Rein & Spiegel (2024), REBOUND's default since version 4: for
+        each body, a timescale from its acceleration and the first two
+        derivatives at the end of the step,
+
+            tau^2 = 2 |a|^2 / (|a'|^2 + |a| |a''|),
+
+        and the next step is dt * min(tau) * (7! eps)^(1/7), with tau^2 never
+        below |a'|^2 / |a''|^2 (see below). Unlike the older
+        |b6| / |a| it uses well-determined low derivatives, so rounding cannot
+        hold it down: that older estimate stalls at about 1e-9 for a satellite
+        near a planet that is itself an AU from the origin."""
+        a0, b = self.a0, self.b
+        best = float("inf")
+        for i in range(self.n):
+            y2 = y3 = y4 = 0.0
+            for k in range(3 * i, 3 * i + 3):
+                b0, b1, b2, b3, b4, b5, b6 = (b[0][k], b[1][k], b[2][k], b[3][k],
+                                              b[4][k], b[5][k], b[6][k])
+                end = a0[k] + b0 + b1 + b2 + b3 + b4 + b5 + b6
+                d1 = b0 + 2 * b1 + 3 * b2 + 4 * b3 + 5 * b4 + 6 * b5 + 7 * b6
+                d2 = 2 * b1 + 6 * b2 + 12 * b3 + 20 * b4 + 30 * b5 + 42 * b6
+                y2 += end * end
+                y3 += d1 * d1
+                y4 += d2 * d2
+            if not (y4 > 0.0 and math.isfinite(y4)):
+                continue                   # no curvature: a body nothing pulls
+            tau2 = 2.0 * y2 / (y3 + math.sqrt(y4 * y2))
+            # where a body's acceleration passes through zero (the middle
+            # body of the figure-eight, by symmetry) that ratio goes to zero
+            # with it; the timescale of the derivative stays finite
+            tau2 = max(tau2, y3 / y4)
+            if tau2 < best:
+                best = tau2
+        if not (best < float("inf")) or not math.isfinite(best):
+            return dt / self.SAFETY
+        return math.sqrt(best) * dt * (self.tolerance * 5040.0) ** (1.0 / 7.0)
 
     def run_until(self, t_end):
         """Step to t_end in the compiled core (pure point-mass gravity)."""

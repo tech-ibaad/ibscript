@@ -53,6 +53,7 @@ _CHUNK_BYTES = 64 << 20
 
 
 from . import fast as _fast
+from .spacecraft import shadow_factor
 
 
 def newtonian_np(pos, masses, soft2):
@@ -201,18 +202,27 @@ def gr_accel(pos, vel, masses, sources, acc):
 
 
 # --- radiation pressure and Poynting-Robertson drag ----------------------
-def radiation_accel(pos, vel, masses, sources, betas, acc):
+def radiation_accel(pos, vel, masses, sources, betas, acc, occulters=(),
+                    source_radii=None):
     """Burns, Lamy & Soter (1979):
 
         a = beta GM / r^2 [ (1 - rdot/c) rhat - v/c ]
 
     The first term is radiation pressure, the rest is the drag that spirals
-    dust inwards on a timescale of about 400 a^2 / beta years.
+    dust inwards on a timescale of about 400 a^2 / beta years. Bodies with a
+    radius cast shadows: behind one, the force falls in proportion to the part
+    of the source's disc that is hidden.
     """
     for k, beta in betas.items():
         if beta == 0.0:
             continue
         for s in sources:
+            lit = 1.0
+            if occulters:
+                lit = shadow_factor(pos[k], pos[s], (source_radii or {}).get(s, 0.0),
+                                    occulters, pos, (k, s))
+                if lit == 0.0:
+                    continue
             gm = G * masses[s]
             rx = pos[k][0] - pos[s][0]
             ry = pos[k][1] - pos[s][1]
@@ -226,7 +236,7 @@ def radiation_accel(pos, vel, masses, sources, betas, acc):
             vy = vel[k][1] - vel[s][1]
             vz = vel[k][2] - vel[s][2]
             rdot = hx * vx + hy * vy + hz * vz
-            pref = beta * gm / r2
+            pref = beta * gm / r2 * lit
             f = 1.0 - rdot / C
             acc[k][0] += pref * (f * hx - vx / C)
             acc[k][1] += pref * (f * hy - vy / C)
@@ -328,7 +338,8 @@ def tidal_accel(pos, vel, masses, tidal, spins, acc, torques=None):
 class ForceModel:
     def __init__(self, masses, softening=0.0, oblate=(), gr_sources=(),
                  potentials=(), betas=None, light_sources=(), frozen=None,
-                 tree=None, tidal=(), spins=None):
+                 tree=None, tidal=(), spins=None, extras=(), occulters=(),
+                 source_radii=None):
         self.masses = list(masses)
         self.n = len(self.masses)
         self.softening = softening
@@ -343,14 +354,19 @@ class ForceModel:
         self.tidal = list(tidal)
         self.spins = [list(s) for s in (spins or [])]
         self.any_frozen = any(self.frozen)
-        self.velocity_dependent = bool(self.gr_sources or self.betas or self.tidal)
+        self.extras = [e for e in extras if e is not None]
+        self.occulters = list(occulters) if self.betas else []
+        self.source_radii = dict(source_radii or {})
+        self.velocity_dependent = bool(self.gr_sources or self.betas or self.tidal
+                                       or self.extras)
         # point masses and nothing else: the compiled core can take over
         self.pure = not (self.oblate or self.gr_sources or self.betas or self.tidal
-                         or self.potentials or tree is not None)
+                         or self.potentials or tree is not None or self.extras)
         self.evaluations = 0
         self._use_np = (_np is not None and self.n >= NUMPY_MIN_BODIES
                         and not self.oblate and not self.gr_sources
-                        and not self.betas and not self.tidal and tree is None)
+                        and not self.betas and not self.tidal and tree is None
+                        and not self.extras)
         if self._use_np:
             self._m = _np.asarray(self.masses, dtype=float)
             self._free = _np.asarray([0.0 if f else 1.0 for f in self.frozen]).reshape(-1, 1)
@@ -381,7 +397,10 @@ class ForceModel:
             gr_accel(plist, vlist, self.masses, self.gr_sources, acc)
         if self.betas and vlist is not None:
             radiation_accel(plist, vlist, self.masses, self.light_sources,
-                            self.betas, acc)
+                            self.betas, acc, self.occulters, self.source_radii)
+        if self.extras and vlist is not None:
+            for extra in self.extras:
+                extra.apply(plist, vlist, t, self.masses, acc)
         if self.tidal and vlist is not None:
             tidal_accel(plist, vlist, self.masses, self.tidal, self.spins, acc)
         if self.potentials:
@@ -430,7 +449,11 @@ class ForceModel:
         if self.gr_sources and vel is not None:
             gr_accel(pos, vel, self.masses, self.gr_sources, acc)
         if self.betas and vel is not None:
-            radiation_accel(pos, vel, self.masses, self.light_sources, self.betas, acc)
+            radiation_accel(pos, vel, self.masses, self.light_sources, self.betas, acc,
+                            self.occulters, self.source_radii)
+        if self.extras and vel is not None:
+            for extra in self.extras:
+                extra.apply(pos, vel, t, self.masses, acc)
         if self.tidal and vel is not None:
             tidal_accel(pos, vel, self.masses, self.tidal, self.spins, acc)
         if self.potentials:
@@ -488,6 +511,9 @@ class ForceModel:
         for pot in self.potentials:
             for m, p in zip(self.masses, pos):
                 u += m * pot.phi(p[0], p[1], p[2])
+        for extra in self.extras:
+            if hasattr(extra, "potential"):
+                u += extra.potential(pos, self.masses)
         return u
 
     def energy(self, pos, vel):
@@ -503,7 +529,10 @@ class ForceModel:
         if self.gr_sources:
             bits.append("1PN relativity")
         if self.betas:
-            bits.append("radiation on %d" % len(self.betas))
+            bits.append("radiation on %d%s" % (len(self.betas),
+                                               ", with shadows" if self.occulters else ""))
+        for extra in self.extras:
+            bits.append(extra.describe())
         if self.tidal:
             bits.append("equilibrium tides on %d bod%s"
                         % (len(self.tidal), "y" if len(self.tidal) == 1 else "ies"))

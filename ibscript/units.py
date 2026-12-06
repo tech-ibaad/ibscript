@@ -33,6 +33,8 @@ ACCELERATION = (1.0, 0.0, -2.0, 0.0, 0.0)
 LUMINOSITY = (2.0, 1.0, -3.0, 0.0, 0.0)
 PRESSURE = (-1.0, 1.0, -2.0, 0.0, 0.0)
 DENSITY = (-3.0, 1.0, 0.0, 0.0, 0.0)
+FORCE = (1.0, 1.0, -2.0, 0.0, 0.0)
+AREA = (2.0, 0.0, 0.0, 0.0, 0.0)
 FLUX = (0.0, 1.0, -3.0, 0.0, 0.0)
 # Magnetic fields use Gaussian units, where B^2/(8 pi) is an energy density, so
 # a field has the dimensions of the square root of a pressure.
@@ -125,6 +127,16 @@ _add(("bar", "bars"), 1e5 * _PA, PRESSURE)
 _add(("mbar", "millibar"), 1e2 * _PA, PRESSURE)
 _add(("atm", "atmosphere_unit"), 101325.0 * _PA, PRESSURE)
 
+# force: thrust
+_N = MSUN_KG ** -1 * AU_M ** -1 * YR_S ** 2
+_add(("N", "newton", "newtons"), _N, FORCE)
+_add(("mN", "millinewton", "millinewtons"), 1e-3 * _N, FORCE)
+_add(("uN", "micronewton", "micronewtons"), 1e-6 * _N, FORCE)
+_add(("kN", "kilonewton", "kilonewtons"), 1e3 * _N, FORCE)
+_add(("MN", "meganewton", "meganewtons"), 1e6 * _N, FORCE)
+_add(("tonne", "tonnes"), 1e3 / MSUN_KG, MASS)
+G0_SI = 9.80665                                   # standard gravity, for Isp
+
 # irradiance: the solar constant at the Earth as a unit
 _add(("Searth", "S_earth", "searth"), 1361.0 * (LSUN / LSUN_W) * AU_M ** 2, FLUX)
 
@@ -211,6 +223,7 @@ def dims_label(dims):
         DIMLESS: "dimensionless", LENGTH: "length", MASS: "mass", TIME: "time",
         ANGLE: "angle", TEMPERATURE: "temperature", VELOCITY: "velocity",
         ACCELERATION: "acceleration", LUMINOSITY: "luminosity",
+        FORCE: "force", AREA: "area",
         PRESSURE: "pressure", DENSITY: "density", FLUX: "irradiance",
         FIELD: "magnetic field",
     }

@@ -9,9 +9,11 @@ import os
 import time as _time
 
 from ..errors import IBScriptError, PhysicsError
-from ..units import G
+from ..units import C as C_LIGHT, G, LSUN
 from . import integrators as _int
 from .forces import (ForceModel, NUMPY_MIN_BODIES, newtonian_potential)
+from .spacecraft import G0, Drag, Thrust
+from .harmonics import Harmonics
 
 try:                                        # pragma: no cover
     import numpy as _np
@@ -291,7 +293,10 @@ def _check_distinct(bodies):
 
 
 def build_force(system, softening=0.0, relativity=False, potentials=(),
-                use_tree=False, theta=0.5):
+                use_tree=False, theta=0.5, thrusters=(), t0=0.0):
+    """The force model for `system`. `thrusters` are dicts with body, force
+    (Msun AU/yr^2), direction, ref (body index), isp (s, or None) and dry
+    (Msun), for engines that fire throughout the run starting at t0."""
     bodies = system.bodies
     masses = [b.mass for b in bodies]
     frozen = [bool(getattr(b, "fixed", False)) for b in bodies]
@@ -314,12 +319,69 @@ def build_force(system, softening=0.0, relativity=False, potentials=(),
         beta = getattr(b, "beta", 0.0)
         if beta:
             betas[i] = beta
-    if betas:
+    sails = [i for i, b in enumerate(bodies)
+             if getattr(b, "reflectivity", 0.0) and getattr(b, "area", 0.0)]
+    if betas or sails:
         lum = [(getattr(b, "luminosity", None) or 0.0) for b in bodies]
         if max(lum) > 0:
             light = [max(range(len(lum)), key=lambda i: lum[i])]
         else:
             light = [max(range(len(masses)), key=lambda i: masses[i])]
+    for i in sails:
+        # radiation pressure on a flat area: a = Cr L A / (4 pi c r^2 m), which
+        # is beta G M / r^2 with this beta
+        s = light[0]
+        if s == i:
+            continue
+        L = (bodies[s].luminosity if bodies[s].luminosity else masses[s] ** 4) * LSUN
+        if not masses[i] > 0:
+            raise PhysicsError("%s has a `reflectivity` but no mass: radiation "
+                               "pressure needs the mass it pushes" % bodies[i].name)
+        betas[i] = (betas.get(i, 0.0) + bodies[i].reflectivity * bodies[i].area * L
+                    / (4.0 * math.pi * C_LIGHT * G * masses[s] * masses[i]))
+    occulters, source_radii = [], {}
+    if betas:
+        occulters = [(i, b.radius) for i, b in enumerate(bodies)
+                     if b.radius and i not in light and masses[i] > 0]
+        source_radii = {s: (bodies[s].radius or 0.0) for s in light}
+
+    extras = []
+    craft = [(i, (getattr(b, "drag_coefficient", 0.0) or 2.2) * b.area)
+             for i, b in enumerate(bodies) if getattr(b, "area", 0.0)]
+    airs = []
+    for i, b in enumerate(bodies):
+        model = getattr(b, "air", None)
+        if model is None or not b.radius:
+            continue
+        pole = getattr(b, "pole", None) or (0.0, 0.0, 1.0)
+        norm = math.sqrt(sum(c * c for c in pole)) or 1.0
+        period = getattr(b, "rotation", 0.0)
+        rate = (2.0 * math.pi / period) if period else 0.0
+        airs.append((i, model, b.radius, tuple(rate * c / norm for c in pole)))
+    if craft and airs:
+        extras.append(Drag(craft, airs))
+    for i, b in enumerate(bodies):
+        zonal = getattr(b, "zonal", None) or {}
+        c22, s22 = getattr(b, "c22", 0.0), getattr(b, "s22", 0.0)
+        if not (zonal or c22 or s22):
+            continue
+        if not b.radius or not masses[i] > 0:
+            raise PhysicsError("%s has gravity harmonics but no %s" % (
+                b.name, "radius" if not b.radius else "mass"),
+                hint="harmonics are referred to the body's radius")
+        pole = getattr(b, "pole", None) or (0.0, 0.0, 1.0)
+        norm = math.sqrt(sum(c * c for c in pole)) or 1.0
+        period = getattr(b, "rotation", 0.0)
+        extras.append(Harmonics(i, b.radius, tuple(c / norm for c in pole), zonal,
+                                c22, s22, getattr(b, "xaxis", None),
+                                (2.0 * math.pi / period) if period else 0.0,
+                                getattr(b, "phase0", 0.0) or 0.0, label=b.name))
+    for th in thrusters or ():
+        k = th["body"]
+        isp = th.get("isp")
+        extras.append(Thrust(k, th["force"], th["direction"], th["ref"], t0,
+                             masses[k], ve=(isp * G0 if isp else None),
+                             dry=th.get("dry") or 0.0, label=bodies[k].name))
 
     tidal, spins = [], []
     for i, b in enumerate(bodies):
@@ -346,7 +408,8 @@ def build_force(system, softening=0.0, relativity=False, potentials=(),
     return ForceModel(masses, softening=softening, oblate=oblate,
                       gr_sources=gr_sources, potentials=list(potentials),
                       betas=betas, light_sources=light, frozen=frozen, tree=tree,
-                      tidal=tidal, spins=spins)
+                      tidal=tidal, spins=spins, extras=extras, occulters=occulters,
+                      source_radii=source_radii)
 
 
 def save_checkpoint(path, system, force, t, integrator, dt):
@@ -398,7 +461,8 @@ def simulate(system, duration, dt=None, integrator="leapfrog", sample_dt=None,
              relativity=False, potentials=(), collisions=False,
              collision_factor=1.0, use_tree=False, theta=0.5, megno=False,
              progress=None, checkpoint=None, checkpoint_every=None, resume=False,
-             stop=None, check_every=None, start_time=0.0, initial_spins=None):
+             stop=None, check_every=None, start_time=0.0, initial_spins=None,
+             thrusters=None):
     """Integrate `system` forward and return a :class:`Trajectory`.
 
     `stop`, if given, is called with a :class:`LiveState` after every step; when
@@ -467,7 +531,13 @@ def simulate(system, duration, dt=None, integrator="leapfrog", sample_dt=None,
                 hint="ask for a longer duration, or delete the checkpoint to "
                      "start over")
 
-    force = build_force(system, softening, relativity, potentials, use_tree, theta)
+    for th in thrusters or ():
+        if not bodies[th["body"]].mass > 0:
+            raise PhysicsError("%s has no mass, so a thrust would give it infinite "
+                               "acceleration" % bodies[th["body"]].name,
+                               hint="give the spacecraft a mass, e.g. `mass 500 kg`")
+    force = build_force(system, softening, relativity, potentials, use_tree, theta,
+                        thrusters=thrusters, t0=start_time)
     if saved_spins and len(saved_spins) == len(force.spins):
         force.spins = [list(v) for v in saved_spins]
     stepper = factory(force, dt=dt, tolerance=tolerance)
@@ -504,6 +574,8 @@ def simulate(system, duration, dt=None, integrator="leapfrog", sample_dt=None,
                 "became infinite or undefined" % stepper.t,
                 hint="usually a close encounter the step cannot resolve; use a "
                      "smaller `step`, `softening`, or `using bs tolerance 1e-12`")
+        if thrusters:
+            _burn_fuel(traj, force, stepper.t)
         traj.times.append(stepper.t)
         traj.pos.append(traj.expand(p))
         traj.vel.append(traj.expand(v))
@@ -519,6 +591,31 @@ def simulate(system, duration, dt=None, integrator="leapfrog", sample_dt=None,
             "the integration broke down at t = %g yr (%s)" % (stepper.t, exc),
             hint="usually two bodies got too close for the step; use a smaller "
                  "`step`, `softening`, or `using bs tolerance 1e-12`") from None
+
+
+def _burn_fuel(traj, force, t):
+    """Book the mass an engine has burned by time t: in the masses that
+    `mass()` and the momentum reports read, and in the system that a
+    `continue` starts from. Gravity keeps the starting mass for the rest of
+    the run; a spacecraft's own pull on anything is negligible."""
+    changed = False
+    for th in force.extras:
+        if not isinstance(th, Thrust):
+            continue
+        full = traj.index[th.label.lower()]
+        m = th.mass(t)
+        if traj.masses[full] != m:
+            traj.masses[full] = m
+            slot = traj.active.index(full)
+            traj.system.bodies[slot].mass = m
+            changed = True
+        if t >= th.t_out and not getattr(th, "noted", False):
+            th.noted = True
+            traj.notes.append("%s ran out of fuel at t = %.6g yr; the engine stopped"
+                              % (th.label, th.t_out))
+    if changed:
+        traj.mass_history.append((len(traj.times), tuple(
+            0.0 if k in traj.gone else traj.masses[k] for k in range(len(traj.names)))))
 
 
 def _integrate(traj, stepper, force, system, duration, dt, adaptive, start_t, sample,
@@ -577,8 +674,16 @@ def _integrate(traj, stepper, force, system, duration, dt, adaptive, start_t, sa
         if traj.times[-1] < stepper.t - eps:
             snapshot()
     elif adaptive:
+        # forces that switch at known times (an engine running dry): a step
+        # must end there, since no adaptive step can straddle a jump
+        breaks = sorted(b for b in (getattr(e, "t_out", None) for e in force.extras)
+                        if b is not None and start_t < b < duration)
         while stepper.t < duration - eps:
             limit = min(duration, next_sample)
+            while breaks and breaks[0] <= stepper.t + eps:
+                breaks.pop(0)
+            if breaks:
+                limit = min(limit, breaks[0])
             dt_try = min(dt_next, limit - stepper.t)
             if dt_try <= 0:
                 break
@@ -756,6 +861,8 @@ def _resolve(traj, stepper, force, factor, dt=0.0):
     def shift(k):
         return k if k < j else k - 1
 
+    index = {k: shift(k) for k in range(len(pos)) if k != j}
+
     tidal, spins = [], []
     for entry, spin in zip(force.tidal, force.spins):
         if entry[0] != j:
@@ -769,7 +876,11 @@ def _resolve(traj, stepper, force, factor, dt=0.0):
                    betas={shift(k): v for k, v in force.betas.items() if k != j},
                    light_sources=[shift(s) for s in force.light_sources if s != j],
                    frozen=[f for k, f in enumerate(force.frozen) if k != j],
-                   tree=force.tree, tidal=tidal, spins=spins)
+                   tree=force.tree, tidal=tidal, spins=spins,
+                   extras=[e.remap(index) for e in force.extras],
+                   occulters=[(shift(o), r) for o, r in force.occulters if o != j],
+                   source_radii={shift(s): r for s, r in force.source_radii.items()
+                                 if s != j})
     traj.oblate = force.oblate
     restart_stepper(stepper, force, newp, newv, stepper.t)
     lost = before - force.energy(newp, newv)

@@ -21,7 +21,8 @@ from .physics import kepler, nbody, observe as obsmod, potentials as pots, stell
 from .worlds import WorldsMixin
 from .units import (ANGLE, DIMLESS, G, LENGTH, LSUN, LUMINOSITY, MASS, RSUN, TEMPERATURE,
                     TIME, VELOCITY, Quantity, as_quantity, cross, dot, is_unit, lookup_unit,
-                    quantity, AU_M, YR_S, dims_label)
+                    quantity, AU_M, YR_S, dims_label, AREA, DENSITY, FORCE, MSUN_KG)
+from .physics.spacecraft import AirModel, KG_M3
 
 DEG = math.pi / 180.0
 MAX_LIST = 1000000          # longest list a script may build
@@ -34,7 +35,9 @@ class Body:
                  "luminosity", "temperature", "fixed", "j2", "pole",
                  "look", "surf1", "surf2", "atmosphere", "rings", "rotation", "tilt",
                  "horizons", "xaxis", "phase0", "map", "cloudy", "preset_name",
-                 "beta", "k2", "tidal_q", "tidal_lag", "inertia_factor", "world")
+                 "beta", "k2", "tidal_q", "tidal_lag", "inertia_factor", "world",
+                 "area", "drag_coefficient", "reflectivity", "dry_mass", "air",
+                 "zonal", "c22", "s22")
 
     def __init__(self, name):
         self.name = name
@@ -67,6 +70,14 @@ class Body:
         self.tidal_lag = 0.0
         self.inertia_factor = 0.33
         self.world = None
+        self.area = 0.0               # spacecraft: cross-section for drag and light
+        self.drag_coefficient = 0.0   # 0 means the usual 2.2
+        self.reflectivity = 0.0       # radiation pressure coefficient Cr, 1 to 2
+        self.dry_mass = 0.0           # an engine stops when the mass falls to this
+        self.air = None               # an AirModel: density against altitude
+        self.zonal = {}               # {n: Jn} for n >= 3, about `radius`
+        self.c22 = 0.0                # sectoral harmonic, unnormalised
+        self.s22 = 0.0
 
     def appearance(self):
         """star / gas / ice / moon / rocky, inferred from the physics if unset."""
@@ -540,7 +551,8 @@ class Interpreter(WorldsMixin):
     BODY_FUNCS = {"max_e", "min_e", "final_e", "max_a", "min_a", "final_a", "max_i",
                   "final_i", "min_separation", "max_separation", "separation",
                   "distance", "speed", "eccentricity", "ecc", "semimajor", "sma",
-                  "inclination", "inc", "bound", "unbound", "escaped"}
+                  "inclination", "inc", "bound", "unbound", "escaped",
+                  "mass", "altitude", "air_density", "sunlit"}
 
     def _body_names(self):
         traj = self.live or self.run
@@ -1188,7 +1200,8 @@ class Interpreter(WorldsMixin):
     # -- the current state: what a stop condition can ask about ----------
     LIVE_FUNCS = {"time", "separation", "distance", "speed", "eccentricity", "ecc",
                   "semimajor", "sma", "inclination", "inc", "bound", "unbound",
-                  "escaped", "energy_error", "collisions"}
+                  "escaped", "energy_error", "collisions", "mass", "altitude",
+                  "air_density", "sunlit"}
 
     def live_function(self, name, args, node):
         """Read the latest snapshot: the one a running `until` is checking, or
@@ -1198,7 +1211,11 @@ class Interpreter(WorldsMixin):
             self.fail("`%s()` needs a simulation first" % name, node,
                       hint="use it after `simulate`, or inside its `until` condition")
         nargs = {"time": (0, 0), "energy_error": (0, 0), "collisions": (0, 0),
-                 "separation": (2, 2), "distance": (1, 2), "speed": (1, 2)}.get(name, (1, 1))
+                 "separation": (2, 2), "distance": (1, 2), "speed": (1, 2),
+                 "altitude": (1, 2), "eccentricity": (1, 2), "ecc": (1, 2),
+                 "semimajor": (1, 2), "sma": (1, 2), "inclination": (1, 2),
+                 "inc": (1, 2), "bound": (1, 2), "unbound": (1, 2),
+                 "escaped": (1, 2)}.get(name, (1, 1))
         if not nargs[0] <= len(args) <= nargs[1]:
             self.fail("%s() takes %s" % (name, {
                 (0, 0): "no arguments", (1, 1): "one body name",
@@ -1229,6 +1246,8 @@ class Interpreter(WorldsMixin):
                 self.fail(exc.message, node)
 
         k = index(args[0])
+        if name in ("mass", "altitude", "air_density", "sunlit"):
+            return self._craft_function(name, traj, k, args, index, node)
         if len(args) == 2:
             ref = index(args[1])
         else:
@@ -1257,6 +1276,52 @@ class Interpreter(WorldsMixin):
         if name in ("semimajor", "sma"):
             return Quantity(el["a"], LENGTH)
         return Quantity(el["i"], ANGLE)
+
+    def _craft_function(self, name, traj, k, args, index, node):
+        """mass, altitude, air_density and sunlit, for the body at full index k."""
+        from .physics import spacecraft as craft
+        pos = traj.pos[-1]
+        t = traj.times[-1]
+        force = getattr(traj, "force", None)
+        label = traj.names[k].lower()
+        if name == "mass":
+            for e in (force.extras if force is not None else ()):
+                if isinstance(e, craft.Thrust) and e.label.lower() == label:
+                    return Quantity(e.mass(t), MASS)
+            return Quantity(traj.masses[k], MASS)
+        bodies = {b.name.lower(): b for b in traj.system.bodies}
+        gone = getattr(traj, "gone", {})
+        live = [j for j in range(len(traj.names)) if j not in gone and j != k]
+        if name == "altitude":
+            if len(args) == 2:
+                ref = index(args[1])
+                if not traj.radii[ref]:
+                    self.fail("%s has no radius, so there is no altitude above it"
+                              % traj.names[ref], node)
+            else:
+                solid = [j for j in live if traj.radii[j]]
+                if not solid:
+                    self.fail("altitude() needs a body with a radius to measure from",
+                              node)
+                ref = min(solid, key=lambda j: math.dist(pos[k], pos[j]) - traj.radii[j])
+            return Quantity(math.dist(pos[k], pos[ref]) - traj.radii[ref], LENGTH)
+        if name == "air_density":
+            airs = []
+            for j in live:
+                b = bodies.get(traj.names[j].lower())
+                if b is not None and getattr(b, "air", None) and traj.radii[j]:
+                    airs.append((j, b.air, traj.radii[j], None))
+            return Quantity(craft.air_density(pos, airs, k) * KG_M3, DENSITY)
+        # sunlit: the fraction of the brightest body's disc in view
+        lum = [(getattr(bodies.get(traj.names[j].lower()), "luminosity", None) or 0.0, j)
+               for j in live]
+        if not lum:
+            return Quantity(1.0)
+        best = max(lum)
+        src = best[1] if best[0] > 0 else max(live, key=lambda j: traj.masses[j])
+        occ = [(j, traj.radii[j]) for j in live if j != src and traj.radii[j]]
+        return Quantity(craft.shadow_factor(pos[k], pos[src], traj.radii[src] or 0.0,
+                                            occ, pos, (k, src)))
 
     # -- quantity extraction -------------------------------------------
     def q(self, node_value, dims, what, node=None):
@@ -2067,6 +2132,7 @@ class Interpreter(WorldsMixin):
                 body.luminosity = preset["luminosity"]
             if "temperature" in preset:
                 body.temperature = preset["temperature"]
+            body.air = AirModel.named(body.preset_name or "")
             explicit = {pr.key for pr in decl.props}
             if ("orbit" in preset and sysdef.by_name(preset.get("parent", ""))
                     and not (explicit & {"at", "velocity", "orbit"})):
@@ -2123,6 +2189,67 @@ class Interpreter(WorldsMixin):
                                    "radiation parameter of %s" % body.name, p)
             elif key in ("j2", "oblateness"):
                 body.j2 = self.q(p.value, DIMLESS, "J2 of %s" % body.name, p)
+            elif key in ("j3", "j4", "j5", "j6"):
+                body.zonal[int(key[1])] = self.q(p.value, DIMLESS,
+                                                 "%s of %s" % (key.upper(), body.name), p)
+            elif key in ("c22", "s22"):
+                setattr(body, key, self.q(p.value, DIMLESS,
+                                          "%s of %s" % (key.upper(), body.name), p))
+            elif key in ("gravity", "gravity_field", "field_model"):
+                name = (p.extra or {}).get("name")
+                if name is None and isinstance(p.value, A.Name):
+                    name = p.value.name
+                elif name is None and isinstance(p.value, A.Literal) and \
+                        isinstance(p.value.value, str):
+                    name = p.value.value
+                if not name:
+                    self.fail("give the name of a gravity field: gravity earth", p)
+                if not body.radius:
+                    self.fail("%s needs a radius before its gravity field: the "
+                              "coefficients are referred to it" % body.name, p)
+                from .physics.harmonics import FIELDS, field_for
+                got = field_for(name, body.radius)
+                if got is None:
+                    self.fail("no gravity field called %r" % name, p,
+                              hint="fields: " + ", ".join(sorted(FIELDS)))
+                body.j2, body.zonal, body.c22, body.s22 = got[0], dict(got[1]), \
+                    got[2], got[3]
+            elif key in ("area", "cross_section", "cross_section_area"):
+                body.area = self.q(p.value, AREA, "area of %s" % body.name, p)
+                if not body.area > 0:
+                    self.fail("the area of %s must be positive" % body.name, p)
+            elif key in ("drag_coefficient", "cd", "drag"):
+                body.drag_coefficient = self.q(p.value, DIMLESS,
+                                               "drag coefficient of %s" % body.name, p)
+                if not body.drag_coefficient > 0:
+                    self.fail("the drag coefficient of %s must be positive (2.2 is "
+                              "usual for a satellite)" % body.name, p)
+            elif key in ("reflectivity", "cr", "srp"):
+                body.reflectivity = self.q(p.value, DIMLESS,
+                                           "reflectivity of %s" % body.name, p)
+                if not 0 < body.reflectivity <= 2:
+                    self.fail("the reflectivity Cr of %s must be between 0 and 2 (1 "
+                              "absorbs everything, 2 is a perfect mirror)" % body.name, p)
+            elif key in ("dry_mass", "dry"):
+                body.dry_mass = self.q(p.value, MASS, "dry mass of %s" % body.name, p)
+            elif key == "air":
+                if p.value is None:
+                    name = p.extra["name"]
+                    if name.lower() in ("none", "off", "no", "vacuum"):
+                        body.air = None
+                    else:
+                        body.air = AirModel.named(name)
+                        if body.air is None:
+                            self.fail("no atmosphere model called %r" % name, p,
+                                      hint="models: earth, mars, venus, titan, none, "
+                                           "or `air_density RHO scale H`")
+                else:
+                    rho = self.q(p.value, DENSITY, "air density of %s" % body.name, p)
+                    scale = self.q(p.extra["scale"], LENGTH, "scale height", p)
+                    try:
+                        body.air = AirModel.exponential(rho / KG_M3, scale * AU_M / 1e3)
+                    except PhysicsError as exc:
+                        self.fail(exc.message, p)
             elif key == "horizons":
                 body.horizons = p.extra["name"]
             elif key == "appearance":
@@ -2180,7 +2307,9 @@ class Interpreter(WorldsMixin):
                                "preset, color, fixed, luminosity, temperature, j2, pole, "
                                "appearance, surface, surface2, atmosphere, rings, "
                                "rotation, tilt, horizons, map, beta, k2, q, "
-                               "tidal_lag, inertia, model, interior {}, "
+                               "tidal_lag, inertia, area, drag_coefficient, "
+                               "reflectivity, dry_mass, air_density, j3..j6, c22, "
+                               "s22, gravity, model, interior {}, "
                                "atmosphere {}, surface {}")
 
         if orbit_spec and (has_pos or circular_around):
@@ -2514,6 +2643,7 @@ class Interpreter(WorldsMixin):
                 finally:
                     self.live = None
             stop = stop_when
+        thrusters = self._thrusters(opts.get("thrust") or [], sysdef, node)
         try:
             traj = nbody.simulate(
                 sysdef, start + duration, dt, integ, sample, soft,
@@ -2530,7 +2660,8 @@ class Interpreter(WorldsMixin):
                                   if "checkpoint_every" in opts else None),
                 resume=bool(opts.get("resume")), stop=stop,
                 check_every=(self.q(opts["check_every"], TIME, "check interval", node)
-                             if "check_every" in opts else None))
+                             if "check_every" in opts else None),
+                thrusters=thrusters)
         except PhysicsError as exc:
             self.fail(exc.message, node, hint=exc.hint, cls=PhysicsError)
         traj.run_options = {"integrator": integ, "dt": dt, "sample": sample,
@@ -2573,19 +2704,91 @@ class Interpreter(WorldsMixin):
                          opts.get("checkpoint")))
         for note in traj.notes:
             self.echo("  note: " + note)
+        for th in thrusters:
+            self._report_thrust(th, sysdef, traj, start)
         for c in traj.collisions:
             self.echo("  collision at t = %s yr: %s absorbed %s (now %s Msun, "
                       "impact speed %s AU/yr)"
                       % (_fmt(c["time"]), c["kept"], c["absorbed"],
                          _fmt(c["mass"], 5), _fmt(c["speed"], 4)))
         drift = traj.energy_drift()
-        if drift > 1e-3:
+        from .physics.spacecraft import Drag, Thrust
+        doers = [e for e in (traj.force.extras if traj.force else ())
+                 if isinstance(e, (Drag, Thrust))]
+        if doers:
+            pass        # an engine or the air changes the energy on purpose
+        elif drift > 1e-3:
             self.echo("  warning: energy drifted by %.3g - try a smaller `step` or "
                       "`using yoshida`" % drift)
         if cont is not None:
             traj = _append_run(cont, traj)
         self.run = traj
         return traj
+
+    def _thrusters(self, specs, sysdef, node):
+        """Resolve `thrust` clauses against the system about to run."""
+        names = [b.name for b in sysdef.bodies]
+        out = []
+        for spec in specs:
+            where = A.Name(line=spec["line"], col=spec["col"], name=spec["body"])
+            k = self._body_index(names, spec["body"], where)
+            force = self.eval(spec["force"])
+            if not isinstance(force, Quantity) or force.is_vector or \
+                    tuple(force.dims) != tuple(FORCE):
+                self.fail("thrust needs a force, such as 0.5 N or 90 mN, got %s"
+                          % _describe(force), where, cls=UnitError)
+            if not force.value > 0:
+                self.fail("the thrust of %s must be positive; steer it with a "
+                          "direction such as retrograde" % names[k], where)
+            if spec["ref"] is not None:
+                ref = self._body_index(names, spec["ref"], where)
+            else:
+                others = [j for j in range(len(names)) if j != k]
+                if not others:
+                    self.fail("%s has nothing to steer relative to" % names[k], where)
+                ref = max(others, key=lambda j: sysdef.bodies[j].mass)
+            if ref == k:
+                self.fail("%s cannot steer relative to itself" % names[k], where)
+            isp = None
+            if spec["isp"] is not None:
+                isp = self.q(spec["isp"], TIME, "specific impulse", where)
+                if not isp > 0:
+                    self.fail("the specific impulse must be positive", where)
+            dry = sysdef.bodies[k].dry_mass or 0.0
+            if dry and dry >= sysdef.bodies[k].mass:
+                self.fail("%s has no fuel left: its mass is down to its dry mass"
+                          % names[k], where)
+            out.append({"body": k, "force": force.value, "direction": spec["direction"],
+                        "ref": ref, "isp": isp, "dry": dry, "name": names[k],
+                        "ref_name": names[ref]})
+        return out
+
+    def _report_thrust(self, th, sysdef, traj, start):
+        """One line on what an engine did over the run just finished."""
+        m0 = sysdef.bodies[th["body"]].mass
+        k = traj.index[th["name"].lower()]
+        m1 = traj.masses[k]
+        end = traj.times[-1]
+        out = getattr(next((e for e in traj.force.extras
+                            if getattr(e, "label", None) == th["name"]), None),
+                      "t_out", float("inf"))
+        fired = min(end, out) - start
+        if th["isp"]:
+            ve = th["isp"] * units_G0()
+            dv = ve * math.log(m0 / m1) if m1 > 0 else float("inf")
+        else:
+            dv = th["force"] / m0 * fired
+        used = (m0 - m1) * MSUN_KG
+        secs = fired * YR_S
+        span = next(("%s %s" % (_fmt(secs / size, 4), unit)
+                     for size, unit in ((86400.0 * 365.25, "yr"), (86400.0, "day"),
+                                        (3600.0, "hour"), (60.0, "min"))
+                     if secs >= 2 * size), "%s s" % _fmt(secs, 4))
+        self.echo("  thrust: %s %s N %s of %s for %s: %s, delta-v %s km/s"
+                  % (th["name"], _fmt(th["force"] / _NEWTON, 4), th["direction"],
+                     th["ref_name"], span,
+                     ("burned %s kg" % _fmt(used, 4)) if th["isp"] else "no fuel used "
+                     "(give an `isp` to burn fuel)", _fmt(dv / _KMS, 4)))
 
     def _state_system(self, traj, node):
         """A copy of the run's system with every body where the run left it."""
@@ -4301,6 +4504,12 @@ def _sweep_worker(item):
 
 
 _KMS = 1e3 * YR_S / AU_M          # 1 km/s in AU/yr
+_NEWTON = lookup_unit("N")[0]      # 1 N in Msun AU/yr^2
+
+
+def units_G0():
+    from .physics.spacecraft import G0
+    return G0
 
 
 def _cell(v):

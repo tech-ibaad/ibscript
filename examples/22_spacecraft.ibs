@@ -1,0 +1,57 @@
+# Spacecraft: the air that brings satellites down, the shadow they fly
+# through, and an ion engine that takes weeks to do what a rocket does in
+# minutes.
+#
+# A spacecraft is an ordinary body with a few extra properties:
+#   area               its cross-section, for drag and for sunlight
+#   drag_coefficient   2.2 if left out, the usual value for a satellite
+#   reflectivity       1 absorbs all the light, 2 is a perfect mirror
+#   dry_mass           an engine stops when the craft is down to this
+# Planets made from a preset (earth, mars, venus) bring their atmosphere with
+# them; any other body can have one with `air_density 1.2 kg/m^3 scale 8 km`.
+
+# --- 1. a small satellite at 400 km --------------------------------------
+system "Low orbit" {
+  body Sun   { preset sun }
+  body Earth { preset earth }
+  body Sat   { mass 12 kg; area 0.06 m^2; reflectivity 1.3
+               orbit Earth { a 6771 km } }
+}
+
+# the Sun is in the orbit's plane here, so every orbit crosses the shadow
+simulate 3 day step 10 s using rk4 sample 1 min
+let dark = 1 - mean(series(sunlit(Sat)))
+print "in shadow {dark * 100:.1f}% of the time; the air at 400 km is {air_density(Sat) in kg/m^3:.2e}"
+let fell = 400 km - altitude(Sat, Earth)
+print "lost {fell in m:.0f} of height in 3 days"
+
+# --- 2. how long does it last from 250 km? ---------------------------------
+system "Decay" {
+  body Earth { preset earth }
+  body Sat   { mass 12 kg; area 0.06 m^2; radius 0.2 m
+               orbit Earth { a 6621 km } }
+}
+simulate 60 day step 10 s using rk4 sample 1 hour
+  until altitude(Sat) < 120 km
+print "from 250 km the satellite is down to 120 km after {time() in day:.1f}"
+
+# --- 3. an ion engine raises a probe from 7000 km to geostationary height --
+system "Spiral" {
+  body Earth { preset earth }
+  body Probe { mass 1000 kg; dry_mass 700 kg; orbit Earth { a 7000 km } }
+}
+simulate 1 hour step 30 s using rk4 sample 1 hour
+thrust Probe 0.5 N for 200 day prograde isp 3000 s
+  until semimajor(Probe, Earth) > 42164 km
+print "reached {semimajor(Probe, Earth) in km:.0f} after {time() in day:.0f} with {mass(Probe) in kg:.0f} left"
+
+# a slow spiral costs the difference of the two circular speeds (Edelbaum)
+let mu = g_const * 1 Mearth
+let edelbaum = sqrt(mu / 7000 km) - sqrt(mu / semimajor(Probe, Earth))
+let burned = 3000 s * 9.80665 m/s^2 * ln(1000 kg / mass(Probe))
+print "delta-v: {burned in km/s:.3f} burned, {edelbaum in km/s:.3f} by Edelbaum's formula"
+assert abs(burned / edelbaum - 1) < 0.01, "the rocket equation and the orbit should agree"
+
+plot orbits title "Ion-engine spiral to geostationary height" into "out/spiral.svg"
+record time() in day as "t", semimajor(Probe, Earth) in km as "a", mass(Probe) in kg as "m"
+  every 1 day into "out/spiral.csv"

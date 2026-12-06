@@ -118,17 +118,23 @@ class Symplectic(Stepper):
                     self._kick(self._a, d * dt)
         else:                                    # pefrl
             xi, lam, chi = PEFRL
+            # each force is evaluated at the time its positions belong to,
+            # which matters for forces that change in time (an engine)
+            t1 = self.t + xi * dt
+            t2 = t1 + chi * dt
+            t3 = t2 + (1 - 2 * (chi + xi)) * dt
+            t4 = t3 + chi * dt
             self._drift(xi * dt)
-            self._a = f.accel(self.pos, self.vel, self.t)
+            self._a = f.accel(self.pos, self.vel, t1)
             self._kick(self._a, (1 - 2 * lam) * dt / 2)
             self._drift(chi * dt)
-            self._a = f.accel(self.pos, self.vel, self.t)
+            self._a = f.accel(self.pos, self.vel, t2)
             self._kick(self._a, lam * dt)
             self._drift((1 - 2 * (chi + xi)) * dt)
-            self._a = f.accel(self.pos, self.vel, self.t)
+            self._a = f.accel(self.pos, self.vel, t3)
             self._kick(self._a, lam * dt)
             self._drift(chi * dt)
-            self._a = f.accel(self.pos, self.vel, self.t)
+            self._a = f.accel(self.pos, self.vel, t4)
             self._kick(self._a, (1 - 2 * lam) * dt / 2)
             self._drift(xi * dt)
         self.t += dt
@@ -424,10 +430,11 @@ class WHFast(Stepper):
         self.pos, self.vel = pos, vel
         return pos, vel
 
-    def _kick(self, h):
+    def _kick(self, h, t=None):
         pos, vel = self.state()
         self.force.evaluations += 1
-        acc = self.force.accel_interaction(pos, vel, self.centre, self.t)
+        acc = self.force.accel_interaction(pos, vel, self.centre,
+                                           self.t if t is None else t)
         for i in range(self.n):
             if i == self.centre:
                 continue
@@ -499,7 +506,7 @@ class WHFast(Stepper):
         # that of kick-drift-kick, and it costs one force evaluation, not two
         self._kepler(0.5 * dt)
         self._jump(0.5 * dt)
-        self._kick(dt)
+        self._kick(dt, self.t + 0.5 * dt)
         self._jump(0.5 * dt)
         self._kepler(0.5 * dt)
         self.t += dt

@@ -185,6 +185,41 @@ def lunar_recession():
     return abs(rate - 3.83) < 0.25, "%.2f cm/yr" % rate
 
 
+def edelbaum():
+    """A slow tangential spiral costs exactly the difference of the circular
+    speeds (Edelbaum 1961), and the rocket equation books the fuel."""
+    interp = _run("system {\n  body Earth { preset earth }\n"
+                  "  body Probe { mass 1000 kg; orbit Earth { a 7000 km } }\n}\n"
+                  "simulate 1 hour step 30 s using rk4\n"
+                  "thrust Probe 0.5 N for 20 day prograde isp 3000 s\n"
+                  "let a = semimajor(Probe, Earth)\nlet m = mass(Probe)\n")
+    mu = G * (3.00348959632e-6 + 1000 / units.MSUN_KG)
+    v0 = math.sqrt(mu / (7000e3 / units.AU_M))
+    v1 = math.sqrt(mu / interp.env["a"].value)
+    kms = units.AU_M / units.YR_S / 1e3
+    m1 = interp.env["m"].value * units.MSUN_KG
+    rocket = 3000 * 9.80665 * math.log(1000 / m1) / 1e3
+    orbit = (v0 - v1) * kms
+    return abs(orbit / rocket - 1) < 0.005, \
+        "%.4f km/s from the orbits, %.4f km/s burned" % (orbit, rocket)
+
+
+def eclipse():
+    """A circular 400 km orbit with the Sun in its plane spends asin(R/r)/pi of
+    each orbit in the Earth's shadow."""
+    a = 6771e3 / units.AU_M
+    period = 2 * math.pi * math.sqrt(a ** 3 / (G * 3.00348959632e-6))
+    interp = _run("system {\n  body Sun { preset sun }\n  body Earth { preset earth }\n"
+                  "  body Sat { mass 1000 kg; area 4 m^2; reflectivity 1.3\n"
+                  "    orbit Earth { a 6771 km } }\n}\n"
+                  "simulate %r yr step 4 s using rk4 sample 4 s\n"
+                  "let dark = 1 - mean(series(sunlit(Sat)))\n" % (3 * period))
+    got = interp.env["dark"].value
+    want = math.asin(6371.0 / 6771.0) / math.pi
+    return abs(got - want) < 0.002, "%.4f of each orbit in shadow (geometry %.4f)" % (
+        got, want)
+
+
 CASES = [
     Case("Kepler orbit at e = 0.999, 20 periods", "closes to rounding", "analytic",
          kepler_eccentric),
@@ -200,6 +235,8 @@ CASES = [
          mercury),
     Case("Tidal recession of the Moon", "3.83 cm/yr", "lunar laser ranging",
          lunar_recession),
+    Case("Low-thrust spiral", "delta-v = v0 - v1", "Edelbaum 1961", edelbaum),
+    Case("Eclipses of a 400 km orbit", "0.3900 of each orbit", "geometry", eclipse),
 ]
 
 

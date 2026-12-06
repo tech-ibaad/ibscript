@@ -3338,14 +3338,33 @@ class TestIAS15(unittest.TestCase):
         self.assertLess(ias.run.energy_drift(), 1e-11)
 
     def test_point_mass_collision_is_an_error_not_a_hang(self):
-        src = ('system { body Sun { mass 1 Msun }\n'
-               '  body A { mass 1 Mjup; orbit Sun { a 1 AU } }\n'
-               '  body B { mass 1 Mjup; orbit Sun { a 1.08 AU } } }\n'
+        # two point masses falling straight into each other: the step must
+        # shrink without end, and that has to be an error, not a frozen clock
+        src = ('system {\n  frame origin\n'
+               '  body A { mass 1 Msun; at (0, 0, 0); velocity (0, 0, 0) }\n'
+               '  body B { mass 1 Msun; at (1 AU, 0, 0); velocity (0, 0, 0) } }\n'
                'simulate 1 yr using ias15 sample 0.1 yr')
         for ctx in (python_only(), contextlib.nullcontext()):
             with ctx, self.assertRaises(PhysicsError) as e:
                 run(src)
             self.assertIn("collision", e.exception.hint)
+
+    def test_satellite_near_a_planet_far_from_the_origin(self):
+        # the classic |b6|/|a| step rule stalls here on rounding (REBOUND's
+        # adaptive_mode 0 does too); the timescale rule does not
+        src = ("system { body Sun { preset sun }\n body Earth { preset earth }\n"
+               " body Sat { mass 1000 kg; orbit Earth { a 6471 km } } }\n"
+               "simulate 1 day using ias15 sample 1 day\nlet a = semimajor(Sat, Earth)")
+        for ctx in (python_only(), contextlib.nullcontext()):
+            with ctx:
+                i = run(src)
+            self.assertLess(i.run.steps, 2000)
+            self.assertAlmostEqual(i.env["a"].value * units.AU_M / 1e3, 6471, delta=1)
+
+    def test_figure_eight_starts_with_zero_acceleration(self):
+        from ibscript import validation
+        ok, msg = validation.figure_eight()
+        self.assertTrue(ok, msg)
 
     def test_works_with_stop_events_and_extra_forces(self):
         i = run(self.KEPLER % "0.5" + 'simulate 5 yr using ias15 relativity\n'
@@ -3410,6 +3429,225 @@ class TestValidation(unittest.TestCase):
             # 2.8e-3 AU; kick-drift-kick gave twice that
             self.assertLess(err, 4e-3)
             self.assertGreater(err, 1e-3)
+
+
+class TestSpacecraft(unittest.TestCase):
+    LEO = """
+    system {
+      body Earth { preset earth }
+      body Probe { mass 1000 kg; dry_mass 600 kg; orbit Earth { a 7000 km } }
+    }
+    """
+
+    def test_force_units(self):
+        i = run("let f = 0.5 N\nlet g = f / (500 kg)\nlet h = 90 mN\n")
+        self.assertAlmostEqual(run_value(i, "g / (1 m/s^2)"), 1e-3, places=12)
+        self.assertAlmostEqual(run_value(i, "h / (1 N)"), 0.09, places=12)
+
+    def test_low_thrust_spiral_matches_edelbaum_and_the_rocket_equation(self):
+        i = run(self.LEO + "simulate 1 hour step 30 s using rk4\n"
+                "thrust Probe 0.5 N for 20 day prograde isp 3000 s\n"
+                "let a = semimajor(Probe)\nlet m = mass(Probe)")
+        mu = units.G * (3.00348959632e-6 + 1000 / units.MSUN_KG)
+        km = 1e3 / units.AU_M
+        v0 = math.sqrt(mu / (7000 * km))
+        v1 = math.sqrt(mu / i.env["a"].value)
+        g0 = 9.80665
+        used = 0.5 / (3000 * g0) * 20 * 86400                       # kg
+        m1 = i.env["m"].value * units.MSUN_KG
+        self.assertAlmostEqual(m1, 1000 - used, delta=1e-6)
+        dv_rocket = 3000 * g0 * math.log(1000 / m1)                 # m/s
+        dv_orbit = (v0 - v1) * units.AU_M / units.YR_S
+        self.assertAlmostEqual(dv_orbit / dv_rocket, 1.0, delta=0.005)
+
+    def test_engine_stops_at_the_dry_mass(self):
+        i = run(self.LEO + "simulate 1 hour step 30 s using rk4\n"
+                "thrust Probe 50 N for 30 day retrograde isp 300 s\n"
+                "let m = mass(Probe)")
+        self.assertAlmostEqual(i.env["m"].value * units.MSUN_KG, 600, delta=1e-6)
+        self.assertTrue(any("ran out of fuel" in n for n in i.run.notes))
+
+    def test_thrust_clause_and_continue_keep_the_new_mass(self):
+        i = run(self.LEO + "simulate 2 day step 30 s using rk4 thrust Probe 1 N isp 2000 s\n"
+                "continue 1 day\nlet m = mass(Probe)")
+        burned = 1.0 / (2000 * 9.80665) * 2 * 86400
+        self.assertAlmostEqual(i.env["m"].value * units.MSUN_KG, 1000 - burned, delta=1e-6)
+
+    def test_thrust_errors(self):
+        with self.assertRaises(ParseError):
+            run(self.LEO + "simulate 1 hour step 30 s\nthrust Probe 1 N prograde")
+        with self.assertRaises(UnitError):
+            run(self.LEO + "simulate 1 hour step 30 s\nthrust Probe 1 km for 1 day")
+        with self.assertRaises(IBScriptError):
+            run(self.LEO + "simulate 1 hour step 30 s\nthrust Nobody 1 N for 1 day")
+
+    def test_drag_decay_matches_the_analytic_rate(self):
+        # uniform, non-rotating air: da/dt = -rho (Cd A / m) sqrt(mu a)
+        i = run("""
+        system {
+          body Planet { mass 1 Mearth; radius 6371 km; air_density 1e-11 kg/m^3 scale 1e9 km }
+          body Sat { mass 1000 kg; area 10 m^2; drag_coefficient 2.0
+                     orbit Planet { a 6771 km } }
+        }
+        simulate 1 day step 5 s using rk4
+        let a = semimajor(Sat)
+        """)
+        mu_si = units.G_SI * (5.97217e24 + 1000)
+        a0 = 6771e3
+        rate = 1e-11 * (2.0 * 10 / 1000) * math.sqrt(mu_si * a0)      # m/s
+        got = (a0 - i.env["a"].value * units.AU_M) / 86400
+        self.assertAlmostEqual(got / rate, 1.0, delta=0.02)
+
+    def test_real_atmosphere_density_and_altitude(self):
+        i = run("""
+        system { body Earth { preset earth }
+                 body Sat { mass 400 t; area 1500 m^2; orbit Earth { a 6771 km } } }
+        simulate 1 min step 1 s using rk4
+        let h = altitude(Sat)
+        let rho = air_density(Sat)
+        """.replace("400 t", "400 tonne"))
+        self.assertAlmostEqual(i.env["h"].value * units.AU_M / 1e3, 400, delta=1)
+        rho = i.env["rho"].value / run_value(i, "1 kg/m^3")
+        self.assertAlmostEqual(rho / 3.725e-12, 1.0, delta=0.03)   # Vallado's table
+
+    def test_radiation_pressure_on_a_flat_plate(self):
+        from ibscript.physics import nbody
+        i = run("""system { body Sun { preset sun }
+                 body Sail { mass 1 kg; area 1 m^2; reflectivity 1
+                             orbit Sun { a 1 AU } } }""")
+        f = nbody.build_force(i.system)
+        bodies = i.system.bodies
+        pos = [list(b.position) for b in bodies]
+        vel = [[0.0, 0.0, 0.0] for b in bodies]
+        with_light = f.accel(pos, vel)[1]
+        f.betas = {}
+        without = f.accel(pos, vel)[1]
+        extra = math.dist(with_light, without) * units.AU_M / units.YR_S ** 2
+        # S/c at 1 AU: 3.828e26 / (4 pi AU^2) / c = 4.54e-6 m/s^2 per (m^2/kg)
+        want = 3.828e26 / (4 * math.pi * units.AU_M ** 2) / units.C_SI
+        self.assertAlmostEqual(extra / want, 1.0, delta=1e-3)
+
+    def test_shadow_fraction_of_a_low_orbit(self):
+        from ibscript.units import G
+        a = 6771e3 / units.AU_M
+        period = 2 * math.pi * math.sqrt(a ** 3 / (G * 3.00348959632e-6))
+        i = run("""system { body Sun { preset sun } body Earth { preset earth }
+                 body Sat { mass 1000 kg; area 4 m^2; reflectivity 1.3
+                            orbit Earth { a 6771 km } } }
+                 simulate %r yr step 4 s using rk4 sample 4 s
+                 let dark = 1 - mean(series(sunlit(Sat)))""" % (3 * period))
+        self.assertAlmostEqual(i.env["dark"].value, math.asin(6371 / 6771) / math.pi,
+                               delta=0.002)
+
+    def test_shadow_factor_geometry(self):
+        from ibscript.physics.spacecraft import shadow_factor
+        sun = (0.0, 0.0, 0.0)
+        # seen from p, a disc half the source's angular size, centred on it
+        p = (1.0, 0.0, 0.0)
+        occ = [(1, 0.25 * 0.00465)]      # at 0.5 AU: half the Sun's angular radius
+        pos = [sun, (0.5, 0.0, 0.0), p]
+        lit = shadow_factor(p, sun, 0.00465, occ, pos, (2, 0))
+        self.assertAlmostEqual(lit, 1 - 0.25, delta=0.01)         # annular: b^2/a^2
+        pos[1] = (0.5, 0.0, 0.01)                                # moved clear
+        self.assertEqual(shadow_factor(p, sun, 0.00465, occ, pos, (2, 0)), 1.0)
+        pos[1] = (0.5, 0.0, 0.0)
+        occ = [(1, 0.01)]                                        # much bigger: total
+        self.assertEqual(shadow_factor(p, sun, 0.00465, occ, pos, (2, 0)), 0.0)
+
+    def test_reentry_with_collisions(self):
+        i = run("""
+        system { body Earth { preset earth }
+                 body Sat { mass 1000 kg; area 20 m^2; radius 1 m
+                            orbit Earth { a 6521 km } } }
+        simulate 20 day step 5 s using rk4 collisions sample 10 min
+          until altitude(Sat) < 90 km
+        """)
+        self.assertIsNotNone(i.run.stopped_at)
+        self.assertLess(i.run.stopped_at * 365.25, 20)
+
+    def test_spacecraft_properties_are_checked(self):
+        for bad in ("area -1 m^2", "reflectivity 3", "drag_coefficient 0",
+                    "area 5 m", "air_density nowhere"):
+            with self.assertRaises(IBScriptError, msg=bad):
+                run("system { body Earth { preset earth }\n"
+                    " body S { mass 1 kg; %s; orbit Earth { a 7000 km } } }" % bad)
+
+
+class TestHarmonics(unittest.TestCase):
+    def test_acceleration_is_minus_the_gradient_of_the_potential(self):
+        from ibscript.physics.harmonics import Harmonics
+        pole = (0.1, -0.3, 0.948683)
+        h = Harmonics(0, 4.26e-5, pole, {3: -2.5e-6, 4: -1.6e-6, 5: -2.3e-7, 6: 5.4e-7},
+                      c22=1.57e-6, s22=-9.0e-7, rate=2300.0, w0=0.7)
+        masses = [3e-6, 1e-20]
+        for p1 in ((5e-5, 1e-5, 2e-5), (-1e-5, 6e-5, -3e-5), (2e-5, -2e-5, 5e-5)):
+            pos = [[0.0, 0.0, 0.0], list(p1)]
+            acc = [[0.0] * 3, [0.0] * 3]
+            h.apply(pos, None, 0.01, masses, acc)
+            step = 1e-10
+            for c in range(3):
+                up = [row[:] for row in pos]
+                dn = [row[:] for row in pos]
+                up[1][c] += step
+                dn[1][c] -= step
+                grad = (h.potential(up, masses) - h.potential(dn, masses)) / (2 * step)
+                want = -grad / masses[1]
+                self.assertAlmostEqual(acc[1][c] / want, 1.0, delta=1e-5)
+
+    def test_named_fields_are_rescaled_to_the_body_radius(self):
+        from ibscript.physics.harmonics import field_for, KM_AU
+        j2, zonal, c22, s22 = field_for("jupiter", 69911 * KM_AU)
+        self.assertAlmostEqual(j2, 1.469643e-2 * (71492 / 69911) ** 2, places=12)
+        self.assertAlmostEqual(zonal[6], 3.424e-5 * (71492 / 69911) ** 6, places=12)
+        i = run("system { body Earth { preset earth; gravity earth } }")
+        self.assertAlmostEqual(i.system.bodies[0].j2, 1.0826359e-3 * (6378.1363 / 6371) ** 2,
+                               places=12)
+        self.assertIn(3, i.system.bodies[0].zonal)
+
+    def test_energy_is_conserved_in_a_static_field(self):
+        i = run("""system { body Mars { preset mars; gravity mars }
+                 body Probe { mass 1 kg; orbit Mars { a 4000 km; e 0.1; i 60 deg } } }
+                 simulate 2 day using ias15""")
+        self.assertLess(i.run.energy_drift(), 1e-12)
+
+    def test_geostationary_satellites_drift_toward_75_east(self):
+        # C22/S22 put the stable longitudes near 75 E and 255 E (105 W). Two
+        # runs differ only in C22/S22; their difference in longitude is the
+        # sectoral pull alone, free of the daily wobble and of sampling
+        from ibscript.physics.harmonics import Harmonics
+
+        def lons(extra):
+            i = run("""system { body Earth { preset earth; gravity earth %s }
+                     body Sat { mass 1 kg
+                       orbit Earth { a 42164.2 km; i 23.4393 deg; node 0 deg; anomaly 40 deg } } }
+                     simulate 30 day using ias15 sample 0.25 day""" % extra)
+            h = next(e for e in i.run.force.extras if isinstance(e, Harmonics))
+            out = []
+            for t, p in zip(i.run.times, i.run.pos):
+                e1, e2 = h.axes(t)
+                d = [p[1][c] - p[0][c] for c in range(3)]
+                x = math.degrees(math.atan2(sum(d[c] * e2[c] for c in range(3)),
+                                            sum(d[c] * e1[c] for c in range(3))))
+                if out:
+                    x += 360 * round((out[-1] - x) / 360)
+                out.append(x)
+            return out
+        with_c22 = lons("")
+        without = lons("; c22 0; s22 0")
+        start = with_c22[0] % 360                       # about 120 E
+        self.assertTrue(100 < start < 140, start)
+        shift = with_c22[-1] - without[-1]
+        # toward 75 E means westward; at about 45 deg from the stable point the
+        # pull is near its largest, ~0.0017 deg/day^2, so ~0.77 deg in 30 days
+        self.assertLess(shift, -0.4)
+        self.assertGreater(shift, -1.2)
+
+    def test_harmonics_need_a_radius_and_a_known_field(self):
+        with self.assertRaises(IBScriptError):
+            run("system { body P { mass 1 Mearth; j3 1e-6 }\n"
+                " body S { mass 1 kg; orbit P { a 1e4 km } } }\nsimulate 1 day step 1 min")
+        with self.assertRaises(IBScriptError):
+            run("system { body P { mass 1 Mearth; radius 6000 km; gravity pluto } }")
 
 
 def run_value(interp, expr):

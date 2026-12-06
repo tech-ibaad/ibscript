@@ -416,8 +416,7 @@ API int ibs_ias15(int n, const double *mass, double soft2, double G, const int *
                     B[k * m + i] *= f;
         }
         memcpy(saved, B, sizeof(double) * IAS_ORDER * m);
-        double err, newdt, last_err = -1.0;
-        int stalls = 0;
+        double newdt;
         for (;;) {
             /* g from b (back-substitution through the triangular C) */
             for (int j = IAS_ORDER - 1; j >= 0; j--)
@@ -479,19 +478,32 @@ API int ibs_ias15(int n, const double *mass, double soft2, double G, const int *
                     break;
                 previous = change;
             }
-            double b6max = 0.0;
-            for (int i = 0; i < m; i++)
-                if (fabs(B[(IAS_ORDER - 1) * m + i]) > b6max)
-                    b6max = fabs(B[(IAS_ORDER - 1) * m + i]);
-            err = b6max / amax;
-            stalls = (last_err >= 0.0 && err > 0.5 * last_err) ? stalls + 1 : 0;
-            if (stalls >= 3) {
-                newdt = dt;        /* rounding noise: accept (as in ias15.py) */
-                break;
+            /* next step from each body's timescale (Pham, Rein & Spiegel
+             * 2024), as IAS15._next_step in ias15.py */
+            double best = INFINITY;
+            for (int p = 0; p < n; p++) {
+                double y2 = 0.0, y3 = 0.0, y4 = 0.0;
+                for (int i = 3 * p; i < 3 * p + 3; i++) {
+                    const double b0 = B[i], b1 = B[m + i], b2 = B[2 * m + i],
+                                 b3 = B[3 * m + i], b4 = B[4 * m + i], b5 = B[5 * m + i],
+                                 b6 = B[6 * m + i];
+                    const double e = a0[i] + b0 + b1 + b2 + b3 + b4 + b5 + b6;
+                    const double d1 = b0 + 2 * b1 + 3 * b2 + 4 * b3 + 5 * b4 + 6 * b5 + 7 * b6;
+                    const double d2 = 2 * b1 + 6 * b2 + 12 * b3 + 20 * b4 + 30 * b5 + 42 * b6;
+                    y2 += e * e;
+                    y3 += d1 * d1;
+                    y4 += d2 * d2;
+                }
+                if (!(y4 > 0.0) || !isfinite(y4))
+                    continue;
+                double tau2 = 2.0 * y2 / (y3 + sqrt(y4 * y2));
+                if (y3 / y4 > tau2)
+                    tau2 = y3 / y4;    /* acceleration passing through zero */
+                if (tau2 < best)
+                    best = tau2;
             }
-            last_err = err;
-            newdt = (err > 0 && isfinite(err)) ? dt * pow(tolerance / err, 1.0 / 7.0)
-                                               : dt / 0.25;
+            newdt = isfinite(best) ? sqrt(best) * dt * pow(tolerance * 5040.0, 1.0 / 7.0)
+                                   : dt / 0.25;
             if (newdt < dt * 0.25) {
                 *rejected += 1;
                 memcpy(B, saved, sizeof(double) * IAS_ORDER * m);

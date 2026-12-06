@@ -128,6 +128,7 @@ ibs validate               # check this install against classic problems
 | `19_planet_designer.ibs` | an ocean world designed layer by layer — interior, air, magnetosphere — placed in orbit, rendered, and compared with every known exoplanet |
 | `20_instability_map.ibs` | a 10 × 7 grid where every run stops the moment the planets meet; `fn`, `until`, `if` and a heatmap of the survival time |
 | `21_orbit_transfer.ibs` | a Hohmann transfer to geostationary radius with `burn`, `continue` and an `on` block, then a seeded Monte Carlo of engine errors with `repeat`; typed `fn`, a system template, `series` and `assert` |
+| `22_spacecraft.ibs` | drag on a satellite at 400 km and how long it lasts from 250 km, time in the Earth's shadow, and an ion engine spiralling out to geostationary height with `thrust`, checked against Edelbaum's formula |
 
 ## Three dimensions
 

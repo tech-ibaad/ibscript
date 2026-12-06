@@ -135,16 +135,25 @@ encounters.
 
 **IAS15** (`ias15`, Rein & Spiegel 2015) is a 15th-order implicit
 Runge–Kutta scheme on Gauss–Radau spacings, solved by predictor–corrector
-iteration. Its step is chosen so that the last term of the force polynomial,
-|b₆|/|a|, stays below the tolerance (default 1e-9): for any orbit this puts
-the truncation error below double-precision rounding. Positions and velocities
+iteration. The next step comes from each body's timescale,
+τ² = 2|a|² / (|a′|² + |a||a″|), from the acceleration and its first two
+derivatives at the end of the step (Pham, Rein & Spiegel 2024, REBOUND's
+default), times (7! ε)^(1/7) with ε = 1e-9. That keeps the truncation error
+below double-precision rounding for any orbit. Where a body's acceleration
+passes through zero, as for the middle body of the figure-eight, τ is never
+allowed below |a′|/|a″|. The original rule, |b₆|/|a| < ε, is not used: for a
+satellite near a planet an AU from the origin, rounding holds it near 1e-9
+and the step shrinks without end (REBOUND's `adaptive_mode 0` stalls the same
+way). Positions and velocities
 are summed with Kahan compensation, so the remaining error is unbiased
 rounding that grows only as the square root of the number of steps (Brouwer's
 law). Measured energy errors: 4e-16 on Earth's orbit over 100 years, 1e-15 at
 e = 0.9, 1e-13 at e = 0.999 over 50 orbits, 3e-15 across a 0.033 AU
 Jupiter–Jupiter encounter. When two point masses fall into each other the
 step would shrink below 10⁻¹⁴ yr; IAS15 stops there with an error suggesting
-`collisions` or `softening`, rather than grinding on. With point-mass gravity
+`collisions` or `softening`, rather than grinding on. A force that switches
+at a known time (an engine running dry) ends a step exactly there, since no
+adaptive step can straddle a jump. With point-mass gravity
 and no `until`, `on` or `collisions`, IAS15 runs in the compiled core.
 
 ## Forces
@@ -154,10 +163,20 @@ and no `until`, `on` or `collisions`, IAS15 runs in the compiled core.
 | Newtonian point masses | always on | direct summation, or `tree` |
 | Softening | `softening 100 AU` | Plummer softening |
 | Oblateness | `j2 1.08e-3` on a body | zonal J2 with an arbitrary spin pole, reaction included |
+| Higher harmonics | `j3`…`j6`, `c22`, `s22`, or `gravity earth` | zonal terms by Legendre recurrence; C22/S22 in the body-fixed frame turning with the body |
 | Relativity | `relativity` in the system | 1PN from the dominant mass, with back-reaction |
 | Radiation + PR drag | `beta 0.05` on a body | Burns, Lamy & Soter (1979) |
 | External potential | `potential milkyway` | see below |
 | Equilibrium tides | `k2` + `q` on a body | Mignard/Hut constant-lag, with spin evolution |
+
+**Harmonics** are tested two ways: the acceleration matches a finite-difference
+gradient of the potential to 1e-5 relative (the limit of the difference itself), and a geostationary satellite
+started 35° either side of the stable longitudes drifts toward 75° E and
+255° E (105° W), as the C22 and S22 of EGM2008 require. The published fields
+are EGM2008 (Pavlis et al. 2012), GRAIL GL0660B (Konopliv et al. 2013), GMM-3
+(Genova et al. 2016), Juno (Durante et al. 2020) and Cassini (Iess et al.
+2019), rescaled from their reference radius to the body's. Only degree 2 is
+tesseral; nothing here resolves mascons.
 
 **Potentials**: `point`, `plummer`, `hernquist`, `nfw`, `disc`
 (Miyamoto–Nagai), `logarithmic`, `isothermal`, and `milkyway` — a Hernquist
@@ -227,6 +246,48 @@ than the published ones.
 centre-of-mass frame (so a cluster orbiting inside a galaxy is judged on its own
 internal state), Lagrangian radii, mass segregation by shell, the unbound
 fraction, and the half-mass relaxation time.
+
+## Spacecraft
+
+**Drag** is a = −½ ρ (C_D A / m) |v_rel| v_rel, with v_rel the velocity
+relative to air that turns with the planet (its `rotation` about its pole).
+The Earth's density is Vallado's (2013, Table 8-4) fit to the CIRA-72
+atmosphere at mean solar activity, 0 to 1000 km. The published bands do not
+quite meet, so IBScript interpolates the logarithm of the density between
+the tabulated altitudes: it passes through every tabulated value and never
+jumps, which an adaptive integrator needs. Mars, Venus and Titan are single
+exponentials from the NASA fact sheets. Real thermospheric density changes by
+a factor of 2 to 10 over the solar cycle, so a predicted lifetime is good to
+about that factor, which is also true of every operational model.
+
+**Radiation pressure** on a flat plate is a = C_R L A / (4π c r² m), applied
+as an equivalent β = C_R L A / (4π c G M m), so it brings its tiny
+Poynting–Robertson terms with it. A source without a `luminosity` is taken to
+shine as M⁴.
+
+**Shadows** use the conical model of Montenbruck & Gill (2000, §3.4.2): from
+the craft, the source and each body with a radius are two discs on the sky,
+and the force is scaled by the fraction of the source's disc still visible.
+That gives umbra, penumbra and annular eclipses, and works for any body,
+including a moon shading a planet's satellite. The same factor dims `beta`
+forces on dust.
+
+**Thrust** is a constant force F along a direction taken afresh at every force
+evaluation, relative to the reference body. With a specific impulse the mass
+falls at F/(Isp g₀) (g₀ = 9.80665 m/s²) and the acceleration is F/m(t), exact
+in time rather than updated once per step; the engine stops at the dry mass,
+and an adaptive integrator ends a step exactly at that moment. The craft's
+own gravity keeps its starting mass for the rest of the run, which matters
+only if the craft is massive enough to pull on something.
+
+| check | IBScript | reference |
+|---|---|---|
+| Low-thrust spiral, 0.5 N for 20 days, rk4 | Δv from the orbits = Δv burned to 0.05% | Edelbaum (1961): Δv = v₀ − v₁ |
+| Ion engine 7000 km → 42164 km, 0.5 N, Isp 3000 s | 4.471 km/s, 141 kg, 96 days | 4.471 km/s by Edelbaum |
+| Uniform air, 1 day at 400 km | da/dt within 2% | −ρ (C_D A/m) √(μa) |
+| Density at 400 km | 3.73 × 10⁻¹² kg/m³ | 3.725 × 10⁻¹² (Vallado) |
+| Time in shadow, 400 km circular orbit, Sun in plane | 0.3900 | asin(R/r)/π = 0.3900 |
+| Radiation pressure at 1 AU, 1 m²/kg, C_R = 1 | 4.54 × 10⁻⁶ m/s² | L/(4π AU² c) |
 
 ## Collisions
 

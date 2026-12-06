@@ -153,6 +153,9 @@ Properties may appear in any order, separated by `;`, `,` or newlines.
 | `k2 0.299` | tidal Love number; with a `q` or a `tidal_lag` it raises equilibrium tides (alias `love`) |
 | `q 12` | tidal quality factor (alias `quality`). Or give `tidal_lag 600 s` for a constant time lag |
 | `inertia 0.3307` | moment-of-inertia factor, I = α m R², which sets how fast the spin responds (alias `moment`) |
+| `j3` … `j6` | higher zonal harmonics, unnormalised and referred to the body's `radius`; `j3` makes a field pear-shaped, north against south |
+| `c22`, `s22` | the sectoral harmonic: the equator is an ellipse, not a circle. It turns with the body's `rotation` from its prime meridian |
+| `gravity earth` | load a published field — `earth` (EGM2008, J2–J6, C22, S22), `moon` (GRAIL), `mars` (GMM-3), `jupiter` (Juno), `saturn` (Cassini) — rescaled to the body's `radius`, which must come first. Explicit `j2`… after it still win |
 | `pole (0, 0, 1)` | spin axis for `j2` (aliases `spin_axis`, `axis`); normalised for you, defaults to +z |
 | `appearance rocky` | how the 3D renderer should draw it: `star`, `rocky`, `gas`, `ice`, `moon` (aliases `look`, `type`). Inferred from mass and luminosity when omitted |
 | `surface "#4e7a3a"` | primary surface colour — land on a rocky world, the light bands on a gas giant, the photosphere on a star |
@@ -164,6 +167,11 @@ Properties may appear in any order, separated by `;`, `,` or newlines.
 | `map "mars"` | which bundled surface map to wear, or `map none` (alias `texture`). Catalogue bodies pick their own |
 | `horizons "499"` | the Horizons object id, for bodies whose name IBScript does not recognise |
 | `luminosity 1 Lsun`, `temperature 5772 K` | carried through to reports |
+| `area 4 m^2` | a spacecraft's cross-section, for drag and radiation pressure (alias `cross_section`) |
+| `drag_coefficient 2.2` | C_D; 2.2 if left out, the usual value for a satellite (alias `cd`) |
+| `reflectivity 1.3` | radiation-pressure coefficient C_R, from 1 (absorbs everything) to 2 (a mirror); with an `area`, sunlight pushes the body and planets shade it (alias `cr`) |
+| `dry_mass 600 kg` | an engine stops when the body's mass falls to this (alias `dry`) |
+| `air_density earth` | the atmosphere that drags on anything with an `area`: `earth` (tabulated to 1000 km), `mars`, `venus`, `titan`, `none`, or `air_density 1.2 kg/m^3 scale 8.5 km` for an exponential. Presets of those planets bring theirs; the air turns with the planet's `rotation` |
 
 A body whose name matches a catalogue entry (`body Earth { }`) picks up that
 preset automatically. Anything you write explicitly overrides it.
@@ -250,6 +258,26 @@ inclination while its node rotates about the pole at
     dΩ/dt = −(3/2) n J2 (R/a)² cos i / (1 − e²)²
 
 which IBScript reproduces to within 0.3% — see `examples/09_satellite_j2.ibs`.
+
+### Beyond J2
+
+`j3` to `j6`, `c22` and `s22`, or a whole published field with `gravity earth`,
+add the next terms of the expansion:
+
+    Φ = −GM/r [ 1 − Σₙ Jₙ (R/r)ⁿ Pₙ(r̂·p̂) ] − 3GMR²/r⁵ [ C22 (x′² − y′²) + 2 S22 x′y′ ]
+
+where x′, y′ are measured in the body's own turning frame. The zonal terms
+matter for frozen orbits and for how fast a low lunar orbit crashes; C22 is
+why a geostationary satellite drifts toward 75° E or 105° W unless it burns
+fuel to stay put.
+
+```
+body Earth { preset earth; gravity earth }
+body Moon  { preset moon;  gravity moon }
+```
+
+The reaction acts back on the body that owns the field, and the energy goes
+into `report energy`.
 
 ### Templates
 
@@ -652,6 +680,57 @@ simulate 2 day step 10 s
 An instantaneous burn changes the energy on purpose, so `drift()` and
 `energy_error()` measure from the last burn, not across it.
 
+### Spacecraft: engines, air and sunlight
+
+`thrust` fires an engine for a while instead of an instant. It carries the
+last run on, like `continue`, with a constant force steered along one of the
+`burn` directions:
+
+```ibscript
+system {
+  body Earth { preset earth }
+  body Probe { mass 1000 kg; dry_mass 700 kg; orbit Earth { a 7000 km } }
+}
+simulate 1 hour step 30 s using rk4
+thrust Probe 0.5 N for 200 day prograde isp 3000 s
+  until semimajor(Probe, Earth) > 42164 km
+```
+
+With an `isp` the engine burns fuel at F / (Isp g₀), so the acceleration grows
+as the craft gets lighter, and it stops when the mass reaches `dry_mass`. A
+line after the run says how long it fired, how much it burned and the Δv it
+gave. `mass(Probe)` reads the mass at any moment, and `continue` starts from
+the lighter craft. Without an `isp` no fuel is used. Every `simulate` and
+`continue` clause can follow, and the same engine can fire through a whole run
+as a clause: `simulate 30 day step 30 s thrust Probe 0.1 N retrograde isp 1600 s`.
+Several `thrust` clauses may fire at once.
+
+A body with an `area` feels **drag** from any body with `air_density`
+(presets of the Earth, Mars, Venus and Titan have theirs). The density at
+400 km is about 4 × 10⁻¹² kg/m³ at mean solar activity; real values swing by a
+factor of several with the Sun's cycle, so treat a lifetime as good to that
+factor. Give the craft a `radius` and run with `collisions` to have it hit
+the ground, or stop at an altitude:
+
+```ibscript
+simulate 60 day step 10 s using rk4 until altitude(Sat) < 120 km
+```
+
+A body with an `area` and a `reflectivity` feels **radiation pressure** from
+the brightest body, and any body with a radius in between casts a shadow with
+a proper umbra and penumbra. The same shadows dim the `beta` force on dust.
+`sunlit(Sat)` is the fraction of the Sun's disc in view, from 0 in the umbra
+to 1 in full light:
+
+```ibscript
+let dark = 1 - mean(series(sunlit(Sat)))      # the fraction of time in shadow
+simulate 10 day step 10 s on sunlit(Sat) < 0.5 { print "eclipse at {time() in hour:.2f}" }
+```
+
+Drag and an engine both change the energy on purpose, so a run with either
+does not warn about energy drift. `examples/22_spacecraft.ibs` puts all three
+together.
+
 Which integrator? For planetary systems, `whfast`; if planets may come close
 to each other, `hybrid`; for close encounters or very high eccentricity where
 you want accuracy to the last digit, `ias15` (no step or tolerance needed), or
@@ -1016,9 +1095,13 @@ an `until` condition, the step being checked:
 |---|---|
 | `time()` | the time |
 | `separation(A, B)` | distance between two bodies |
-| `distance(A [, B])`, `speed(A [, B])` | distance and speed relative to B, by default the body A orbits |
-| `eccentricity(A)`, `semimajor(A)`, `inclination(A)` | osculating elements about the body A orbits (aliases `ecc`, `sma`, `inc`) |
-| `bound(A)`, `unbound(A)` | whether that orbit is closed (`escaped` = `unbound`) |
+| `distance(A [, B])`, `speed(A [, B])` | distance and speed relative to B, by default the most massive other body |
+| `eccentricity(A [, B])`, `semimajor(A [, B])`, `inclination(A [, B])` | osculating elements about B, by default the most massive other body (aliases `ecc`, `sma`, `inc`). Give B for a satellite of a planet in a system with a star |
+| `bound(A [, B])`, `unbound(A [, B])` | whether that orbit is closed (`escaped` = `unbound`) |
+| `mass(A)` | the mass now, after any fuel an engine has burned |
+| `altitude(A [, B])` | height above B's surface, by default the nearest surface |
+| `air_density(A)` | the density of the air around A, from every body with `air_density` |
+| `sunlit(A)` | how much of the brightest body's disc A sees, 0 to 1 |
 | `energy_error()` | relative energy error so far |
 | `collisions()` | how many mergers have happened |
 
@@ -1319,11 +1402,12 @@ takes one from the script's seed, if there is one.
 | dimension | units |
 |---|---|
 | length | `m cm km AU Rsun Rearth Rjup pc kpc Mpc ly` |
-| mass | `kg g Msun Mearth Mjup Mmoon` |
+| mass | `kg g tonne Msun Mearth Mjup Mmoon` |
 | time | `s min h day yr kyr Myr Gyr` |
 | angle | `rad deg arcmin arcsec mas turn` |
 | temperature | `K` |
 | luminosity | `Lsun W` |
+| force | `N mN uN kN MN` |
 | pressure | `Pa hPa kPa MPa GPa TPa bar mbar atm` |
 | flux | `Searth`, or compounds like `W/m^2` |
 | magnetic field | `gauss mG tesla mT uT nT` |

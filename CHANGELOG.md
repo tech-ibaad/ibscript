@@ -8,6 +8,20 @@ running under every later 1.x.
 ## [Unreleased]
 
 ### Added
+- Gravity beyond J2: `j3`…`j6`, `c22` and `s22` on a body, or a published
+  field with `gravity earth|moon|mars|jupiter|saturn`. C22 turns with the
+  body, so geostationary satellites drift toward 75° E and 105° W.
+- Spacecraft: `thrust BODY FORCE for DURATION [direction] [isp T]` (also a
+  clause of `simulate` and `continue`) fires an engine with real fuel use and
+  a `dry_mass` cutoff. `area`, `drag_coefficient` and `air_density` give
+  atmospheric drag; the Earth (tabulated to 1000 km), Mars, Venus and Titan
+  presets bring their atmospheres. `reflectivity` gives radiation pressure,
+  and every body with a radius casts a shadow with umbra and penumbra.
+- `mass(A)`, `altitude(A [, B])`, `air_density(A)` and `sunlit(A)`; the
+  element functions take an optional reference body: `semimajor(Sat, Earth)`.
+- Force units `N mN uN kN MN` and the mass unit `tonne`.
+- `examples/22_spacecraft.ibs`: a decaying satellite, eclipses, and an ion
+  engine spiralling out to geostationary height.
 - `ibs validate`: seven classic problems with known answers (Pythagorean
   three-body, figure-eight, Routh's Trojan criterion, Kozai-Lidov, Mercury,
   lunar recession, e = 0.999 Kepler), checked on this install in seconds.
@@ -95,6 +109,12 @@ running under every later 1.x.
 - User functions may recurse at most 100 deep.
 
 ### Fixed
+- IAS15 chooses its steps by the Pham, Rein & Spiegel (2024) timescale rule,
+  as REBOUND now does. The older |b6| rule stalled on rounding for a
+  satellite near a planet far from the origin.
+- PEFRL evaluated every force stage at the start of the step, and WHFast's
+  kick at the start rather than the middle; this mattered only for forces
+  that change in time.
 - WHFast now steps drift-kick-drift, like REBOUND: half the error at the same
   step, and one force evaluation per step instead of two (faster too).
 - Adaptive runs (`bs`, `dp54`) whose length was not a whole number of `sample`

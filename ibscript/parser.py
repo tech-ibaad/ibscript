@@ -28,6 +28,8 @@ SIM_CLAUSES = {
     "relativity", "relativistic", "gr", "checkpoint", "checkpointing", "every",
     "resume", "continue", "restart", "until", "stop", "checking", "check", "on",
 }
+# (`thrust` is a clause too, but a line that begins with it is the `thrust`
+# statement, never the tail of the simulate above)
 
 # words that start a statement; a line beginning with one of these is never a
 # continuation of the line before
@@ -37,7 +39,7 @@ STATEMENT_WORDS = {
     "report", "show", "view", "observe", "print", "say", "for", "scan", "sweep",
     "collect", "row", "if", "else", "elif", "otherwise", "fn", "function", "def",
     "include", "import", "use", "assert", "require", "seed", "repeat",
-    "continue", "extend", "burn",
+    "continue", "extend", "burn", "thrust",
 }
 # (`stop` starts a statement inside an `on` block, but is left out of
 # STATEMENT_WORDS so that `simulate ...` may still wrap onto `stop when`)
@@ -212,6 +214,7 @@ class Parser:
             "stop": self.stop_stmt,
             "continue": self.continue_stmt, "extend": self.continue_stmt,
             "burn": self.burn_stmt, "kick": self.burn_stmt,
+            "thrust": self.thrust_stmt, "fire": self.thrust_stmt,
             "fn": self.function_def, "function": self.function_def,
             "def": self.function_def,
             "include": self.include_stmt, "import": self.include_stmt,
@@ -221,7 +224,8 @@ class Parser:
         if fn is None:
             self.error("unknown statement %r" % t.text,
                        hint="statements are: let, fn, include, system, planet, star, "
-                            "population, observer, simulate, continue, burn, record, "
+                            "population, observer, simulate, continue, burn, thrust, "
+                            "record, "
                             "observe, plot, animate, view, report, print, if, for, "
                             "repeat, collect, assert, seed")
         return fn()
@@ -447,6 +451,24 @@ class Parser:
                 self.error("expected the name of a `planet` declared earlier", tok)
             return A.Prop(line=t.line, col=t.col, key="model", value=None,
                           extra={"name": tok.value if tok.kind == STRING else tok.text})
+
+        if key in ("air_density", "air", "air_model", "density_model"):
+            tok = self.peek()
+            if tok.kind == IDENT and not is_unit(tok.text):
+                self.next()
+                return A.Prop(line=t.line, col=t.col, key="air", value=None,
+                              extra={"name": tok.text})
+            if tok.kind == STRING:
+                self.next()
+                return A.Prop(line=t.line, col=t.col, key="air", value=None,
+                              extra={"name": tok.value})
+            rho = self.expression()
+            if not self.eat_word("scale", "scale_height", "height"):
+                self.error("an exponential atmosphere needs a scale height: "
+                           "air_density 1.2 kg/m^3 scale 8.5 km")
+            self.eat_word("height")
+            return A.Prop(line=t.line, col=t.col, key="air", value=rho,
+                          extra={"scale": self.expression()})
 
         if key in ("horizons", "spk", "naif"):
             tok = self.next()
@@ -744,6 +766,48 @@ class Parser:
             node.ref = self.expect_ident("the body to measure the direction from").text
         return node
 
+    def thrust_spec(self, allow_for=False):
+        """`BODY FORCE [DIRECTION] [relative to REF] [isp T]` after `thrust`;
+        with allow_for, also `for DURATION` (the standalone statement)."""
+        body = self.expect_ident("the body whose engine fires, e.g. thrust Probe 0.5 N")
+        spec = {"line": body.line, "col": body.col, "body": body.text,
+                "force": self.expression(), "direction": "prograde", "ref": None,
+                "isp": None, "duration": None}
+        while True:
+            w = self.word()
+            if w in self.BURN_DIRECTIONS:
+                self.next()
+                spec["direction"] = self.BURN_DIRECTIONS[w]
+            elif w in ("relative", "about", "around"):
+                self.next()
+                self.eat_word("to", "of")
+                spec["ref"] = self.expect_ident("the body to steer relative to").text
+            elif w in ("isp", "specific_impulse", "exhaust"):
+                self.next()
+                spec["isp"] = self.expression()
+            elif w == "for" and allow_for and spec["duration"] is None:
+                self.next()
+                spec["duration"] = self.expression()
+            else:
+                break
+        return spec
+
+    def thrust_stmt(self):
+        """`thrust Probe 0.5 N for 3 day prograde isp 3000 s`: carry the last run
+        on for that long with the engine firing."""
+        t = self.next()
+        spec = self.thrust_spec(allow_for=True)
+        if spec["duration"] is None:
+            self.error("say how long the engine fires: thrust %s ... for 3 day"
+                       % spec["body"], t,
+                       hint="to fire an engine throughout a run, use the `thrust` "
+                            "clause of simulate or continue")
+        node = A.SimulateStmt(line=t.line, col=t.col, integrator=None)
+        node.options["continue_run"] = True
+        node.options["thrust"] = [spec]
+        node.duration = spec["duration"]
+        return self.sim_clauses(node)
+
     def sim_clauses(self, node):
         while True:
             if self.peek().kind == NEWLINE:
@@ -824,6 +888,9 @@ class Parser:
                                "true: on separation(A, B) < 1 AU { print time() }")
                 ev.body = self.block(self.statement)
                 node.events.append(ev)
+            elif w in ("thrust", "fire"):
+                self.next()
+                node.options.setdefault("thrust", []).append(self.thrust_spec())
             elif w in ("until", "stop"):
                 tok = self.next()
                 if w == "stop" and not self.eat_word("when", "if"):
@@ -1204,6 +1271,8 @@ class Parser:
         "velocity": VELOCITY, "speed": VELOCITY, "acceleration": ACCELERATION,
         "luminosity": LUMINOSITY, "power": LUMINOSITY, "pressure": PRESSURE,
         "density": DENSITY, "flux": FLUX, "irradiance": FLUX,
+        "force": (1.0, 1.0, -2.0, 0.0, 0.0), "thrust": (1.0, 1.0, -2.0, 0.0, 0.0),
+        "area": (2.0, 0.0, 0.0, 0.0, 0.0),
         "energy": (2.0, 1.0, -2.0, 0.0, 0.0), "momentum": (1.0, 1.0, -1.0, 0.0, 0.0),
         "frequency": (0.0, 0.0, -1.0, 0.0, 0.0),
         "number": DIMLESS, "dimensionless": DIMLESS, "ratio": DIMLESS, "count": DIMLESS,

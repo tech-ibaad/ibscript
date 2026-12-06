@@ -119,6 +119,8 @@ class Figure:
         self.legend = legend
         self.series = []
         self.colorbar = None
+        self.limits = None            # (x0, x1, y0, y1) instead of fitting the data
+        self.fixed_ticks = None       # (xticks, yticks) instead of choosing them
 
     # -- series -------------------------------------------------------
     def _color(self, color):
@@ -203,6 +205,8 @@ class Figure:
                     continue
                 xs.append(x)
                 ys.append(y)
+        if self.limits:
+            return self.limits
         if not xs:
             return 0.0, 1.0, 0.0, 1.0
         if any(s["kind"] == "cells" for s in self.series):
@@ -295,6 +299,8 @@ class Figure:
 
         xticks = log_ticks(x0, x1) if self.xlog else nice_ticks(x0, x1)
         yticks = log_ticks(y0, y1) if self.ylog else nice_ticks(y0, y1, 5)
+        if self.fixed_ticks:
+            xticks, yticks = self.fixed_ticks
         for v in xticks:
             X = tx(v)
             if X < ml - 1 or X > ml + pw + 1:
@@ -453,6 +459,12 @@ class Figure:
                                            edgecolor="white", linewidth=0.5))
                 ax.set_xlim(s["xs"][0], s["xs"][1])
                 ax.set_ylim(s["ys"][0], s["ys"][1])
+        if self.limits:
+            ax.set_xlim(self.limits[0], self.limits[1])
+            ax.set_ylim(self.limits[2], self.limits[3])
+        if self.fixed_ticks:
+            ax.set_xticks(self.fixed_ticks[0])
+            ax.set_yticks(self.fixed_ticks[1])
         if self.colorbar:
             from matplotlib.colors import LinearSegmentedColormap, Normalize
             import matplotlib.cm as cm

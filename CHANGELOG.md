@@ -7,7 +7,34 @@ running under every later 1.x.
 
 ## [Unreleased]
 
+### Changed
+- G M☉ is now the IAU 2015 nominal value exactly; the solar mass in kg is
+  derived from it. It was 3e-5 too large, which made every period 1.5e-5
+  short (eight minutes a year). Results of chaotic runs move accordingly.
+- WHFast that breaks down at a close encounter says to use `hybrid` or
+  `ias15`.
+
+### Fixed
+- `hybrid` (and `bs`) at a tolerance near 1e-13 no longer stalls in a deep
+  encounter: differences at rounding level no longer count as error, and a
+  step at the rounding floor is accepted.
+
 ### Added
+- Dates: `epoch "2026-12-06 14:30 UTC"` in a system (UTC, TT, TAI, TDB or GPS;
+  leap seconds counted). Catalogue planets, the Moon and the Earth's rotation
+  are set to that date. `date()` and `jd()` read the clock.
+- Satellites from two-line element sets: `tle "LINE1" "LINE2"` or
+  `tle file "stations.txt" [entry NAME|NUMBER]`, propagated by a built-in
+  SGP4/SDP4 that matches the reference implementation to 1e-7 km, turned from
+  TEME into the integration frame. Drag from the set's B* when no `area` is
+  given.
+- `latitude(A [, B])` and `longitude(A [, B])` over a body's turning surface;
+  `flattening` on a body, with WGS84 for the Earth, so `altitude()`, latitude
+  and the air density are measured over the ellipsoid.
+- `plot ground track of SAT`.
+- `examples/23_satellites.ibs`.
+- The state functions (`distance()`, `altitude()`, `date()`, ...) can be used
+  before any `simulate`, on the system as declared.
 - Gravity beyond J2: `j3`…`j6`, `c22` and `s22` on a body, or a published
   field with `gravity earth|moon|mars|jupiter|saturn`. C22 turns with the
   body, so geostationary satellites drift toward 75° E and 105° W.

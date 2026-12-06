@@ -128,6 +128,7 @@ The name is optional. Declaring a new `system` makes it the current one.
 | `relativity` | switch on the 1PN correction from the dominant mass |
 | `potential NAME { ... }` | add a smooth external field; see below. Declaring one moves the default frame to `origin` |
 | `ephemeris horizons at "2026-01-01"` | fetch real state vectors from JPL Horizons for that instant and use them as the initial conditions (`now` for today). Cached in `~/.cache/ibscript`; falls back to the mean elements, with a warning, if JPL is unreachable and nothing is cached |
+| `epoch "2026-12-06 14:30 UTC"` | the date at t = 0 (or `epoch now`). Catalogue planets and the Moon are put where they were then, and the Earth is turned to that day's sidereal time; see [Dates and satellites](#dates-and-satellites). Without one, the epoch is J2000 |
 | `from population NAME` | fill the system with the stars of a `population` (see below) |
 | `from archive "TRAPPIST-1"` | build the host star and every confirmed planet from the NASA Exoplanet Archive; cached, and it tells you which values it had to fill in |
 
@@ -170,6 +171,8 @@ Properties may appear in any order, separated by `;`, `,` or newlines.
 | `area 4 m^2` | a spacecraft's cross-section, for drag and radiation pressure (alias `cross_section`) |
 | `drag_coefficient 2.2` | C_D; 2.2 if left out, the usual value for a satellite (alias `cd`) |
 | `reflectivity 1.3` | radiation-pressure coefficient C_R, from 1 (absorbs everything) to 2 (a mirror); with an `area`, sunlight pushes the body and planets shade it (alias `cr`) |
+| `tle "1 25544U ..." "2 25544 ..."` | place a satellite from a two-line element set (or `tle file "stations.txt" [entry "ISS (ZARYA)" \| entry 25544]`); see [Dates and satellites](#dates-and-satellites) |
+| `flattening 0.00335` | (equatorial − polar) / equatorial radius; altitude and latitude are then measured over the ellipsoid. The Earth (WGS84), Mars and the giant planets have theirs |
 | `dry_mass 600 kg` | an engine stops when the body's mass falls to this (alias `dry`) |
 | `air_density earth` | the atmosphere that drags on anything with an `area`: `earth` (tabulated to 1000 km), `mars`, `venus`, `titan`, `none`, or `air_density 1.2 kg/m^3 scale 8.5 km` for an exponential. Presets of those planets bring theirs; the air turns with the planet's `rotation` |
 
@@ -731,6 +734,50 @@ Drag and an engine both change the energy on purpose, so a run with either
 does not warn about energy drift. `examples/22_spacecraft.ibs` puts all three
 together.
 
+### Dates and satellites
+
+A system can start on a date. Dates are UTC unless they name another scale
+(`TT`, `TAI`, `TDB`, `GPS`), and leap seconds are counted:
+
+```ibscript
+system {
+  epoch "2026-12-06 14:30 UTC"        # or "2026-12-06", "JD 2461381.1", "J2000", now
+  body Sun   { preset sun }
+  body Earth { preset earth; gravity earth }
+  body Moon  { preset moon }
+}
+```
+
+With an epoch, the catalogue planets follow JPL's mean elements and their rates
+to that date (good to arcminutes from 1800 to 2050), the Moon the main terms of
+its lunar theory (0.1°), and the Earth turns from that day's true pole and
+Greenwich sidereal time, so `longitude()` and `latitude()` are geographic.
+Without an epoch everything stays as it was at J2000, as before.
+
+A satellite can be placed from a **two-line element set** as CelesTrak or
+Space-Track publish them:
+
+```ibscript
+body ISS { tle "1 25544U 98067A   26339.50000000  .00016717  00000-0  30000-3 0  9996"
+               "2 25544  51.6400 200.0000 0005000  90.0000 270.0000 15.50000000400008" }
+body GPS { tle file "gps-ops.txt" entry "GPS BIIR-2  (PRN 13)" }
+```
+
+SGP4 (Vallado et al. 2006, deep-space terms included) gives the state at the
+system's epoch, which the first TLE sets if the system has none; it is turned
+from TEME into the integration frame about the Earth, and from there the
+integrator takes over with whatever forces you gave. A TLE does not say how
+heavy a satellite is: give `mass` (1 tonne if left out). Without an `area` the
+drag comes from the set's B\* drag term. Checksums are checked.
+
+```ibscript
+simulate 3 hour using ias15 sample 20 s
+print "{date()}: {latitude(ISS) in deg:.2f}, {longitude(ISS) in deg:.2f}"
+plot ground track of ISS into "track.svg"
+```
+
+`examples/23_satellites.ibs` follows the station for a day.
+
 Which integrator? For planetary systems, `whfast`; if planets may come close
 to each other, `hybrid`; for close encounters or very high eccentricity where
 you want accuracy to the last digit, `ias15` (no step or tolerance needed), or
@@ -860,6 +907,7 @@ view orbits into "scene.html" trail 400
 | `light curve` | `lightcurve` | last `observe light curve` |
 | `radial velocity` | `rv` | last `observe radial velocity` |
 | `sky` | `sky track` | last `observe sky track` |
+| `ground track` | `groundtrack` | last `simulate`: latitude against longitude of each body named with `of`, over the surface it circles |
 | `hr diagram` | `hr` | a `population` |
 | `mass function` | `imf` | a `population` |
 | `cluster` | | a `population` |
@@ -1088,8 +1136,9 @@ a `collect` row worth having:
 | `stopped()` | 1 if an `until` condition ended the run early |
 | `stop_time()` | when the run ended: the moment `until` fired, or the full duration if it never did |
 
-These read the **current state**: the last step of the finished run, or, inside
-an `until` condition, the step being checked:
+These read the **current state**: the last step of the finished run, inside
+an `until` condition the step being checked, or before any run the system as
+declared:
 
 | function | gives |
 |---|---|
@@ -1099,7 +1148,10 @@ an `until` condition, the step being checked:
 | `eccentricity(A [, B])`, `semimajor(A [, B])`, `inclination(A [, B])` | osculating elements about B, by default the most massive other body (aliases `ecc`, `sma`, `inc`). Give B for a satellite of a planet in a system with a star |
 | `bound(A [, B])`, `unbound(A [, B])` | whether that orbit is closed (`escaped` = `unbound`) |
 | `mass(A)` | the mass now, after any fuel an engine has burned |
-| `altitude(A [, B])` | height above B's surface, by default the nearest surface |
+| `altitude(A [, B])` | height above B's surface, by default the nearest surface; over its ellipsoid if it has a `flattening` |
+| `latitude(A [, B])`, `longitude(A [, B])` | where A is over B's turning surface: geodetic latitude, east longitude from B's prime meridian |
+| `date()` | the date and time now, as text in UTC: `"2026-12-06 14:30:00 UTC"` |
+| `jd()` | the Julian date now (TDB) |
 | `air_density(A)` | the density of the air around A, from every body with `air_density` |
 | `sunlit(A)` | how much of the brightest body's disc A sees, 0 to 1 |
 | `energy_error()` | relative energy error so far |

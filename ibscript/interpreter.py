@@ -9,6 +9,7 @@ from . import ast_nodes as A
 from . import catalog
 from . import archive as _archive
 from . import horizons as _horizons
+from . import timescales
 from .charts import MUTED as MUTED_MARK, PALETTE, Figure, animated_orbits_svg
 from .render3d import build_scene, has_texture as render_has_texture, write_scene_html
 from .scene3d import Scene3D, animated_scene3d_svg
@@ -37,7 +38,7 @@ class Body:
                  "horizons", "xaxis", "phase0", "map", "cloudy", "preset_name",
                  "beta", "k2", "tidal_q", "tidal_lag", "inertia_factor", "world",
                  "area", "drag_coefficient", "reflectivity", "dry_mass", "air",
-                 "zonal", "c22", "s22")
+                 "zonal", "c22", "s22", "flattening")
 
     def __init__(self, name):
         self.name = name
@@ -78,6 +79,7 @@ class Body:
         self.zonal = {}               # {n: Jn} for n >= 3, about `radius`
         self.c22 = 0.0                # sectoral harmonic, unnormalised
         self.s22 = 0.0
+        self.flattening = 0.0         # (a - c) / a, for altitude and latitude
 
     def appearance(self):
         """star / gas / ice / moon / rocky, inferred from the physics if unset."""
@@ -104,7 +106,8 @@ class SystemDef:
         self.archive = None
         self.ephemeris = None          # (source, epoch) once resolved
         self.epoch_label = None
-        self.epoch_jd = 2451545.0      # J2000 unless an ephemeris says otherwise
+        self.epoch_jd = 2451545.0      # TDB Julian date at t = 0: J2000 unless set
+        self.epoch_explicit = False    # set by `epoch`, an ephemeris, or a TLE
 
     def by_name(self, name):
         for b in self.bodies:
@@ -130,6 +133,30 @@ class SystemDef:
                     % exclude)
             raise RuntimeError_("the system %r has no bodies" % self.name)
         return best
+
+
+class _DeclaredState:
+    """The system as declared, read like the last snapshot of a run: what the
+    state functions see before anything has been simulated."""
+
+    def __init__(self, sysdef):
+        self.system = sysdef
+        self.names = [b.name for b in sysdef.bodies]
+        self.index = {n.lower(): k for k, n in enumerate(self.names)}
+        self.pos = [[list(b.position) for b in sysdef.bodies]]
+        self.vel = [[list(b.velocity) for b in sysdef.bodies]]
+        self.masses = [b.mass for b in sysdef.bodies]
+        self.radii = [b.radius or 0.0 for b in sysdef.bodies]
+        self.times = [0.0]
+        self.gone = {}
+        self.collisions = []
+
+    def body_index(self, name):
+        try:
+            return self.index[name.lower()]
+        except KeyError:
+            raise PhysicsError("no body named %r in this system (have: %s)"
+                               % (name, ", ".join(self.names))) from None
 
 
 class StarDef:
@@ -552,7 +579,7 @@ class Interpreter(WorldsMixin):
                   "final_i", "min_separation", "max_separation", "separation",
                   "distance", "speed", "eccentricity", "ecc", "semimajor", "sma",
                   "inclination", "inc", "bound", "unbound", "escaped",
-                  "mass", "altitude", "air_density", "sunlit"}
+                  "mass", "altitude", "air_density", "sunlit", "longitude", "latitude"}
 
     def _body_names(self):
         traj = self.live or self.run
@@ -1201,16 +1228,20 @@ class Interpreter(WorldsMixin):
     LIVE_FUNCS = {"time", "separation", "distance", "speed", "eccentricity", "ecc",
                   "semimajor", "sma", "inclination", "inc", "bound", "unbound",
                   "escaped", "energy_error", "collisions", "mass", "altitude",
-                  "air_density", "sunlit"}
+                  "air_density", "sunlit", "longitude", "latitude", "date", "jd"}
 
     def live_function(self, name, args, node):
         """Read the latest snapshot: the one a running `until` is checking, or
         the end of the last run."""
         traj = self.live or self.run
+        if traj is None and self.system is not None and name not in (
+                "energy_error", "collisions"):
+            traj = _DeclaredState(self.system)
         if traj is None:
             self.fail("`%s()` needs a simulation first" % name, node,
                       hint="use it after `simulate`, or inside its `until` condition")
         nargs = {"time": (0, 0), "energy_error": (0, 0), "collisions": (0, 0),
+                 "date": (0, 0), "jd": (0, 0), "longitude": (1, 2), "latitude": (1, 2),
                  "separation": (2, 2), "distance": (1, 2), "speed": (1, 2),
                  "altitude": (1, 2), "eccentricity": (1, 2), "ecc": (1, 2),
                  "semimajor": (1, 2), "sma": (1, 2), "inclination": (1, 2),
@@ -1225,6 +1256,11 @@ class Interpreter(WorldsMixin):
                 self.fail("%s() takes body names, e.g. %s(\"Earth\")" % (name, name), node)
         if name == "time":
             return Quantity(traj.times[-1], TIME)
+        if name in ("date", "jd"):
+            jd = getattr(traj.system, "epoch_jd", 2451545.0) + traj.times[-1] * 365.25
+            if name == "jd":
+                return Quantity(jd)
+            return timescales.format_utc(jd)
         if name == "collisions":
             return Quantity(float(len(traj.collisions)))
         if name == "energy_error":
@@ -1246,7 +1282,7 @@ class Interpreter(WorldsMixin):
                 self.fail(exc.message, node)
 
         k = index(args[0])
-        if name in ("mass", "altitude", "air_density", "sunlit"):
+        if name in ("mass", "altitude", "air_density", "sunlit", "longitude", "latitude"):
             return self._craft_function(name, traj, k, args, index, node)
         if len(args) == 2:
             ref = index(args[1])
@@ -1292,25 +1328,31 @@ class Interpreter(WorldsMixin):
         bodies = {b.name.lower(): b for b in traj.system.bodies}
         gone = getattr(traj, "gone", {})
         live = [j for j in range(len(traj.names)) if j not in gone and j != k]
-        if name == "altitude":
+        if name in ("altitude", "longitude", "latitude"):
             if len(args) == 2:
                 ref = index(args[1])
                 if not traj.radii[ref]:
-                    self.fail("%s has no radius, so there is no altitude above it"
-                              % traj.names[ref], node)
+                    self.fail("%s has no radius, so there is no %s above it"
+                              % (traj.names[ref], name), node)
             else:
                 solid = [j for j in live if traj.radii[j]]
                 if not solid:
-                    self.fail("altitude() needs a body with a radius to measure from",
+                    self.fail("%s() needs a body with a radius to measure from" % name,
                               node)
                 ref = min(solid, key=lambda j: math.dist(pos[k], pos[j]) - traj.radii[j])
-            return Quantity(math.dist(pos[k], pos[ref]) - traj.radii[ref], LENGTH)
+            lat, lon, h = self.surface_coordinates(bodies.get(traj.names[ref].lower()),
+                                                   traj.radii[ref], pos[k], pos[ref], t,
+                                                   name != "altitude", node)
+            if name == "altitude":
+                return Quantity(h, LENGTH)
+            return Quantity(lat if name == "latitude" else lon, ANGLE)
         if name == "air_density":
             airs = []
             for j in live:
                 b = bodies.get(traj.names[j].lower())
                 if b is not None and getattr(b, "air", None) and traj.radii[j]:
-                    airs.append((j, b.air, traj.radii[j], None))
+                    airs.append((j, craft.flattened(b.air, b.flattening), traj.radii[j],
+                                 getattr(b, "pole", None)))
             return Quantity(craft.air_density(pos, airs, k) * KG_M3, DENSITY)
         # sunlit: the fraction of the brightest body's disc in view
         lum = [(getattr(bodies.get(traj.names[j].lower()), "luminosity", None) or 0.0, j)
@@ -1322,6 +1364,40 @@ class Interpreter(WorldsMixin):
         occ = [(j, traj.radii[j]) for j in live if j != src and traj.radii[j]]
         return Quantity(craft.shadow_factor(pos[k], pos[src], traj.radii[src] or 0.0,
                                             occ, pos, (k, src)))
+
+    def surface_coordinates(self, body, radius, p, centre, t, need_frame, node):
+        """(latitude, east longitude, height) of point p over `body` at time t.
+        Latitude is geodetic over the body's ellipsoid (WGS84 for the Earth);
+        longitude is measured from its prime meridian, which turns with it."""
+        f = getattr(body, "flattening", 0.0) or 0.0
+        d = [p[c] - centre[c] for c in range(3)]
+        pole = getattr(body, "pole", None) or (0.0, 0.0, 1.0)
+        n = math.sqrt(sum(c * c for c in pole)) or 1.0
+        pole = tuple(c / n for c in pole)
+        xaxis = getattr(body, "xaxis", None)
+        if xaxis is None:
+            if need_frame and not getattr(body, "rotation", 0.0):
+                self.fail("%s has no prime meridian to measure longitude from: give it "
+                          "a `rotation` (a catalogue body has one already)"
+                          % (body.name if body else "that body"), node)
+            helper = (1.0, 0.0, 0.0) if abs(pole[0]) < 0.9 else (0.0, 1.0, 0.0)
+            dt_ = sum(helper[c] * pole[c] for c in range(3))
+            xaxis = [helper[c] - dt_ * pole[c] for c in range(3)]
+            m = math.sqrt(sum(c * c for c in xaxis))
+            xaxis = tuple(c / m for c in xaxis)
+        third = (pole[1] * xaxis[2] - pole[2] * xaxis[1],
+                 pole[2] * xaxis[0] - pole[0] * xaxis[2],
+                 pole[0] * xaxis[1] - pole[1] * xaxis[0])
+        rot = getattr(body, "rotation", 0.0) or 0.0
+        w = (getattr(body, "phase0", 0.0) or 0.0) + (2 * math.pi * t / rot if rot else 0.0)
+        cw, sw = math.cos(w), math.sin(w)
+        e1 = tuple(cw * xaxis[c] + sw * third[c] for c in range(3))
+        e2 = tuple(-sw * xaxis[c] + cw * third[c] for c in range(3))
+        x = sum(d[c] * e1[c] for c in range(3))
+        y = sum(d[c] * e2[c] for c in range(3))
+        z = sum(d[c] * pole[c] for c in range(3))
+        a = radius / (1.0 - f / 3.0) if f else radius     # equatorial, from the mean
+        return timescales.geodetic(x, y, z, a, f)
 
     # -- quantity extraction -------------------------------------------
     def q(self, node_value, dims, what, node=None):
@@ -1939,6 +2015,12 @@ class Interpreter(WorldsMixin):
                 sysdef.relativity = True
             elif opt.key == "potential":
                 sysdef.potentials.append(self.build_potential(opt))
+            elif opt.key == "epoch":
+                if sysdef.epoch_explicit:
+                    self.fail("the system's date is given twice", opt)
+                sysdef.epoch_jd = self.date_value(opt.extra["date"], opt)
+                sysdef.epoch_explicit = True
+                sysdef.epoch_label = timescales.format_utc(sysdef.epoch_jd)
             elif opt.key == "ephemeris":
                 src = opt.extra.get("source")
                 if src not in ("horizons", "jpl"):
@@ -1954,9 +2036,25 @@ class Interpreter(WorldsMixin):
                           hint="system settings are: units { }, frame, relativity, "
                                "potential NAME { }, tides via a body's k2, "
                                "ephemeris horizons at \"YYYY-MM-DD\", "
+                               "epoch \"YYYY-MM-DD hh:mm UTC\", "
                                "from population NAME, from archive \"HOST\"")
+        if sysdef.ephemeris and sysdef.epoch_explicit:
+            self.fail("give the date once: `ephemeris horizons at DATE` sets the epoch "
+                      "itself", node)
+        if not sysdef.epoch_explicit and not sysdef.ephemeris:
+            # a satellite's element set dates the whole system
+            for decl in node.bodies:
+                tle_prop = next((p for p in decl.props if p.key == "tle"), None)
+                if tle_prop is not None:
+                    tle = self.load_tle(tle_prop, decl.name)
+                    sysdef.epoch_jd = timescales.to_tdb(tle.epoch_jd, "UTC")
+                    sysdef.epoch_explicit = True
+                    sysdef.epoch_label = timescales.format_utc(sysdef.epoch_jd, 3)
+                    break
         for decl in node.bodies:
             sysdef.bodies.append(self.build_body(decl, sysdef))
+        if sysdef.epoch_explicit:
+            self.orient_at_epoch(sysdef)
         if not sysdef.bodies:
             self.fail("system %r has no bodies" % sysdef.name, node)
         for i, b in enumerate(sysdef.bodies):
@@ -1978,6 +2076,131 @@ class Interpreter(WorldsMixin):
         self.systems[sysdef.name.lower()] = sysdef
         self.system = sysdef
         return sysdef
+
+    def date_value(self, text, node):
+        """TDB Julian date of a written date, or of `now`."""
+        if text in ("now", "today"):
+            import time
+            jd = 2440587.5 + time.time() / 86400.0
+            if text == "today":
+                jd = math.floor(jd - 0.5) + 0.5
+            return timescales.to_tdb(jd, "UTC")
+        try:
+            return timescales.parse(text)
+        except timescales.DateError as exc:
+            self.fail(str(exc), node)
+
+    def orient_at_epoch(self, sysdef):
+        """Turn every catalogue body to its orientation at the epoch: the Earth
+        precisely (true pole of date, Greenwich sidereal time), the rest by
+        their IAU rotation rates from J2000."""
+        days = sysdef.epoch_jd - 2451545.0
+        for b in sysdef.bodies:
+            if not (b.xaxis and b.rotation):
+                continue
+            if b.preset_name == "earth":
+                pole, xaxis, w0 = timescales.earth_orientation(sysdef.epoch_jd)
+                b.pole = catalog._equ_to_ecl(pole)
+                b.xaxis = catalog._equ_to_ecl(xaxis)
+                b.phase0 = w0
+                b.rotation = 2 * math.pi / timescales.EARTH_RATE / 365.25
+            else:
+                b.phase0 = (b.phase0 + 2 * math.pi * (days / 365.25) / b.rotation) \
+                    % (2 * math.pi)
+
+    def load_tle(self, prop, body_name):
+        """The element set a `tle` property names, parsed and checked."""
+        from .physics import sgp4
+        cache = self.__dict__.setdefault("_tle_cache", {})
+        if id(prop) in cache:
+            return cache[id(prop)]
+        try:
+            if "lines" in prop.extra:
+                tle = sgp4.parse(*prop.extra["lines"], name=body_name)
+            else:
+                base = os.path.dirname(os.path.abspath(self.filename)) if self.filename \
+                    else os.getcwd()
+                path = prop.extra["file"]
+                path = path if os.path.isabs(path) else os.path.join(base, path)
+                try:
+                    with open(path) as fh:
+                        sets = sgp4.read_file(fh.read())
+                except OSError as exc:
+                    self.fail("cannot read the TLE file %r: %s"
+                              % (prop.extra["file"], exc.strerror or exc), prop)
+                tle = self._pick_tle(sets, prop.extra.get("entry"), body_name, prop)
+        except sgp4.SGP4Error as exc:
+            self.fail("%s: %s" % (body_name, exc), prop, cls=PhysicsError)
+        cache[id(prop)] = tle
+        return tle
+
+    def _pick_tle(self, sets, entry, body_name, prop):
+        if not sets:
+            self.fail("the TLE file %r holds no element sets" % prop.extra["file"], prop)
+
+        def key(text):
+            return "".join(c for c in str(text).lower() if c.isalnum())
+        if entry is not None and str(entry).strip().isdigit():
+            want = str(int(str(entry).strip()))
+            hits = [t for t in sets if t.satnum.strip().lstrip("0") == want.lstrip("0")
+                    or t.satnum.strip() == str(entry).strip()]
+            what = "catalogue number %s" % entry
+        else:
+            if entry is None and len(sets) == 1:
+                return sets[0]
+            want = key(entry if entry is not None else body_name)
+            hits = [t for t in sets if key(t.name) == want]
+            if not hits:
+                hits = [t for t in sets if want and key(t.name).startswith(want)]
+            what = "a satellite named %r" % (entry if entry is not None else body_name)
+        if not hits:
+            names = ", ".join(repr(t.name or t.satnum) for t in sets[:6])
+            more = " and %d more" % (len(sets) - 6) if len(sets) > 6 else ""
+            self.fail("the TLE file %r has no %s" % (prop.extra["file"], what), prop,
+                      hint="it holds %s%s; pick one with `entry \"NAME\"` or "
+                           "`entry NUMBER`" % (names, more))
+        if len(hits) > 1:
+            self.fail("%s matches %d element sets in %r" % (what, len(hits),
+                      prop.extra["file"]), prop,
+                      hint="name it exactly with `entry \"NAME\"`, or by number")
+        return hits[0]
+
+    def place_from_tle(self, body, tle, sysdef, prop, mass_given):
+        """Position and velocity of a satellite from its element set, propagated
+        by SGP4 to the system's epoch and turned from TEME into ecliptic J2000
+        about the Earth."""
+        from .physics import sgp4
+        earth = next((b for b in sysdef.bodies if b.preset_name == "earth"), None) \
+            or sysdef.by_name("Earth")
+        if earth is None:
+            self.fail("%s has a TLE, which places it around the Earth: declare "
+                      "`body Earth { preset earth }` above it" % body.name, prop)
+        minutes = (timescales.tdb_to_utc(sysdef.epoch_jd) - tle.epoch_jd) * 1440.0
+        try:
+            r, v = tle.state(minutes)
+        except sgp4.SGP4Error as exc:
+            self.fail("%s: %s, %.1f days from the element set's epoch"
+                      % (body.name, exc, minutes / 1440.0), prop, cls=PhysicsError)
+        m = timescales.teme_to_j2000(sysdef.epoch_jd)
+        r = catalog._equ_to_ecl(timescales.apply(m, r))
+        v = catalog._equ_to_ecl(timescales.apply(m, v))
+        km = 1e3 / AU_M
+        body.position = tuple(r[k] * km + earth.position[k] for k in range(3))
+        body.velocity = tuple(v[k] * km * YR_S + earth.velocity[k] for k in range(3))
+        if not mass_given:
+            body.mass = 1000.0 / MSUN_KG
+        note = ""
+        if not body.area and tle.bstar > 0:
+            # B* = rho0 Cd A / (2 m), with rho0 = 0.15696615 kg/m^2 per Earth radius
+            cd = body.drag_coefficient or 2.2
+            cda_m = 2.0 * tle.bstar / 0.15696615          # m^2/kg
+            body.area = cda_m * body.mass * MSUN_KG / cd / AU_M ** 2
+            note = "; drag from its B*: Cd A/m = %.3g m^2/kg" % cda_m
+        days = minutes / 1440.0
+        self.echo("tle: %s (%s), elements of %s%s%s" % (
+            body.name, tle.satnum.strip(), timescales.format_utc(
+                timescales.to_tdb(tle.epoch_jd, "UTC")),
+            "" if abs(days) < 1e-9 else ", propagated %+.2f days by SGP4" % days, note))
 
     def apply_ephemeris(self, sysdef, node):
         """Replace mean-element state vectors with real ones from JPL Horizons."""
@@ -2005,11 +2228,8 @@ class Interpreter(WorldsMixin):
             sysdef.ephemeris = None
             sysdef.epoch_label = None
             return
-        days = sysdef.epoch_jd - 2451545.0
-        for b in sysdef.bodies:
-            if b.xaxis and b.rotation:
-                b.phase0 = (b.phase0 + 2 * math.pi * (days / 365.25) / b.rotation) \
-                    % (2 * math.pi)
+        sysdef.epoch_explicit = True
+        self.orient_at_epoch(sysdef)
         self.echo("ephemeris: JPL Horizons at %s, heliocentric ecliptic J2000 - "
                   "%d bodies (%s)" % (epoch, len(done), ", ".join(done)))
         if missed:
@@ -2133,18 +2353,37 @@ class Interpreter(WorldsMixin):
             if "temperature" in preset:
                 body.temperature = preset["temperature"]
             body.air = AirModel.named(body.preset_name or "")
+            body.flattening = catalog.FLATTENING.get(body.preset_name or "", 0.0)
             explicit = {pr.key for pr in decl.props}
-            if ("orbit" in preset and sysdef.by_name(preset.get("parent", ""))
-                    and not (explicit & {"at", "velocity", "orbit"})):
-                orbit_spec = (preset["parent"], dict(preset["orbit"]), None)
+            parent = sysdef.by_name(preset.get("parent", ""))
+            if ("orbit" in preset and parent
+                    and not (explicit & {"at", "velocity", "orbit", "tle"})):
+                orbit = dict(preset["orbit"])
+                if sysdef.epoch_explicit:
+                    # where it really is on that date, not where it was at J2000
+                    if body.preset_name == "moon":
+                        orbit = {"_state": catalog.moon_state(sysdef.epoch_jd)}
+                    else:
+                        orbit = catalog.elements_at(
+                            body.preset_name, sysdef.epoch_jd,
+                            G * (parent.mass + preset.get("mass", 0.0))) or orbit
+                orbit_spec = (preset["parent"], orbit, None)
 
         world_blocks, world_model = [], None
+        tle_prop = None
         for p in decl.props:
             key = p.key
             if key == "preset":
                 continue
             elif key == "planet_block":
                 world_blocks.append((p.extra["kind"], p.extra["items"]))
+            elif key == "tle":
+                tle_prop = p
+            elif key in ("flattening", "oblateness_shape"):
+                f = self.q(p.value, DIMLESS, "flattening of %s" % body.name, p)
+                if not 0.0 <= f < 1.0:
+                    self.fail("a flattening is between 0 (a sphere) and 1", p)
+                body.flattening = f
             elif key == "model":
                 world_model = p.extra["name"]
             elif key == "mass":
@@ -2309,12 +2548,18 @@ class Interpreter(WorldsMixin):
                                "rotation, tilt, horizons, map, beta, k2, q, "
                                "tidal_lag, inertia, area, drag_coefficient, "
                                "reflectivity, dry_mass, air_density, j3..j6, c22, "
-                               "s22, gravity, model, interior {}, "
+                               "s22, gravity, flattening, tle, model, interior {}, "
                                "atmosphere {}, surface {}")
 
         if orbit_spec and (has_pos or circular_around):
             self.fail("%s has both an `orbit` block and an explicit position/velocity"
                       % body.name, decl)
+        if tle_prop is not None:
+            if orbit_spec or has_pos or has_vel:
+                self.fail("%s has a TLE, which already gives its orbit: leave out "
+                          "`orbit`, `at` and `velocity`" % body.name, tle_prop)
+            self.place_from_tle(body, self.load_tle(tle_prop, body.name), sysdef,
+                                tle_prop, any(q.key == "mass" for q in decl.props))
 
         if orbit_spec:
             parent_name, elements, pnode = orbit_spec
@@ -2323,7 +2568,12 @@ class Interpreter(WorldsMixin):
                 self.fail("%s orbits %r, which is not defined above it"
                           % (body.name, parent_name), pnode or decl,
                           hint="declare the central body before the ones that orbit it")
-            self.apply_orbit(body, parent, elements, pnode or decl)
+            if "_state" in elements:
+                r, v = elements["_state"]
+                body.position = tuple(r[k] + parent.position[k] for k in range(3))
+                body.velocity = tuple(v[k] + parent.velocity[k] for k in range(3))
+            else:
+                self.apply_orbit(body, parent, elements, pnode or decl)
         elif circular_around:
             parent_name, pnode = circular_around
             parent = sysdef.by_name(parent_name)
@@ -3393,6 +3643,48 @@ class Interpreter(WorldsMixin):
         self.outputs.append(path)
         self.echo("wrote %s" % node.path)
 
+    def ground_track_figure(self, node, title):
+        """Latitude against longitude over the body each subject circles."""
+        traj = self.need_run(node, "`plot ground track`")
+        names = node.subjects
+        if not names:
+            self.fail("say whose ground track: `plot ground track of ISS`", node)
+        bodies = {b.name.lower(): b for b in traj.system.bodies}
+        fig = Figure(title=title, xlabel="longitude [deg]", ylabel="latitude [deg]",
+                     width=920, height=520)
+        fig.limits = (-180.0, 180.0, -90.0, 90.0)
+        fig.fixed_ticks = (list(range(-180, 181, 60)), list(range(-90, 91, 30)))
+        fig.hline(0.0)
+        over = None
+        for name in names:
+            try:
+                k = traj.body_index(name)
+            except PhysicsError as exc:
+                self.fail(exc.message, node)
+            first = traj.pos[0]
+            solid = [j for j in range(len(traj.names))
+                     if j != k and traj.radii[j] and j not in getattr(traj, "gone", {})]
+            if not solid:
+                self.fail("a ground track needs a body with a radius to be over", node)
+            ref = min(solid, key=lambda j: math.dist(first[k], first[j]) - traj.radii[j])
+            over = traj.names[ref]
+            xs, ys = [], []
+            for t, p in zip(traj.times, traj.pos):
+                lat, lon, _h = self.surface_coordinates(
+                    bodies.get(over.lower()), traj.radii[ref], p[k], p[ref], t, True, node)
+                lon = math.degrees(lon)
+                if xs and abs(lon - xs[-1]) > 180:
+                    # crossing the antimeridian: lift the pen
+                    fig.line(xs, ys, color=traj.colors[k], width=1.4)
+                    xs, ys = [], []
+                xs.append(lon)
+                ys.append(math.degrees(lat))
+            fig.line(xs, ys, color=traj.colors[k], width=1.4, label=name)
+            fig.scatter([xs[-1]], [ys[-1]], color=traj.colors[k], size=4)
+        if not title:
+            fig.title = "Ground track of %s over %s" % (", ".join(names), over)
+        return fig
+
     def build_figure(self, node):
         kind = node.kind
         opts = node.options
@@ -3482,6 +3774,8 @@ class Interpreter(WorldsMixin):
                          label="%s about %s" % (name, about),
                          color=traj.colors[traj.body_index(name)])
             return fig
+        if kind == "groundtrack":
+            return self.ground_track_figure(node, title)
         if kind == "megno":
             res = self.obs.get("megno")
             if res is None:

@@ -12,7 +12,7 @@ from ..errors import IBScriptError, PhysicsError
 from ..units import C as C_LIGHT, G, LSUN
 from . import integrators as _int
 from .forces import (ForceModel, NUMPY_MIN_BODIES, newtonian_potential)
-from .spacecraft import G0, Drag, Thrust
+from .spacecraft import flattened, G0, Drag, Thrust
 from .harmonics import Harmonics
 
 try:                                        # pragma: no cover
@@ -357,6 +357,7 @@ def build_force(system, softening=0.0, relativity=False, potentials=(),
         norm = math.sqrt(sum(c * c for c in pole)) or 1.0
         period = getattr(b, "rotation", 0.0)
         rate = (2.0 * math.pi / period) if period else 0.0
+        model = flattened(model, getattr(b, "flattening", 0.0))
         airs.append((i, model, b.radius, tuple(rate * c / norm for c in pole)))
     if craft and airs:
         extras.append(Drag(craft, airs))
@@ -722,11 +723,17 @@ def _integrate(traj, stepper, force, system, duration, dt, adaptive, start_t, sa
             try:
                 stepper.run_fast(dt, k)
             except FloatingPointError:
+                closest = getattr(stepper, "closest_hill", float("inf"))
+                if closest < 3.0:
+                    hint = ("two bodies came within %.2f mutual Hill radii, where the "
+                            "Wisdom-Holman split into Kepler orbits fails: use "
+                            "`using hybrid`, or `using ias15`" % closest)
+                else:
+                    hint = ("usually a close encounter the step cannot resolve; use a "
+                            "smaller `step`, `softening`, or `using ias15`")
                 raise PhysicsError(
                     "the integration broke down near t = %g yr: positions or "
-                    "velocities became infinite or undefined" % stepper.t,
-                    hint="usually a close encounter the step cannot resolve; use a "
-                         "smaller `step`, `softening`, or `using bs tolerance 1e-12`")
+                    "velocities became infinite or undefined" % stepper.t, hint=hint)
             step += k
             steps += k
             if step % every == 0 or step == nsteps:

@@ -53,6 +53,7 @@ class AirModel:
     def __init__(self, name, table):
         self.name = name
         self.table = table               # ((h0 km, rho0 kg/m^3, H km), ...)
+        self.flattening = 0.0            # of the planet: heights over its ellipsoid
 
     @classmethod
     def named(cls, name):
@@ -98,6 +99,30 @@ class AirModel:
         return "%s (CIRA-72 bands, Vallado 2013)" % self.name
 
 
+def flattened(model, f):
+    """`model` for a planet of flattening f (a copy if it has to change)."""
+    f = f or 0.0
+    if model is None or model.flattening == f:
+        return model
+    out = AirModel(model.name, model.table)
+    out.flattening = f
+    return out
+
+
+def height_km(model, rx, ry, rz, r, radius, axis):
+    """Altitude in km over the planet's ellipsoid (a sphere if it has no
+    flattening or no known spin axis). `radius` is the mean radius; within
+    100 m of the exact geodetic height, far below what the air can tell."""
+    f = model.flattening
+    if f and axis is not None:
+        n = math.sqrt(axis[0] ** 2 + axis[1] ** 2 + axis[2] ** 2)
+        if n > 0.0:
+            s = (rx * axis[0] + ry * axis[1] + rz * axis[2]) / (r * n)
+            a = radius / (1.0 - f / 3.0)
+            return (r - a * (1.0 - f * s * s)) * AU_M / 1e3
+    return (r - radius) * AU_M / 1e3
+
+
 # --- drag -----------------------------------------------------------------
 class Drag:
     """a = -1/2 rho (Cd A / m) |v_rel| v_rel, relative to air that turns with
@@ -120,7 +145,7 @@ class Drag:
                 ry = pos[k][1] - pos[i][1]
                 rz = pos[k][2] - pos[i][2]
                 r = math.sqrt(rx * rx + ry * ry + rz * rz)
-                h_km = (r - radius) * AU_M / 1e3
+                h_km = height_km(model, rx, ry, rz, r, radius, w)
                 if h_km > TOP_KM:
                     continue
                 rho = model.density_si(h_km) * KG_M3
@@ -147,11 +172,12 @@ class Drag:
 def air_density(pos, airs, k):
     """kg/m^3 at body k from every atmosphere (for the `air_density` function)."""
     total = 0.0
-    for i, model, radius, _w in airs:
+    for i, model, radius, axis in airs:
         if i == k:
             continue
-        r = math.dist(pos[k], pos[i])
-        total += model.density_si((r - radius) * AU_M / 1e3)
+        d = [pos[k][c] - pos[i][c] for c in range(3)]
+        r = math.sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2])
+        total += model.density_si(height_km(model, d[0], d[1], d[2], r, radius, axis))
     return total
 
 

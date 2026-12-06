@@ -129,6 +129,7 @@ ibs validate               # check this install against classic problems
 | `20_instability_map.ibs` | a 10 × 7 grid where every run stops the moment the planets meet; `fn`, `until`, `if` and a heatmap of the survival time |
 | `21_orbit_transfer.ibs` | a Hohmann transfer to geostationary radius with `burn`, `continue` and an `on` block, then a seeded Monte Carlo of engine errors with `repeat`; typed `fn`, a system template, `series` and `assert` |
 | `22_spacecraft.ibs` | drag on a satellite at 400 km and how long it lasts from 250 km, time in the Earth's shadow, and an ion engine spiralling out to geostationary height with `thrust`, checked against Edelbaum's formula |
+| `23_satellites.ibs` | a satellite from a two-line element set on a real date: SGP4 to start, then the full gravity field, the air, the Sun and the Moon; its ground track, and how far the air lowers it in a day |
 
 ## Three dimensions
 

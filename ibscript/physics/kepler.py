@@ -265,8 +265,9 @@ def kepler_step(mu, r0, v0, dt, tol=1e-13, maxiter=60, guess=None):
     except OverflowError:
         raise PhysicsError(
             "the two-body propagation overflowed during a close encounter",
-            hint="Wisdom-Holman assumes well-separated Kepler orbits; switch to "
-                 "`using hybrid`, or `using bs tolerance 1e-12`") from None
+            hint="Wisdom-Holman assumes well-separated Kepler orbits, and two bodies came "
+                 "within a few mutual Hill radii of each other: use `using hybrid`, "
+                 "or `using ias15`") from None
 
 
 def _kepler_step(mu, r0, v0, dt, tol, maxiter, guess):
@@ -382,8 +383,9 @@ def _kepler_step(mu, r0, v0, dt, tol, maxiter, guess):
     except OverflowError:
         raise PhysicsError(
             "the two-body propagation overflowed during a close encounter",
-            hint="Wisdom-Holman assumes well-separated Kepler orbits; switch to "
-                 "`using bs tolerance 1e-12` for close encounters") from None
+            hint="Wisdom-Holman assumes well-separated Kepler orbits, and two bodies came "
+                 "within a few mutual Hill radii of each other: use `using hybrid`, "
+                 "or `using ias15`") from None
     if r1m == 0.0:
         raise PhysicsError("two-body propagation reached the singularity")
     if not (r1m == r1m) or r1m == 0.0 or r1m > 1e150:

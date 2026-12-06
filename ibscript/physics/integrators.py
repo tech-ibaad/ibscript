@@ -203,9 +203,13 @@ class RKStepper(Stepper):
         atol = rtol * 1e-3
         worst = 0.0
         for i in range(len(y)):
-            scale = atol + rtol * max(abs(y[i]), abs(ynew[i]))
+            size = max(abs(y[i]), abs(ynew[i]))
+            scale = atol + rtol * size
             if scale > 0.0:
-                e = abs(err[i]) / scale
+                # a difference at the level of rounding is no error the step
+                # size can cure: without this a tolerance near 1e-13 shrinks
+                # the step until time itself stops advancing
+                e = max(abs(err[i]) - 64.0 * 2.2e-16 * size, 0.0) / scale
                 if e > worst:
                     worst = e
         return worst
@@ -325,6 +329,7 @@ class BulirschStoer(RKStepper):
 
     def step(self, dt):
         y, t, m = self.y, self.t, len(self.y)
+        floor = 1e-13 * max(1.0, abs(t))
         for _ in range(40):
             dydt = self._deriv(t, y)
             table = []
@@ -342,7 +347,7 @@ class BulirschStoer(RKStepper):
                     best = row[k]
                     err = [best[i] - row[k - 1][i] for i in range(m)]
                     e = self._error_norm(y, best, err)
-                    if e <= 1.0:
+                    if e <= 1.0 or (dt <= floor and k == len(_BS_SEQ) - 1):
                         self.y = best
                         self.t = t + dt
                         self.accepted += 1

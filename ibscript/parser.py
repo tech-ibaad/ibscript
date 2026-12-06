@@ -74,6 +74,7 @@ PLOT_KINDS = {
     "atmosphere": "atmosphere", "profile": "interior",
     "rotation": "rotation", "power": "periodogram",
     "heatmap": "heatmap", "map": "heatmap", "astrometry": "astrometry", "wobble": "astrometry",
+    "groundtrack": "groundtrack", "ground_track": "groundtrack",
 }
 
 TWO_WORD = {
@@ -94,6 +95,7 @@ TWO_WORD = {
     ("secondary", "eclipse"): "secondary",
     ("phase", "curve"): "phase",
     ("lyapunov", "time"): "megno",
+    ("ground", "track"): "groundtrack",
 }
 
 
@@ -369,6 +371,19 @@ class Parser:
             return A.Prop(line=t.line, col=t.col, key="potential", value=None,
                           extra={"name": which.text.lower(), "props": props})
 
+        if key in ("epoch", "date", "start_date"):
+            tok = self.peek()
+            if tok.kind == STRING:
+                self.next()
+                return A.Prop(line=t.line, col=t.col, key="epoch", value=None,
+                              extra={"date": tok.value})
+            if tok.kind == IDENT and tok.text.lower() in ("now", "today"):
+                self.next()
+                return A.Prop(line=t.line, col=t.col, key="epoch", value=None,
+                              extra={"date": tok.text.lower()})
+            self.error("expected a quoted date such as \"2026-12-06 14:30 UTC\", or `now`",
+                       tok)
+
         if key in ("ephemeris", "ephem"):
             src = self.expect_ident("an ephemeris source (horizons)")
             extra = {"source": src.text.lower()}
@@ -469,6 +484,23 @@ class Parser:
             self.eat_word("height")
             return A.Prop(line=t.line, col=t.col, key="air", value=rho,
                           extra={"scale": self.expression()})
+
+        if key in ("tle", "two_line_elements"):
+            if self.eat_word("file", "from"):
+                path = self.expect_string("the path of a TLE file")
+                entry = None
+                if self.eat_word("entry", "named", "name", "number", "satellite", "select"):
+                    tok = self.next()
+                    if tok.kind not in (STRING, NUMBER, IDENT):
+                        self.error("expected a satellite name or catalogue number", tok)
+                    entry = tok.value if tok.kind == STRING else tok.text
+                return A.Prop(line=t.line, col=t.col, key="tle", value=None,
+                              extra={"file": path.value, "entry": entry})
+            first = self.expect_string("the first line of the element set, in quotes")
+            self.skip_newlines()
+            second = self.expect_string("the second line of the element set, in quotes")
+            return A.Prop(line=t.line, col=t.col, key="tle", value=None,
+                          extra={"lines": (first.value, second.value)})
 
         if key in ("horizons", "spk", "naif"):
             tok = self.next()

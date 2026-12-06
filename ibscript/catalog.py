@@ -130,6 +130,12 @@ BODIES = {
                      look="ice", surf=("#cfd8e0","#6b7480"), rot_days=2.2, tilt=0.0),
 }
 
+# (equatorial - polar) / equatorial radius: WGS84 for the Earth, the IAU
+# 2015 report for the rest. Altitude and latitude above these bodies are
+# measured from the ellipsoid.
+FLATTENING = {"earth": 1.0 / 298.257223563, "mars": 0.00589, "jupiter": 0.06487,
+              "saturn": 0.09796, "uranus": 0.02293, "neptune": 0.01708}
+
 ALIASES = {"terra": "earth", "sol": "sun", "luna": "moon", "jove": "jupiter"}
 
 STARS = {
@@ -161,3 +167,93 @@ def get_star(name):
 
 def preset_names():
     return sorted(BODIES) + sorted("star:" + s for s in STARS)
+
+
+# --- positions at a date --------------------------------------------------
+# Rates per Julian century for the elements above (a AU, e, i deg, L deg,
+# varpi deg, node deg), from the same JPL table (Standish, valid 1800-2050).
+RATES = {
+    "mercury": (0.00000037, 0.00001906, -0.00594749, 149472.67411175, 0.16047689, -0.12534081),
+    "venus": (0.00000390, -0.00004107, -0.00078890, 58517.81538729, 0.00268329, -0.27769418),
+    "earth": (0.00000562, -0.00004392, -0.01294668, 35999.37244981, 0.32327364, 0.0),
+    "mars": (0.00001847, 0.00007882, -0.00813131, 19140.30268499, 0.44441088, -0.29257343),
+    "jupiter": (-0.00011607, -0.00013253, -0.00183714, 3034.74612775, 0.21252668, 0.20469106),
+    "saturn": (-0.00125060, -0.00050991, 0.00193609, 1222.49362201, -0.41897216, -0.28867794),
+    "uranus": (-0.00196176, -0.00004397, -0.00242939, 428.48202785, 0.40805281, 0.04240589),
+    "neptune": (0.00026291, 0.00005105, 0.00035372, 218.45945325, -0.32241464, -0.00508664),
+    "pluto": (-0.00031596, 0.00005170, 0.00004818, 145.20780515, -0.04062942, -0.01183482),
+}
+
+# general precession in longitude, deg per century: turns the Moon's
+# ecliptic-of-date longitudes into J2000 ones
+PRECESSION_DEG = 1.396971
+
+
+def elements_at(name, jd_tdb, mu):
+    """Orbital elements of a catalogue body at a TDB Julian date, as the
+    `orbit` dict of its preset; None if it has no orbit. Planets follow the
+    JPL mean elements and their rates (arcminutes, 1800-2050); anything else
+    keeps its elements and moves along its orbit at the Keplerian rate."""
+    key = ALIASES.get(name.lower().replace(" ", "_"), name.lower().replace(" ", "_"))
+    row = BODIES.get(key)
+    if row is None or "orbit" not in row:
+        return None
+    orbit = dict(row["orbit"])
+    t = (jd_tdb - 2451545.0) / 36525.0
+    rates = RATES.get(key)
+    if rates is not None:
+        da, de, di, dl, dvarpi, dnode = rates
+        node = orbit["node"] + math.radians(dnode * t)
+        varpi0 = orbit["node"] + orbit["peri"]
+        varpi = varpi0 + math.radians(dvarpi * t)
+        mean_l = varpi0 + orbit["anomaly"] + math.radians(dl * t)
+        orbit.update(a=orbit["a"] + da * t, e=orbit["e"] + de * t,
+                     i=orbit["i"] + math.radians(di * t), node=node,
+                     peri=varpi - node, anomaly=(mean_l - varpi) % (2 * math.pi))
+        return orbit
+    a = orbit["a"]
+    n = math.sqrt(mu / a ** 3) if a > 0 and mu > 0 else 0.0
+    orbit["anomaly"] = (orbit["anomaly"] + n * t * 100.0) % (2 * math.pi)
+    return orbit
+
+
+def moon_state(jd_tdb):
+    """Geocentric position (AU) and velocity (AU/yr) of the Moon, ecliptic
+    J2000, from the largest terms of Meeus' lunar theory (ch. 47): about 0.1
+    deg in direction and 300 km in distance, against several degrees for mean
+    elements."""
+    def pos(jd):
+        t = (jd - 2451545.0) / 36525.0
+        lp = 218.3164477 + 481267.88123421 * t
+        d = math.radians(297.8501921 + 445267.1114034 * t)
+        m = math.radians(357.5291092 + 35999.0502909 * t)
+        mp = math.radians(134.9633964 + 477198.8675055 * t)
+        f = math.radians(93.2720950 + 483202.0175233 * t)
+        lon = lp + (6.288774 * math.sin(mp) + 1.274027 * math.sin(2 * d - mp)
+                    + 0.658314 * math.sin(2 * d) + 0.213618 * math.sin(2 * mp)
+                    - 0.185116 * math.sin(m) - 0.114332 * math.sin(2 * f)
+                    + 0.058793 * math.sin(2 * d - 2 * mp)
+                    + 0.057066 * math.sin(2 * d - m - mp)
+                    + 0.053322 * math.sin(2 * d + mp) + 0.045758 * math.sin(2 * d - m)
+                    - 0.040923 * math.sin(m - mp) - 0.034720 * math.sin(d)
+                    - 0.030383 * math.sin(m + mp))
+        lat = (5.128122 * math.sin(f) + 0.280602 * math.sin(mp + f)
+               + 0.277693 * math.sin(mp - f) + 0.173237 * math.sin(2 * d - f)
+               + 0.055413 * math.sin(2 * d - mp + f) + 0.046271 * math.sin(2 * d - mp - f)
+               + 0.032573 * math.sin(2 * d + f) + 0.017198 * math.sin(2 * mp + f))
+        dist = (385000.56 - 20905.355 * math.cos(mp) - 3699.111 * math.cos(2 * d - mp)
+                - 2955.968 * math.cos(2 * d) - 569.925 * math.cos(2 * mp)
+                + 48.888 * math.cos(m) - 3.149 * math.cos(2 * f)
+                + 246.158 * math.cos(2 * d - 2 * mp) - 152.138 * math.cos(2 * d - m - mp)
+                - 170.733 * math.cos(2 * d + mp) - 204.586 * math.cos(2 * d - m)
+                - 129.620 * math.cos(m - mp) + 108.743 * math.cos(d)
+                + 104.755 * math.cos(m + mp))
+        lon = math.radians(lon - PRECESSION_DEG * t)
+        lat = math.radians(lat)
+        r = dist * KM
+        return (r * math.cos(lat) * math.cos(lon), r * math.cos(lat) * math.sin(lon),
+                r * math.sin(lat))
+    h = 0.01                                           # days
+    p0, p1, p2 = pos(jd_tdb - h), pos(jd_tdb), pos(jd_tdb + h)
+    v = tuple((p2[k] - p0[k]) / (2 * h * DAY) for k in range(3))
+    return p1, v

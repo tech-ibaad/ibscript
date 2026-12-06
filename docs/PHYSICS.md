@@ -163,6 +163,8 @@ and no `until`, `on` or `collisions`, IAS15 runs in the compiled core.
 | Newtonian point masses | always on | direct summation, or `tree` |
 | Softening | `softening 100 AU` | Plummer softening |
 | Oblateness | `j2 1.08e-3` on a body | zonal J2 with an arbitrary spin pole, reaction included |
+| Planets on a date | `epoch "2026-12-06"` | JPL mean elements with rates; Meeus' lunar terms for the Moon |
+| Satellites | `tle "..." "..."` on a body | SGP4/SDP4 at the epoch, then integrated |
 | Higher harmonics | `j3`…`j6`, `c22`, `s22`, or `gravity earth` | zonal terms by Legendre recurrence; C22/S22 in the body-fixed frame turning with the body |
 | Relativity | `relativity` in the system | 1PN from the dominant mass, with back-reaction |
 | Radiation + PR drag | `beta 0.05` on a body | Burns, Lamy & Soter (1979) |
@@ -288,6 +290,37 @@ only if the craft is massive enough to pull on something.
 | Density at 400 km | 3.73 × 10⁻¹² kg/m³ | 3.725 × 10⁻¹² (Vallado) |
 | Time in shadow, 400 km circular orbit, Sun in plane | 0.3900 | asin(R/r)/π = 0.3900 |
 | Radiation pressure at 1 AU, 1 m²/kg, C_R = 1 | 4.54 × 10⁻⁶ m/s² | L/(4π AU² c) |
+
+## Time and the Earth
+
+Dates are held as TDB Julian dates. UTC → TAI uses the IERS leap-second table
+(37 s since 2017); TT = TAI + 32.184 s; TDB − TT is the leading
+Fairhead–Bretagnon term (under 2 ms). UT1 is taken equal to UTC, which is off by
+under 0.9 s: up to 400 m along the equator.
+
+The Earth's orientation on a date is IAU 1976 precession, the four largest terms
+of IAU 1980 nutation, and Greenwich sidereal time. Turning a TEME vector into
+J2000 this way matches Vallado's worked example (2013, ex. 3-15) to 0.5 m. Over
+a run the pole is held fixed: it precesses 50″ a year.
+
+**SGP4** is a port of the reference implementation (Vallado, Crawford, Hujsak
+& Kelso 2006), with the deep-space and resonance terms. Over the 33 element sets
+of Vallado's verification file, at 1357 times between −1440 and +1440 minutes
+and the published end points, it agrees with the C++ reference to 3.5 × 10⁻⁸ km,
+and the error codes (decay, eccentricity out of range) agree at every point.
+
+**Handing over to the integrator.** A TLE's state carried on by IBScript with
+SGP4's own J2–J4 and nothing else stays within 0.4 km of SGP4 after a day
+(an independent fourth-order integration of the same problem: 0.9 km). With the
+full EGM2008 field, the Sun, the Moon and the air it parts from SGP4 by a few
+km a day, which is about how far SGP4 itself is from the truth.
+
+**The Sun's GM.** Masses are in solar masses, so the force constant is
+G M☉. It is fixed by the IAU 2015 nominal GM☉ = 1.32712440041 × 10²⁰ m³/s²,
+with the solar mass in kilograms derived from it and G. Taking G and M☉ in
+kilograms separately, as versions before this one did, made G M☉ 3 × 10⁻⁵ too
+large: every period was 1.5 × 10⁻⁵ short, eight minutes a year, and a
+satellite drifted 0.25° along its orbit in a day.
 
 ## Collisions
 

@@ -1,0 +1,45 @@
+# Real dates, real satellites: a two-line element set (TLE) as published by
+# CelesTrak or Space-Track, propagated by SGP4 to the start of the run and then
+# integrated with the Earth's full gravity field, its air, the Sun and the Moon.
+#
+# The element set dates the system: the Sun, the Moon and the Earth's spin are
+# put where they were at that moment. Give `epoch "2026-12-06 14:30 UTC"` in a
+# system to choose the date yourself; the TLE is then carried to it by SGP4.
+#
+# A TLE file can be read directly:  body ISS { tle file "stations.txt" }
+# picks the set whose title line matches the body's name (or `entry 25544`).
+#
+# The set below is made up for the example (an ISS-like orbit in December
+# 2026); paste a current one in its place to see where the station really is.
+
+system "Low orbit" {
+  body Sun   { preset sun }
+  body Earth { preset earth; gravity earth }
+  body Moon  { preset moon }
+  body ISS   { mass 420 tonne
+               tle "1 25544U 98067A   26339.50000000  .00016717  00000-0  30000-3 0  9996"
+                   "2 25544  51.6400 200.0000 0005000  90.0000 270.0000 15.50000000400008" }
+}
+
+print "at {date()} the station is at latitude {latitude(ISS) in deg:.2f}, longitude {longitude(ISS) in deg:.2f}, {altitude(ISS) in km:.1f} up"
+let a0 = semimajor(ISS, Earth)
+
+# two orbits, sampled every 20 s; stop early if it passes north of 50 N
+simulate 3 hour using ias15 sample 20 s
+  until latitude(ISS) > 50 deg
+print "first time north of 50 deg: {date()}, at longitude {longitude(ISS) in deg:.1f}"
+
+simulate 3 hour using ias15 sample 20 s
+plot ground track of ISS into "out/ground_track.svg"
+record date(), latitude(ISS) in deg as "lat", longitude(ISS) in deg as "lon",
+       altitude(ISS) in km as "alt" every 1 min into "out/iss_track.csv"
+
+# a day of air. The osculating semi-major axis swings by kilometres around
+# each orbit (that is J2), so compare averages over the first and the last
+# orbit: the drag shows as a steady sink of some tens of metres a day.
+simulate 1 day using ias15 sample 1 min
+let early = mean(series(semimajor(ISS, Earth), 0 min, 92 min))
+let late = mean(series(semimajor(ISS, Earth), -92 min))
+let lost = early - late
+print "{date()}: the mean orbit is {lost in m:.0f} lower than a day ago"
+assert lost > 10 m and lost < 1 km, "a day of drag lowers the orbit by metres, not kilometres"

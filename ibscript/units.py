@@ -44,8 +44,13 @@ FIELD = (-0.5, 0.5, -1.0, 0.0, 0.0)
 AU_M = 1.495978707e11
 YR_S = 3.15576e7
 DAY_S = 86400.0
-MSUN_KG = 1.98847e30
 G_SI = 6.67430e-11
+# The Sun's GM is known to 1e-10 but G only to 2e-5, so the solar mass in kg
+# is defined from them: G * Msun is then exact, and so is every GM given as a
+# mass ratio (the planets' are). Taking a kilogram figure for the Sun instead
+# makes every period 1.5e-5 short: eight minutes a year.
+GM_SUN_SI = 1.32712440041e20              # IAU 2015 B3, TDB-compatible
+MSUN_KG = GM_SUN_SI / G_SI
 LSUN_W = 3.828e26
 RSUN_M = 6.957e8
 PC_M = 3.0856775814913673e16

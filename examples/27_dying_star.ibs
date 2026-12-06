@@ -1,0 +1,34 @@
+# Planets around a dying star.
+#
+# A star swells into a giant and blows away much of its mass in a slow wind
+# before it settles as a white dwarf. Give a star an `age` and it lives
+# through the run on a stellar-evolution track: `mass` is then the mass it
+# was born with, and its mass, radius and brightness change as it ages.
+#
+# What the planets do depends on how fast the star loses mass compared with
+# their orbits. Close in, the loss is slow (adiabatic): every orbit widens in
+# proportion, a M staying constant, and stays round. Far out, where an orbit
+# takes tens of thousands of years, the star seems to lose mass suddenly: the
+# orbit turns eccentric, and if the star loses more than half its mass
+# "at once", the body escapes - the fate of a star's Oort cloud.
+
+# A star born with 3 solar masses, 512 million years old: near the top of the
+# giant branch, with 5.6 million years left before it becomes a white dwarf.
+system "Last breaths" {
+  body Star  { mass 3 Msun; age 512.1 Myr }
+  body Near  { mass 1 Mearth; orbit Star { a 100 AU } }
+  body Far   { mass 1 Mearth; orbit Star { a 3000 AU } }
+  body Comet { mass 0 kg;     orbit Star { a 30000 AU } }
+}
+let m0 = mass(Star)
+let near0 = semimajor(Near)
+print "now: {m0 in Msun:.2f}, {radius(Star) in Rsun:.0f} in radius, {luminosity(Star) in Lsun:.0f}"
+simulate 5.7 Myr step 30 yr using whfast sample 50 kyr
+print "after: a white dwarf of {mass(Star) in Msun:.2f}"
+print "Near: a grew {semimajor(Near) / near0:.3f} times; the star lost {m0 / mass(Star):.3f}; e = {eccentricity(Near):.4f}"
+print "Far:  e = {eccentricity(Far):.3f}"
+# the comet, whose orbit takes millions of years, is left on a vast eccentric
+# orbit, barely bound - easy prey for the galaxy's tide and passing stars
+print "Comet: e = {eccentricity(Comet):.3f}, a = {semimajor(Comet) in AU:.0f}"
+assert abs(semimajor(Near) / near0 / (m0 / mass(Star)) - 1) < 0.01, "slow mass loss keeps a M constant"
+plot semimajor of Near, Far into "out/dying_star.svg" title "Orbits around a dying star"

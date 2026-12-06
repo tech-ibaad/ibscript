@@ -39,7 +39,8 @@ class Body:
                  "horizons", "xaxis", "phase0", "map", "cloudy", "preset_name",
                  "beta", "k2", "tidal_q", "tidal_lag", "inertia_factor", "world",
                  "area", "drag_coefficient", "reflectivity", "dry_mass", "air",
-                 "zonal", "c22", "s22", "flattening", "nongrav", "yarkovsky")
+                 "zonal", "c22", "s22", "flattening", "nongrav", "yarkovsky",
+                 "age", "initial_mass")
 
     def __init__(self, name):
         self.name = name
@@ -72,6 +73,8 @@ class Body:
         self.tidal_lag = 0.0
         self.inertia_factor = 0.33
         self.world = None
+        self.age = None               # a star that evolves: its age at t = 0
+        self.initial_mass = None      # ... and the mass it was born with
         self.nongrav = None           # comet (A1, A2, A3), AU/yr^2 at 1 AU
         self.yarkovsky = None         # ("drift", da/dt) or ("A2", accel at 1 AU)
         self.area = 0.0               # spacecraft: cross-section for drag and light
@@ -583,7 +586,8 @@ class Interpreter(WorldsMixin):
                   "final_i", "min_separation", "max_separation", "separation",
                   "distance", "speed", "eccentricity", "ecc", "semimajor", "sma",
                   "inclination", "inc", "bound", "unbound", "escaped",
-                  "mass", "altitude", "air_density", "sunlit", "longitude", "latitude"}
+                  "mass", "altitude", "air_density", "sunlit", "longitude", "latitude",
+                  "radius", "luminosity"}
 
     def _finished_run(self):
         """The run the state functions read: none while a newer system waits
@@ -1244,7 +1248,7 @@ class Interpreter(WorldsMixin):
                   "semimajor", "sma", "inclination", "inc", "bound", "unbound",
                   "escaped", "energy_error", "collisions", "mass", "altitude",
                   "air_density", "sunlit", "longitude", "latitude", "date", "jd",
-                  "fragments"}
+                  "fragments", "radius", "luminosity"}
 
     def live_function(self, name, args, node):
         """Read the latest snapshot: the one a running `until` is checking, or
@@ -1301,7 +1305,8 @@ class Interpreter(WorldsMixin):
                 self.fail(exc.message, node)
 
         k = index(args[0])
-        if name in ("mass", "altitude", "air_density", "sunlit", "longitude", "latitude"):
+        if name in ("mass", "altitude", "air_density", "sunlit", "longitude", "latitude",
+                    "radius", "luminosity"):
             return self._craft_function(name, traj, k, args, index, node)
         if len(args) == 2:
             ref = index(args[1])
@@ -1344,7 +1349,13 @@ class Interpreter(WorldsMixin):
                 if isinstance(e, craft.Thrust) and e.label.lower() == label:
                     return Quantity(e.mass(t), MASS)
             return Quantity(traj.masses[k], MASS)
+        if name == "radius":
+            return Quantity(traj.radii[k] or 0.0, LENGTH)
         bodies = {b.name.lower(): b for b in traj.system.bodies}
+        if name == "luminosity":
+            b = bodies.get(label)
+            return Quantity((getattr(b, "luminosity", None) or 0.0) if b else 0.0,
+                            LUMINOSITY)
         gone = getattr(traj, "gone", {})
         live = [j for j in range(len(traj.names)) if j not in gone and j != k]
         if name in ("altitude", "longitude", "latitude"):
@@ -2550,6 +2561,10 @@ class Interpreter(WorldsMixin):
                               hint="fields: " + ", ".join(sorted(FIELDS)))
                 body.j2, body.zonal, body.c22, body.s22 = got[0], dict(got[1]), \
                     got[2], got[3]
+            elif key in ("age", "stellar_age"):
+                body.age = self.q(p.value, TIME, "age of %s" % body.name, p)
+                if body.age < 0:
+                    self.fail("the age of %s cannot be negative" % body.name, p)
             elif key in ("a1", "a2", "a3"):
                 val = self.q(p.value, ACCELERATION, "%s of %s" % (key.upper(), body.name), p)
                 ng = list(body.nongrav or (0.0, 0.0, 0.0))
@@ -2666,6 +2681,15 @@ class Interpreter(WorldsMixin):
                                "s22, gravity, flattening, tle, model, interior {}, "
                                "atmosphere {}, surface {}")
 
+        if body.age is not None:
+            # a star that lives through the run: `mass` is its birth mass, and
+            # its mass, radius and luminosity now are those of its track
+            if not body.mass > 0:
+                self.fail("%s has an `age` but no mass: give the mass it was born "
+                          "with" % body.name, decl)
+            body.initial_mass = body.mass
+            m, r, lum = stellar.evolve_at(body.mass, body.age)
+            body.mass, body.radius, body.luminosity = m, r * RSUN, lum * LSUN
         if orbit_spec and (has_pos or circular_around):
             self.fail("%s has both an `orbit` block and an explicit position/velocity"
                       % body.name, decl)
@@ -3117,7 +3141,7 @@ class Interpreter(WorldsMixin):
         from .physics.nongrav import NonGrav
         doers = [e for e in (traj.force.extras if traj.force else ())
                  if isinstance(e, (Drag, Thrust, GasDisc, NonGrav))]
-        if doers:
+        if doers or getattr(traj, "evolving", None):
             pass        # an engine or the air changes the energy on purpose
         elif drift > 1e-3:
             self.echo("  warning: energy drifted by %.3g - try a smaller `step` or "

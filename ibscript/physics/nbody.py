@@ -9,7 +9,7 @@ import os
 import time as _time
 
 from ..errors import IBScriptError, PhysicsError
-from ..units import C as C_LIGHT, G, LSUN
+from ..units import C as C_LIGHT, G, LSUN, RSUN
 from . import integrators as _int
 from .forces import (ForceModel, NUMPY_MIN_BODIES, newtonian_potential)
 from .spacecraft import flattened, G0, Drag, Thrust
@@ -116,6 +116,11 @@ class Trajectory:
         self.passing = {}
         self.bounces = {}
         self.now = 0.0
+        # stars that evolve during the run: (index, birth mass, age at t = 0)
+        self.evolving = [(k, b.initial_mass, b.age) for k, b in enumerate(system.bodies)
+                         if getattr(b, "age", None) is not None
+                         and getattr(b, "initial_mass", None)]
+        self._evolve_mark = {}
 
     def add_body(self, name, mass, radius, color, parent, t):
         """A new body, born from `parent` at time t; every earlier snapshot
@@ -698,6 +703,55 @@ def simulate(system, duration, dt=None, integrator="leapfrog", sample_dt=None,
                  "`step`, `softening`, or `using bs tolerance 1e-12`") from None
 
 
+def _evolve_stars(traj, stepper, force, t):
+    """Set each evolving star's mass and radius to its track at time t.
+
+    The mass is lost isotropically from the star, so its own velocity is
+    unchanged and the planets simply feel a weaker pull: when that is slow
+    compared with an orbit, the orbit widens as 1/M (adiabatic); when fast, it
+    turns eccentric or unbinds. An integrator that keeps the central mass
+    (WHFast, hybrid) is restarted whenever the mass has changed by 1e-7, any
+    other after a change of 1e-3.
+    """
+    from .stellar import evolve_at
+    changed = restart = False
+    if getattr(stepper, "_mass_at_start", None) is None:
+        stepper._mass_at_start = {full: traj.masses[full] for full, _, _ in traj.evolving}
+    keeps_mass = hasattr(stepper, "mu") or hasattr(stepper, "wh")
+    for full, m0, age0 in traj.evolving:
+        if full in traj.gone:
+            continue
+        slot = traj.active.index(full)
+        mass, rad, lum = evolve_at(m0, age0 + t)
+        rad *= RSUN
+        body = traj.system.bodies[slot]
+        body.radius = traj.radii[full] = rad
+        body.luminosity = lum * LSUN
+        if mass == force.masses[slot]:
+            continue
+        force.masses[slot] = mass
+        if getattr(force, "_use_np", False):
+            force._m[slot] = mass
+        traj.masses[full] = body.mass = mass
+        last = traj._evolve_mark.get(full)
+        if last is None or abs(mass - last) > 1e-4 * last:
+            traj._evolve_mark[full] = mass
+            changed = True
+        # WHFast keeps the central mass, so it must start again on any change;
+        # the others read the masses afresh, but a sudden jump (a supernova)
+        # would mislead IAS15's predictor, so they start again on large ones
+        ref = stepper._mass_at_start.get(full, mass)
+        if abs(mass - ref) > (1e-7 if keeps_mass else 1e-3) * ref:
+            restart = True
+    if changed:
+        traj.mass_history.append((len(traj.times), tuple(
+            0.0 if k in traj.gone else traj.masses[k] for k in range(len(traj.names)))))
+    if restart:
+        p, v = stepper.state()
+        restart_stepper(stepper, force, [list(r) for r in p], [list(r) for r in v], t)
+        stepper._mass_at_start = {full: traj.masses[full] for full, _, _ in traj.evolving}
+
+
 def _burn_fuel(traj, force, t):
     """Book the mass an engine has burned by time t: in the masses that
     `mass()` and the momentum reports read, and in the system that a
@@ -762,6 +816,7 @@ def _integrate(traj, stepper, force, system, duration, dt, adaptive, start_t, sa
         next_checkpoint += checkpoint_every
 
     compiled = (adaptive and stop is None and not collisions and force.pure
+                and not traj.evolving
                 and hasattr(stepper, "run_until") and _fast.available())
     traj.compiled = compiled
     if compiled:
@@ -792,6 +847,8 @@ def _integrate(traj, stepper, force, system, duration, dt, adaptive, start_t, sa
             dt_try = min(dt_next, limit - stepper.t)
             if dt_try <= 0:
                 break
+            if traj.evolving:
+                _evolve_stars(traj, stepper, force, stepper.t)
             used, dt_next = stepper.step(dt_try)
             steps += 1
             if force.tidal:
@@ -819,6 +876,7 @@ def _integrate(traj, stepper, force, system, duration, dt, adaptive, start_t, sa
         # Between two snapshots nothing looks at the system, so a run of pure
         # point-mass gravity can hand that whole stretch to the compiled core.
         compiled = (stop is None and not collisions and force.pure
+                    and not traj.evolving
                     and hasattr(stepper, "run_fast") and _fast.available())
         traj.compiled = compiled
         step = 0
@@ -846,6 +904,8 @@ def _integrate(traj, stepper, force, system, duration, dt, adaptive, start_t, sa
             if progress:
                 progress(step / nsteps)
         for step in range(step + 1, nsteps + 1):
+            if traj.evolving:
+                _evolve_stars(traj, stepper, force, stepper.t)
             stepper.step(dt)
             steps += 1
             if force.tidal:

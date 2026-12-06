@@ -320,6 +320,39 @@ migration is slowed by exactly the Kanagawa factor; a 0.5 m rock at 30 AU
 two super-Earths migrating onto the inner edge lock into 3:2 resonance and stay
 there (example 24).
 
+## Evolving stars
+
+A body with an `age` follows `stellar.state_at`'s track (the same analytic
+fits behind `star` and the HR diagrams: broken power-law main sequence, a
+giant branch climbing toward the Hayashi line, standard remnants), with mass
+lost on the giant branch by a Reimers wind, dM/dt = −η 4×10⁻¹³ L R / M. That
+integrates exactly to
+
+    M² = M₀² − (M₀² − M_end²) I(t) / I(t_end),     I = ∫ L R dt
+
+with η fixed so that the star ends at its remnant mass (initial-final mass
+relation 0.109 M + 0.394 for white dwarfs): most of the mass goes near the
+tip, where the star is largest and brightest. A star that ends as a neutron
+star or black hole loses winds down to 70% of its birth mass and the rest at
+once, in its supernova; no natal kick is applied.
+
+Before every step each evolving star's mass, radius and luminosity are set to
+the track. The wind leaves isotropically, so the star's velocity is
+unchanged and only its pull weakens. WHFast and hybrid, which hold the central
+mass, start again whenever it has changed by 10⁻⁷; the other integrators read
+masses afresh at every evaluation and start again only after a change of
+10⁻³ (a supernova would otherwise mislead IAS15's predictor). Changes in
+luminosity do not yet alter radiation forces set up at the start of a run.
+
+Checks (tests): through 45% of a 15 M☉ star's giant branch a planet at
+1000 AU keeps a·M constant to 1% and its orbit round, and WHFast agrees with
+IAS15 to 0.2%; the supernova that takes it from 10.5 to 1.4 M☉ unbinds a
+planet at 50 AU, as losing more than half the mass at once must. Example 27
+shows both regimes around one star: a·M constant to 4 digits at 100 AU, an
+orbit of e = 0.74 at 30,000 AU. The tracks themselves are approximate: the
+Sun's giant radius peaks at 77 R☉ here, against about 200 on the real
+red-giant branch.
+
 ## Comets and asteroids
 
 Non-gravitational forces follow the model of JPL's orbit determination, in

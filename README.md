@@ -133,6 +133,7 @@ ibs validate               # check this install against classic problems
 | `24_gas_disc.ibs` | planets in a protoplanetary disc: two super-Earths migrate into a 3:2 resonance at the disc's inner edge, and the headwind that makes centimetre pebbles drift fastest |
 | `25_giant_impacts.ibs` | when planets collide: one impact merged, bounced and fragmented; how a faster blow turns accretion into erosion; and a grazing hit-and-run |
 | `26_small_bodies.ibs` | forces that are not gravity: a century of Bennu's Yarkovsky drift, and an outgassing comet, each against a gravity-only shadow |
+| `27_dying_star.ibs` | planets around a star turning into a white dwarf: inner orbits widen as the star loses mass, outer ones turn eccentric |
 
 ## Three dimensions
 

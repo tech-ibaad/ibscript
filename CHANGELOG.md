@@ -29,6 +29,12 @@ running under every later 1.x.
   below the strongest no longer sets the step.
 
 ### Added
+- Evolving stars: `age` on a star makes it follow its track through the run,
+  losing mass in a Reimers wind calibrated to the white-dwarf mass (or in a
+  supernova), so planets' orbits widen adiabatically, turn eccentric or come
+  unbound; the giant's radius grows for `collisions` to swallow planets.
+  `radius()` and `luminosity()` read a body's current values.
+  `examples/27_dying_star.ibs`.
 - Non-gravitational forces on small bodies: a comet's `A1`, `A2`, `A3` with
   Marsden's water-ice law, and an asteroid's `yarkovsky` drift (as da/dt, or as
   A2 with the r^-2 law), as JPL's orbit solutions give them.

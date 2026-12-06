@@ -167,6 +167,81 @@ def track(m, until_yr, points=200):
     return out
 
 
+# --- mass loss, for coupling a star's evolution to its planets' orbits -----
+_TABLES = {}
+
+
+def evolution(m):
+    """A star's life as a table of (age yr, mass Msun, radius Rsun, L Lsun),
+    ages increasing; interpolate with `evolve_at`.
+
+    The track is `state_at`'s. Mass is lost on the giant branch by a Reimers
+    wind, dM/dt = -eta 4e-13 L R / M, which integrates to
+
+        M^2 = M0^2 - (M0^2 - M_end^2) I(t) / I(t_end),   I = integral of L R dt,
+
+    with eta set so that the star ends at its remnant mass (the initial-final
+    mass relation of `remnant`): most of the mass goes near the tip, where the
+    star is largest and brightest. A star that ends as a neutron star or black
+    hole loses winds down to 70% of its mass (or its remnant, if heavier) and
+    the rest at once, in its supernova.
+    """
+    key = round(m, 12)
+    if key in _TABLES:
+        return _TABLES[key]
+    t_ms = ms_lifetime(m)
+    t_post = t_ms * (0.10 + 0.15 * min(1.0, m / 20.0))
+    kind, mrem = remnant(m)
+    if kind == "main sequence":           # (too light to finish in time)
+        kind, mrem = "white dwarf", min(m, 0.109 * m + 0.394)
+    m_end = mrem if kind == "white dwarf" else max(mrem, 0.7 * m)
+    rows = []
+    for k in range(41):
+        age = t_ms * k / 40.0
+        _, lum, rad, _, _ = state_at(m, age)
+        rows.append([age, m, rad, lum])
+    # the giant branch, sampled ever more finely toward its tip
+    n = 600
+    ages = [t_ms + t_post * (1.0 - (1.0 - u / n) ** 3) for u in range(1, n + 1)]
+    lr, cum = [], [0.0]
+    prev_age, prev = t_ms, rows[-1][2] * rows[-1][3]
+    for age in ages:
+        _, lum, rad, _, _ = state_at(m, min(age, t_ms + t_post * (1 - 1e-12)))
+        lr.append((age, rad, lum))
+        cum.append(cum[-1] + 0.5 * (prev + rad * lum) * (age - prev_age))
+        prev_age, prev = age, rad * lum
+    total = cum[-1] or 1.0
+    for (age, rad, lum), c in zip(lr, cum[1:]):
+        mass = math.sqrt(max(m * m - (m * m - m_end * m_end) * c / total, m_end * m_end))
+        rows.append([age, mass, rad, lum])
+    t_end = t_ms + t_post
+    _, lum, rad, _, mfin = state_at(m, t_end * (1 + 1e-9) + 1.0)
+    rows.append([t_end, mrem, rad, lum])       # the remnant (a jump if a supernova)
+    _TABLES[key] = rows
+    return rows
+
+
+def evolve_at(m, age):
+    """(mass Msun, radius Rsun, L Lsun) of a star of initial mass m at `age`."""
+    rows = evolution(m)
+    if age <= rows[0][0]:
+        return tuple(rows[0][1:])
+    if age >= rows[-1][0]:
+        _, lum, rad, _, mass = state_at(m, age)
+        return (rows[-1][1], rad, lum)
+    lo, hi = 0, len(rows) - 1
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        if rows[mid][0] <= age:
+            lo = mid
+        else:
+            hi = mid
+    a, b = rows[lo], rows[hi]
+    span = b[0] - a[0]
+    f = (age - a[0]) / span if span > 0 else 1.0
+    return tuple(a[i] + f * (b[i] - a[i]) for i in (1, 2, 3))
+
+
 # --- initial mass functions ------------------------------------------------
 def _sample_power_law(rng, alpha, lo, hi):
     """Sample m ~ m^-alpha on [lo, hi] by inverse transform."""

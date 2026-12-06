@@ -4154,6 +4154,71 @@ simulate 3 * 3 ^ 1.5 * 1 yr using ias15 tolerance 1e-11 sample 0.1 yr
         self.assertIn("acceleration", str(cm.exception).lower())
 
 
+class TestEvolvingStars(unittest.TestCase):
+    """A star's mass loss carried into its planets' orbits."""
+
+    def test_tracks(self):
+        from ibscript.physics.stellar import evolution, evolve_at, ms_lifetime
+        for m, final in ((1.0, 0.503), (3.0, 0.721), (15.0, 1.4)):
+            rows = evolution(m)
+            masses = [r[1] for r in rows]
+            self.assertTrue(all(b <= a + 1e-12 for a, b in zip(masses, masses[1:])))
+            self.assertAlmostEqual(masses[-1], final, places=3)
+            self.assertEqual(evolve_at(m, 0.5 * ms_lifetime(m))[0], m)
+        # a massive star loses its last 30% at once, in the supernova
+        rows = evolution(15.0)
+        self.assertAlmostEqual(rows[-2][1], 10.5, delta=0.05)
+
+    def _system(self, age, a):
+        return ('system "S" {\n'
+                '  body Star { mass 15 Msun; age %s yr }\n'
+                '  body P { mass 0 kg; orbit Star { a %s AU } }\n}\n' % (age, a))
+
+    def test_slow_mass_loss_widens_orbits_adiabatically(self):
+        from ibscript.physics.stellar import evolve_at, ms_lifetime
+        t_ms = ms_lifetime(15.0)
+        t_post = t_ms * (0.10 + 0.15 * 0.75)
+        age0 = t_ms + 0.5 * t_post
+        span = 0.45 * t_post
+        interp = run(self._system(age0, 1000) +
+                     "let m0 = mass(Star)\nlet a0 = semimajor(P)\n"
+                     "simulate %r yr using ias15 sample %r yr\n" % (span, span / 50))
+        m0 = run_value(interp, "m0")
+        m1 = run_value(interp, "mass(Star)")
+        self.assertAlmostEqual(m0, evolve_at(15.0, age0)[0], places=9)
+        self.assertLess(m1, 0.85 * m0)
+        a_ratio = run_value(interp, "semimajor(P) / a0")
+        self.assertAlmostEqual(a_ratio, m0 / m1, delta=0.01 * m0 / m1)
+        self.assertLess(run_value(interp, "eccentricity(P)"), 0.02)
+        # the star's radius follows the track too
+        self.assertGreater(run_value(interp, "mass(Star)"), 10)
+
+    def test_supernova_unbinds_planets(self):
+        from ibscript.physics.stellar import ms_lifetime
+        t_ms = ms_lifetime(15.0)
+        t_end = t_ms * (1 + 0.10 + 0.15 * 0.75)
+        interp = run(self._system(t_end - 100, 50) + "simulate 300 yr using ias15\n")
+        self.assertAlmostEqual(run_value(interp, "mass(Star)"), 1.4, places=6)
+        self.assertEqual(run_value(interp, "unbound(P)"), 1.0)
+
+    def test_whfast_follows_the_mass(self):
+        from ibscript.physics.stellar import ms_lifetime
+        t_ms = ms_lifetime(15.0)
+        t_post = t_ms * (0.10 + 0.15 * 0.75)
+        age0 = t_ms + 0.5 * t_post
+        span = 0.45 * t_post
+        src = self._system(age0, 1000) + "let m0 = mass(Star)\nlet a0 = semimajor(P)\n"
+        a = run(src + "simulate %r yr using ias15\n" % span)
+        b = run(src + "simulate %r yr step 300 yr using whfast\n" % span)
+        self.assertAlmostEqual(run_value(a, "semimajor(P)") / run_value(b, "semimajor(P)"),
+                               1.0, delta=2e-3)
+
+    def test_needs_a_mass(self):
+        with self.assertRaises(IBScriptError) as cm:
+            run('system "S" { body Star { age 1 Gyr } }\n')
+        self.assertIn("born with", str(cm.exception))
+
+
 def run_value(interp, expr):
     from ibscript.parser import Parser
     return interp.eval(Parser(expr).expression()).value

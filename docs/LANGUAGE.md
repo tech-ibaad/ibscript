@@ -152,6 +152,7 @@ Properties may appear in any order, separated by `;`, `,` or newlines.
 | `fixed` | hold the body still (an anchored central mass) |
 | `j2 1.08263e-3` | oblateness coefficient (alias `oblateness`); needs `radius`, and drags other orbits' nodes around the pole |
 | `beta 0.05` | ratio of radiation force to gravity, which brings Poynting–Robertson drag with it (alias `radiation`) |
+| `age 4.6 Gyr` | the star evolves through the run on its track; `mass` is then its birth mass. See [Evolving stars](#evolving-stars) |
 | `A1`, `A2`, `A3` | a comet's non-gravitational parameters (radial, transverse, normal), as JPL publishes them, e.g. `A2 1.5e-10 AU/day^2`. See [Comets and asteroids](#comets-and-asteroids) |
 | `yarkovsky -284 m/yr` | an asteroid's Yarkovsky drift in semi-major axis; or its `A2` as an acceleration (`yarkovsky -4.6e-14 AU/day^2`) |
 | `k2 0.299` | tidal Love number; with a `q` or a `tidal_lag` it raises equilibrium tides (alias `love`) |
@@ -777,6 +778,30 @@ Drag and an engine both change the energy on purpose, so a run with either
 does not warn about energy drift. `examples/22_spacecraft.ibs` puts all three
 together.
 
+### Evolving stars
+
+A star with an `age` lives through the run. Its `mass` is the mass it was
+born with; at the start of the run it has the mass, radius and luminosity of
+its track at that age, and they follow the track as time passes:
+
+```ibscript
+system {
+  body Star { mass 3 Msun; age 512 Myr }       # near the top of the giant branch
+  body P    { mass 1 Mearth; orbit Star { a 100 AU } }
+}
+simulate 6 Myr step 30 yr using whfast
+print "{mass(Star) in Msun:.2f}, {radius(Star) in Rsun:.0f}, {luminosity(Star) in Lsun:.0f}"
+```
+
+Mass blown off in the giant's wind weakens the star's pull on everything
+around it: slowly lost, it widens orbits in proportion (a·M stays constant);
+quickly lost compared with an orbit, it makes orbits eccentric or frees them.
+A massive star's supernova throws off most of its mass at once. With
+`collisions`, a planet the swelling giant reaches is swallowed. The tracks are
+approximate (see PHYSICS.md); runs are slow when the inner orbits are short
+compared with how long the mass loss takes, so start near the end of the
+star's life.
+
 ### Comets and asteroids
 
 Sunlight and outgassing push small bodies off the orbits gravity alone would
@@ -1276,6 +1301,7 @@ declared:
 | `energy_error()` | relative energy error so far |
 | `collisions()` | how many collisions (mergers, bounces, impacts) have happened |
 | `fragments()` | how many bodies collisions have made |
+| `radius(A)`, `luminosity(A)` | a body's radius and luminosity now (they change for an evolving star) |
 
 Body names may be written bare, `max_e(Inner)`, or quoted, `max_e("Inner")`. A
 variable of the same name wins over the bare body name.

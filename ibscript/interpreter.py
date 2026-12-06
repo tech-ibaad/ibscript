@@ -24,6 +24,7 @@ from .units import (ANGLE, DIMLESS, G, LENGTH, LSUN, LUMINOSITY, MASS, RSUN, TEM
                     quantity, AU_M, YR_S)
 
 DEG = math.pi / 180.0
+MAX_LIST = 1000000          # longest list a script may build
 MAS = DEG / 3.6e6
 
 
@@ -341,8 +342,16 @@ class Interpreter(WorldsMixin):
                       hint="define it first with `let %s = ...`" % key)
         if t is A.VectorLit:
             return self.make_vector([self.eval(p) for p in node.parts], node)
+        if t is _Const:
+            return node.value
+        if t is A.ListLit:
+            return [self.eval(p) for p in node.items]
+        if t is A.Index:
+            return self.eval_index(node)
         if t is A.Unary:
             v = self.eval(node.operand)
+            if isinstance(v, list):
+                return [self._negate(x, node) if node.op == "-" else x for x in v]
             if not isinstance(v, Quantity):
                 self.fail("cannot negate %s" % _kind(v), node)
             return -v if node.op == "-" else v
@@ -371,6 +380,9 @@ class Interpreter(WorldsMixin):
             return v.value != 0 and v.value == v.value
         if isinstance(v, str):
             return bool(v)
+        if isinstance(v, list):
+            self.fail("a list is not true or false by itself", node,
+                      hint="use any(...) or all(...), or len(...) > 0")
         self.fail("cannot use %r as a condition" % (v,), node)
 
     def make_vector(self, parts, node):
@@ -400,6 +412,32 @@ class Interpreter(WorldsMixin):
         left = self.eval(node.left)
         right = self.eval(node.right)
         op = node.op
+        if isinstance(left, list) or isinstance(right, list):
+            return self._broadcast(op, left, right, node)
+        return self._binary_values(op, left, right, node)
+
+    def _broadcast(self, op, left, right, node):
+        """Lists combine element by element, with each other or with one value."""
+        if isinstance(left, list) and isinstance(right, list):
+            if len(left) != len(right):
+                self.fail("cannot combine lists of different lengths (%d and %d) with %s"
+                          % (len(left), len(right), op), node)
+            pairs = zip(left, right)
+        elif isinstance(left, list):
+            pairs = ((x, right) for x in left)
+        else:
+            pairs = ((left, y) for y in right)
+        return [self._broadcast(op, a, b, node) if isinstance(a, list) or isinstance(b, list)
+                else self._binary_values(op, a, b, node) for a, b in pairs]
+
+    def _negate(self, v, node):
+        if isinstance(v, list):
+            return [self._negate(x, node) for x in v]
+        if not isinstance(v, Quantity):
+            self.fail("cannot negate %s" % _kind(v), node)
+        return -v
+
+    def _binary_values(self, op, left, right, node):
         lt, rt = isinstance(left, str), isinstance(right, str)
         if lt or rt:
             if lt and rt and op == "+":
@@ -518,6 +556,10 @@ class Interpreter(WorldsMixin):
             self.check_finite(result, node, [])
         return result
 
+    ELEMENTWISE = {"sqrt", "exp", "log", "ln", "log10", "floor", "ceil", "sinh", "cosh",
+                   "tanh", "sin", "cos", "tan", "asin", "acos", "atan", "deg", "degrees",
+                   "rad", "radians", "abs", "mag", "norm", "length", "round"}
+
     MATH_FUNCS = {"vec", "vector", "mag", "norm", "length", "abs", "dot", "cross",
                   "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "deg",
                   "degrees", "rad", "radians", "round"}
@@ -540,6 +582,16 @@ class Interpreter(WorldsMixin):
         else:
             args = [self.eval(a) for a in node.args]
         self._call_args = args
+        if name in self.LIST_FUNCS:
+            return self.list_function(name, args, node)
+        if name in ("min", "max") and len(args) == 1 and isinstance(args[0], list):
+            if not args[0]:
+                self.fail("%s() of an empty list" % name, node)
+            args = list(args[0])
+        if len(args) == 1 and isinstance(args[0], list) and name in self.ELEMENTWISE:
+            # sqrt([1, 4, 9]) is [1, 2, 3]
+            return [self._eval_call(A.Call(line=node.line, col=node.col, func=name,
+                                           args=[_Const(x)])) for x in args[0]]
 
         def need(k):
             if len(args) != k:
@@ -687,6 +739,141 @@ class Interpreter(WorldsMixin):
                        "energy_error, collisions; if(c, a, b); planets: radius_of, "
                        "gravity_of, density_of, surface_temperature_of, j2_of, k2_of, "
                        "inertia_of, core_radius_of, central_pressure_of, ...")
+
+    def eval_index(self, node):
+        base = self.eval(node.base)
+        idx = self.eval(node.index)
+        if not isinstance(idx, Quantity) or not idx.dimensionless or idx.is_vector \
+                or idx.value != int(idx.value):
+            self.fail("an index must be a whole number, got %s" % _show_value(idx), node)
+        k = int(idx.value)
+        if isinstance(base, Quantity) and base.is_vector:
+            items = [Quantity(c, base.dims) for c in base.value]
+        elif isinstance(base, (list, str)):
+            items = base
+        else:
+            self.fail("only a list, a vector or text can be indexed, not %s" % _kind(base),
+                      node)
+        if not -len(items) <= k < len(items):
+            self.fail("index %d is outside a %s of length %d"
+                      % (k, "list" if isinstance(base, list) else "value", len(items)), node,
+                      hint="indices count from 0; -1 is the last")
+        return items[k]
+
+    LIST_FUNCS = {"len", "sum", "mean", "median", "std", "sort", "reverse", "any", "all",
+                  "linspace", "logspace", "range", "append", "concat", "list"}
+
+    def list_function(self, name, args, node):
+        def need_list(k=0):
+            if len(args) <= k or not isinstance(args[k], list):
+                self.fail("%s() needs a list" % name, node,
+                          hint="write one as [1, 2, 3] or build it with linspace(a, b, n)")
+            return args[k]
+
+        def count(v, what):
+            if not isinstance(v, Quantity) or not v.dimensionless or v.is_vector or \
+                    not math.isfinite(v.value) or v.value != int(v.value) or v.value < 0:
+                self.fail("%s must be a whole number" % what, node)
+            if v.value > MAX_LIST:
+                self.fail("%s is %g; a list may hold at most %d values"
+                          % (what, v.value, MAX_LIST), node)
+            return int(v.value)
+
+        if name == "len":
+            if len(args) != 1 or not isinstance(args[0], (list, str)):
+                self.fail("len() takes one list or text", node)
+            return Quantity(float(len(args[0])))
+        if name == "list":
+            return list(args)
+        if name in ("append", "concat"):
+            xs = need_list()
+            if name == "append":
+                out = xs + list(args[1:])
+            else:
+                out = list(xs)
+                for k in range(1, len(args)):
+                    out += need_list(k)
+            if len(out) > MAX_LIST:
+                self.fail("a list may hold at most %d values" % MAX_LIST, node)
+            return out
+        if name in ("linspace", "logspace"):
+            if len(args) != 3:
+                self.fail("%s(start, stop, count)" % name, node)
+            a, b, n = args
+            n = count(n, "the count")
+            if not (isinstance(a, Quantity) and isinstance(b, Quantity)) or not a.same_dims(b):
+                self.fail("%s() needs two ends with the same units" % name, node,
+                          cls=UnitError)
+            if n < 2:
+                return [a][:n]
+            if name == "linspace":
+                return [Quantity(a.value + (b.value - a.value) * k / (n - 1), a.dims)
+                        for k in range(n)]
+            if a.value <= 0 or b.value <= 0:
+                self.fail("logspace() needs two positive ends", node)
+            r = (b.value / a.value) ** (1.0 / (n - 1))
+            return [Quantity(a.value * r ** k, a.dims) for k in range(n)]
+        if name == "range":
+            if not 1 <= len(args) <= 3:
+                self.fail("range(n), range(start, stop) or range(start, stop, step)", node)
+            if len(args) == 1:
+                return [Quantity(float(k)) for k in range(count(args[0], "range()'s count"))]
+            a, b = args[0], args[1]
+            step = args[2] if len(args) == 3 else Quantity(1.0, a.dims if isinstance(
+                a, Quantity) else DIMLESS)
+            if not all(isinstance(q, Quantity) and q.same_dims(a) for q in (b, step)):
+                self.fail("range() needs start, stop and step in the same units", node,
+                          cls=UnitError)
+            if step.value == 0:
+                self.fail("range() step cannot be zero", node)
+            out, v = [], a.value
+            while (v < b.value - 1e-12 * abs(step.value)) if step.value > 0 \
+                    else (v > b.value + 1e-12 * abs(step.value)):
+                out.append(Quantity(v, a.dims))
+                v += step.value
+                if len(out) > MAX_LIST:
+                    self.fail("range() would make more than %d values" % MAX_LIST, node)
+            return out
+        xs = need_list()
+        if len(args) != 1:
+            self.fail("%s() takes one list" % name, node)
+        if name in ("any", "all"):
+            return Quantity(1.0 if (any if name == "any" else all)(
+                self.truth(x, node) for x in xs) else 0.0)
+        if name == "reverse":
+            return list(reversed(xs))
+        nums = [x for x in xs if isinstance(x, Quantity) and not x.is_vector]
+        if name == "sort":
+            if len(nums) != len(xs) and not all(isinstance(x, str) for x in xs):
+                self.fail("sort() needs a list of numbers or of text", node)
+            try:
+                return sorted(xs, key=lambda q: q if isinstance(q, str) else _SortKey(q))
+            except UnitError as exc:
+                self.fail("sort() needs values with the same units: " + exc.message, node,
+                          cls=UnitError)
+        if len(nums) != len(xs):
+            self.fail("%s() needs a list of numbers" % name, node)
+        if name == "sum":
+            total = Quantity(0.0, nums[0].dims) if nums else Quantity(0.0)
+            for q in nums:
+                total = self._binary_values("+", total, q, node)
+            return total
+        if not nums:
+            self.fail("%s() of an empty list" % name, node)
+        dims = nums[0].dims
+        if any(not q.same_dims(nums[0]) for q in nums):
+            self.fail("%s() needs values with the same units" % name, node, cls=UnitError)
+        vals = [q.value for q in nums]
+        if name == "mean":
+            return Quantity(sum(vals) / len(vals), dims)
+        if name == "median":
+            s = sorted(vals)
+            m = len(s) // 2
+            return Quantity(s[m] if len(s) % 2 else (s[m - 1] + s[m]) / 2, dims)
+        if name == "std":
+            mu = sum(vals) / len(vals)
+            return Quantity(math.sqrt(sum((v - mu) ** 2 for v in vals) / len(vals)), dims)
+        self.fail("unknown list function %s()" % name, node)
 
     # -- user functions ------------------------------------------------
     def do_function(self, node):
@@ -997,6 +1184,13 @@ class Interpreter(WorldsMixin):
         for p in node.parts:
             if isinstance(p, A.InUnits):
                 v = self.eval(p.expr)
+                if isinstance(v, list):
+                    parts.append("[" + ", ".join(
+                        "%s" % _fmt(x.value / p.factor, 6) if isinstance(x, Quantity)
+                        and tuple(x.dims) == tuple(p.dims) else self.fail(
+                            "cannot show %s in %s" % (_show_value(x), p.label), p,
+                            cls=UnitError) for x in v) + "] " + p.label)
+                    continue
                 if not isinstance(v, Quantity):
                     self.fail("only a quantity can be shown in %s" % p.label, p)
                 if tuple(v.dims) != tuple(p.dims) and not (v.dimensionless and v.value == 0):
@@ -1009,12 +1203,16 @@ class Interpreter(WorldsMixin):
                     parts.append("%s %s" % (_fmt(v.value / p.factor, 6), p.label))
                 continue
             v = self.eval(p)
-            parts.append(v.display() if isinstance(v, Quantity) else str(v))
+            parts.append(_show_value(v))
         self.echo(" ".join(parts), force=True)
 
     def _range_values(self, node):
         if node.values:
-            return [self.eval(v) for v in node.values]
+            out = []
+            for expr in node.values:
+                v = self.eval(expr)
+                out.extend(v if isinstance(v, list) else [v])
+            return out
         start = self.eval(node.start)
         stop = self.eval(node.stop)
         if not isinstance(start, Quantity) or not isinstance(stop, Quantity):
@@ -1238,11 +1436,7 @@ class Interpreter(WorldsMixin):
         for label, expr in node.columns:
             v = self.eval(expr)
             labels.append(label or _expr_label(expr))
-            if isinstance(v, Quantity):
-                values.append("%.10g" % v.value if not v.is_vector
-                              else ";".join("%.10g" % c for c in v.value))
-            else:
-                values.append(str(v))
+            values.append(_csv_cell(v))
         self._write_row(node, labels, values)
 
     # -- metrics, for sweeps -------------------------------------------
@@ -3437,7 +3631,33 @@ def _wrap(node):
     return "(%s)" % text if isinstance(node, (A.Binary, A.Logical)) else text
 
 
+class _Const(A.Node):
+    """An already-evaluated value standing in an expression tree."""
+
+    def __init__(self, value):
+        super().__init__()
+        self.value = value
+
+
+class _SortKey:
+    def __init__(self, q):
+        self.q = q
+
+    def __lt__(self, other):
+        return self.q < other.q
+
+
+def _csv_cell(v):
+    if isinstance(v, Quantity):
+        return "%.10g" % v.value if not v.is_vector else ";".join("%.10g" % c for c in v.value)
+    if isinstance(v, list):
+        return ";".join(_csv_cell(x) for x in v)
+    return str(v)
+
+
 def _kind(v):
+    if isinstance(v, list):
+        return "a list"
     if isinstance(v, str):
         return "text (%r)" % v
     if isinstance(v, Quantity):

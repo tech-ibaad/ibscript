@@ -41,6 +41,17 @@ class Binary(Node):
 
 
 @dataclass
+class ListLit(Node):
+    items: List[Any] = field(default_factory=list)
+
+
+@dataclass
+class Index(Node):
+    base: Any = None
+    index: Any = None
+
+
+@dataclass
 class Call(Node):
     func: str = ""
     args: List[Any] = field(default_factory=list)

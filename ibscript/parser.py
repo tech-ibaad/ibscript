@@ -1140,6 +1140,13 @@ class Parser:
 
     def power(self):
         base = self.primary()
+        while self.peek().is_op("["):             # xs[0], grid[1][2]
+            op = self.next()
+            self.skip_newlines()
+            index = self.expression()
+            self.skip_newlines()
+            self.expect_op("]")
+            base = A.Index(line=op.line, col=op.col, base=base, index=index)
         if self.peek().is_op("^", "**"):
             op = self.next()
             return A.Binary(line=op.line, col=op.col, op="^", left=base, right=self.unary())
@@ -1176,6 +1183,20 @@ class Parser:
                     parts.append(self.expect_ident("a field name").text)
                 return A.Attribute(line=t.line, col=t.col, path=parts)
             return A.Name(line=t.line, col=t.col, name=t.text)
+        if t.is_op("["):
+            self.next()
+            items = []
+            self.skip_newlines()
+            while not self.peek().is_op("]"):
+                items.append(self.expression())
+                self.skip_newlines()
+                if self.peek().is_op(","):
+                    self.next()
+                    self.skip_newlines()
+                elif not self.peek().is_op("]"):
+                    self.error("expected ',' or ']' in a list")
+            self.expect_op("]")
+            return A.ListLit(line=t.line, col=t.col, items=items)
         if t.is_op("("):
             self.next()
             self.skip_newlines()

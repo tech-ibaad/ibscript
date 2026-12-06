@@ -2422,11 +2422,13 @@ class TestRobustness(unittest.TestCase):
     def test_fuzzed_expressions_never_crash(self):
         import random
         from ibscript.interpreter import Interpreter
-        funcs = sorted(set(Interpreter.FUNCS1) | Interpreter.MATH_FUNCS | Interpreter.LIVE_FUNCS) + [
+        funcs = sorted(set(Interpreter.FUNCS1) | Interpreter.MATH_FUNCS | Interpreter.LIVE_FUNCS
+                       | Interpreter.LIST_FUNCS) + [
             "min", "max", "period_of", "drift", "survived", "max_e", "stop_time", "if"]
         atoms = ["0", "1", "-2.5", "3 AU", "1 Msun", "2 yr", "30 km/s", "90 deg", "1e300",
                  "1e-300", '"Earth"', '"x"', "Earth", "pi", "origin", "(1 AU, 0, 0)",
-                 "(1,2,3)", "nosuch"]
+                 "(1,2,3)", "nosuch", "[1, 2]", "[1 AU, 2 AU, 3 AU]", "[]", '["a", 1]',
+                 "[1, 2][0]", "[1, 2][5]"]
         ops = ["+", "-", "*", "/", "^", "<", "==", "and", "or"]
         rng = random.Random(20261206)
 
@@ -2593,6 +2595,56 @@ class TestAssertAndInterpolation(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             run('for k in 1, 2 {\n  collect k into "k_{k:d}.csv"\n}\n', out_dir=d)
             self.assertEqual(sorted(os.listdir(d)), ["k_1.csv", "k_2.csv"])
+
+
+class TestLists(unittest.TestCase):
+    def ev(self, expr, pre=""):
+        return run(pre + "\nlet z = " + expr).env["z"]
+
+    def test_literals_index_and_broadcast(self):
+        self.assertEqual([q.value for q in self.ev("[1, 2] + [10, 20]")], [11, 22])
+        self.assertEqual([q.value for q in self.ev("-[1, 2] * 3")], [-3, -6])
+        self.assertAlmostEqual(self.ev("([1, 2, 5] * Mearth)[-1]").to("Mearth"), 5.0)
+        self.assertAlmostEqual(self.ev("(1 AU, 2 AU, 0)[1]").to("AU"), 2.0)
+        self.assertEqual([q.value for q in self.ev("[1, 2, 3] > 1")], [0, 1, 1])
+
+    def test_reductions(self):
+        self.assertAlmostEqual(self.ev("mean([1, 2, 6] * AU)").to("AU"), 3.0)
+        self.assertEqual(self.ev("median([3, 1, 2, 10])").value, 2.5)
+        self.assertEqual(self.ev("std([1, 3])").value, 1.0)
+        self.assertEqual(self.ev("sum([])").value, 0.0)
+        self.assertAlmostEqual(self.ev("max(linspace(1 AU, 2 AU, 5))").to("AU"), 2.0)
+        self.assertEqual(self.ev("len(range(4))").value, 4)
+        self.assertEqual(self.ev("any([0, 0, 1])").value, 1.0)
+        self.assertEqual(self.ev("all([0, 1])").value, 0.0)
+
+    def test_builders(self):
+        self.assertEqual([round(q.to("AU"), 9) for q in self.ev("logspace(1 AU, 100 AU, 3)")],
+                         [1, 10, 100])
+        self.assertEqual([q.to("AU") for q in self.ev("range(1 AU, 2 AU, 0.5 AU)")], [1, 1.5])
+        self.assertEqual([q.value for q in self.ev("sort([3, 1, 2])")], [1, 2, 3])
+        self.assertEqual([q.value for q in self.ev("concat([1], [2, 3])")], [1, 2, 3])
+        self.assertEqual([q.value for q in self.ev("sqrt([1, 4, 9])")], [1, 2, 3])
+
+    def test_errors(self):
+        for expr in ("[1, 2] + [1, 2, 3]", "[1, 2][2]", "[1][0.5]", "mean([])",
+                     "mean([1 AU, 1 kg])", "sum([1 AU, 1 kg])", "linspace(1 AU, 2 kg, 3)",
+                     "range(1, 2, 0)", "range(1e300)", "linspace(0, 1, 1e12)"):
+            with self.subTest(expr):
+                with self.assertRaises(IBScriptError):
+                    self.ev(expr)
+        with self.assertRaises(IBScriptError) as ctx:
+            run("if [1] { print 1 }")
+        self.assertIn("any(", ctx.exception.hint)
+
+    def test_for_over_a_list_and_collect(self):
+        with tempfile.TemporaryDirectory() as d:
+            run('let ms = [1, 2] * Mearth\nfor m in ms, 5 Mearth {\n'
+                '  collect m / Mearth as "m", [m, m] into "m.csv"\n}', out_dir=d)
+            with open(os.path.join(d, "m.csv")) as fh:
+                rows = fh.read().split()
+        self.assertEqual([r.split(",")[0] for r in rows[1:]], ["1", "2", "5"])
+        self.assertEqual(len(rows[1].split(",")[1].split(";")), 2)
 
 
 def run_value(interp, expr):

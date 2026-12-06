@@ -20,6 +20,7 @@ A complete reference. Everything here is implemented; nothing is aspirational.
 - [`include` — sharing definitions between scripts](#include--sharing-definitions-between-scripts)
 - [`assert` — checks that stop the run](#assert--checks-that-stop-the-run)
 - [Text and formatting](#text-and-formatting)
+- [Lists](#lists)
 - [Reference tables](#reference-tables)
 
 ---
@@ -1006,6 +1007,42 @@ trial of a sweep can write its own file. A unit is part of the text, so for a
 file name divide it out — `{a / AU:.2f}` gives `1.52`, where
 `{a in AU:.2f}` gives `1.52 AU`. A string cannot contain its own quote
 character; use the other kind of quote around it.
+
+---
+
+## Lists
+
+```ibscript
+let masses = [1, 2, 5] * Mearth          # a list, scaled element by element
+let radii  = linspace(0.5 AU, 2 AU, 7)
+print mean(masses) in Mearth, masses[0], masses[-1]
+for m in masses { ... }                   # loop over a list
+```
+
+Lists are written in square brackets and may hold numbers with units, vectors,
+text, or other lists. Indices count from 0, and negative indices count from the
+end; vectors and text can be indexed too, so `(1 AU, 2 AU, 0)[1]` is `2 AU`.
+
+Arithmetic and comparisons work element by element: a list with a single value
+(`[1, 2] * AU`), or two lists of the same length (`[1, 2] + [10, 20]`).
+One-argument maths functions apply to each element, so `sqrt([1, 4, 9])` is
+`[1, 2, 3]`. A list is not true or false by itself: use `any`, `all` or `len`.
+
+| function | gives |
+|---|---|
+| `len(xs)` | number of elements (also the length of text) |
+| `sum`, `mean`, `median`, `std` | the usual statistics; `std` is the population standard deviation |
+| `min(xs)`, `max(xs)` | smallest and largest (they still take several arguments too) |
+| `any(xs)`, `all(xs)` | whether any or every element is true |
+| `sort(xs)`, `reverse(xs)` | a sorted or reversed copy |
+| `linspace(a, b, n)` | n evenly spaced values from a to b |
+| `logspace(a, b, n)` | n values from a to b with an even ratio between them |
+| `range(n)`, `range(a, b [, step])` | 0, 1, … n−1; or a, a+step, … up to but not including b |
+| `append(xs, v, ...)`, `concat(xs, ys, ...)` | a longer copy |
+
+`print` shows a list in brackets, `in UNIT` converts every element, and
+`collect` writes it into one cell separated by semicolons. A list holds at most
+a million values.
 
 ---
 

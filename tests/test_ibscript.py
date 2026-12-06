@@ -16,6 +16,19 @@ from ibscript.physics import analysis, kepler, nbody, observe, potentials, stell
 from ibscript.scene3d import Camera, Scene3D
 
 
+class python_only:
+    """Run without the compiled core."""
+
+    def __enter__(self):
+        from ibscript.physics import fast
+        self._saved = fast.available
+        fast.available = lambda: False
+
+    def __exit__(self, *exc):
+        from ibscript.physics import fast
+        fast.available = self._saved
+
+
 def run(src, **kw):
     kw.setdefault("quiet", True)
     return ibscript.run_source(src, "<test>", **kw)
@@ -726,7 +739,9 @@ class TestSweeps(unittest.TestCase):
             self.assertAlmostEqual(max(dead) - 1.0, 3.46 * rh, delta=0.12)
 
     def test_a_failed_trial_still_produces_a_row(self):
-        with tempfile.TemporaryDirectory() as d:
+        # which trial overflows depends on rounding in a chaotic run, so pin
+        # the pure-Python path this expectation was measured on
+        with python_only(), tempfile.TemporaryDirectory() as d:
             # whfast cannot survive the close encounters in the tight trials
             run("""
             for a = 1.12 AU to 1.40 AU in 5 steps {
@@ -2544,7 +2559,7 @@ class TestRobustness(unittest.TestCase):
         original = getattr(integrators.Symplectic, name)
         setattr(integrators.Symplectic, name, replacement(original))
         try:
-            with self.assertRaises(PhysicsError) as ctx:
+            with python_only(), self.assertRaises(PhysicsError) as ctx:
                 run(self.SRC)
         finally:
             setattr(integrators.Symplectic, name, original)
@@ -3192,6 +3207,78 @@ class TestContinueAndBurn(unittest.TestCase):
                                / units.YR_S / 1e3, 1.0, delta=0.01)
         self.assertNotEqual(i.run.vel[0], i.run.vel[-1])
         self.assertEqual(i.system.bodies[1].velocity, i.run.vel[0][1])
+
+
+class TestCompiledCore(unittest.TestCase):
+    PLANETS = ('system { body Sun { mass 1 Msun }\n'
+               '  body J { mass 1 Mjup; orbit Sun { a 5.2 AU; e 0.05 } }\n'
+               '  body S { mass 0.000286 Msun; orbit Sun { a 9.5 AU; e 0.05; i 2 deg } } }\n')
+
+    def setUp(self):
+        from ibscript.physics import fast
+        if not fast.available():
+            self.skipTest("no C compiler: " + str(fast.why_not))
+
+    def both(self, src):
+        compiled = run(src)
+        with python_only():
+            plain = run(src)
+        return compiled.run, plain.run
+
+    def test_symplectic_schemes_agree_with_python(self):
+        for integ in ("leapfrog", "yoshida", "pefrl", "euler"):
+            c, p = self.both(self.PLANETS + 'simulate 200 yr step 0.2 yr using %s '
+                             'sample 10 yr' % integ)
+            self.assertTrue(c.compiled, integ)
+            self.assertFalse(p.compiled)
+            self.assertEqual(len(c.times), len(p.times))
+            for a, b in zip(c.times, p.times):
+                self.assertEqual(a, b)
+            for k in range(3):
+                for j in range(3):
+                    self.assertAlmostEqual(c.pos[-1][k][j], p.pos[-1][k][j], delta=1e-10,
+                                           msg=integ)
+            self.assertEqual(c.evaluations, p.evaluations)
+
+    def test_whfast_agrees_with_python(self):
+        c, p = self.both(self.PLANETS + 'simulate 500 yr step 0.5 yr using whfast sample 50 yr')
+        self.assertTrue(c.compiled)
+        for k in range(3):
+            for j in range(3):
+                self.assertAlmostEqual(c.pos[-1][k][j], p.pos[-1][k][j], delta=1e-9)
+        self.assertAlmostEqual(c.energy_drift(), p.energy_drift(), delta=1e-10)
+
+    def test_softening_and_frozen_bodies(self):
+        src = ('system { frame origin\n  body A { mass 1 Msun; fixed }\n'
+               '  body B { mass 0.1 Msun; at (1 AU, 0, 0); velocity (0, 6 AU/yr, 0) } }\n'
+               'simulate 5 yr step 0.01 yr using leapfrog softening 0.01 AU sample 1 yr')
+        c, p = self.both(src)
+        self.assertEqual(c.pos[-1][0], (0.0, 0.0, 0.0))
+        for j in range(3):
+            self.assertAlmostEqual(c.pos[-1][1][j], p.pos[-1][1][j], delta=1e-10)
+
+    def test_extra_physics_falls_back_to_python(self):
+        for clause in ('until time() > 1 yr', 'collisions', 'relativity'):
+            i = run(self.PLANETS + 'simulate 2 yr step 0.1 yr using leapfrog ' + clause)
+            self.assertFalse(i.run.compiled, clause)
+
+    def test_large_n_direct_sum(self):
+        from ibscript.physics import fast, forces
+        import random
+        rng = random.Random(3)
+        n = 40
+        pos = [[rng.uniform(-1, 1) for _ in range(3)] for _ in range(n)]
+        m = [rng.uniform(0.1, 1) for _ in range(n)]
+        a = fast.accel(pos, m, 1e-4, forces.G)
+        b = [[0.0] * 3 for _ in range(n)]
+        forces.newtonian_py(pos, m, 1e-4, b)
+        for x, y in zip(a, b):
+            for j in range(3):
+                self.assertAlmostEqual(x[j], y[j], delta=1e-9 * (1 + abs(y[j])))
+
+    def test_summary_says_compiled(self):
+        i = run(self.PLANETS + 'simulate 10 yr step 0.1 yr using whfast')
+        self.assertTrue(any("compiled" in ln for ln in i.lines))
 
 
 def run_value(interp, expr):

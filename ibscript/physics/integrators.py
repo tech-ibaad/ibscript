@@ -21,6 +21,7 @@ import math
 
 from ..errors import PhysicsError
 from . import kepler
+from . import fast
 from .forces import G
 
 try:                                        # pragma: no cover
@@ -132,6 +133,20 @@ class Symplectic(Stepper):
         self.t += dt
         self.accepted += 1
         return dt, dt
+
+    EVALS = {"euler": 1, "leapfrog": 1, "yoshida": 3, "pefrl": 4}
+
+    def run_fast(self, dt, k):
+        """k steps in the compiled core (pure point-mass gravity only)."""
+        f = self.force
+        a = self._a.tolist() if hasattr(self._a, "tolist") else self._a
+        self.pos, self.vel, a = fast.symplectic(
+            self.scheme, self.pos, self.vel, a, f.masses, f.soft2, G, f.frozen, dt, k)
+        self._a = a
+        for _ in range(k):
+            self.t += dt
+        self.accepted += k
+        f.evaluations += k * self.EVALS[self.scheme]
 
 
 # --- flat-vector helpers for the Runge-Kutta family -----------------------
@@ -467,6 +482,16 @@ class WHFast(Stepper):
                 d = math.sqrt(sum((self.Q[i][k] - self.Q[j][k]) ** 2
                                   for k in range(3)))
                 self.closest_hill = min(self.closest_hill, d / hill)
+
+    def run_fast(self, dt, k):
+        """k steps in the compiled core (pure point-mass gravity only)."""
+        self.Q, self.V, self._chi, self.closest_hill, self._checks = fast.whfast(
+            self.m, self.centre, self.force.soft2, G, self.Q, self.V, self._chi, dt, k,
+            self.closest_hill, self._checks)
+        for _ in range(k):
+            self.t += dt
+        self.accepted += k
+        self.force.evaluations += 2 * k
 
     def step(self, dt):
         self._kick(0.5 * dt)

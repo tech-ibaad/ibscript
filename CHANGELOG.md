@@ -8,6 +8,10 @@ running under every later 1.x.
 ## [Unreleased]
 
 ### Added
+- A compiled core, built on first use when a C compiler is available:
+  WHFast runs about 90 times faster, the fixed-step symplectic schemes 25-45
+  times, and large-N force sums about 3 times. Without a compiler, or with
+  `IBSCRIPT_NO_FAST=1`, everything runs in Python as before.
 - `simulate ... until COND` (also `stop when COND`): end a run the moment a
   condition holds, checked after every step; `checking every DT` to test it
   less often. `stopped()` and `stop_time()` report what happened.

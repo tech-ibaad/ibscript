@@ -265,6 +265,9 @@ def restart_stepper(stepper, force, pos, vel, t):
 
 
 # --- the driver -----------------------------------------------------------
+from . import fast as _fast
+
+
 def _private_copy(system):
     import copy
     mine = copy.copy(system)
@@ -582,7 +585,30 @@ def _integrate(traj, stepper, force, system, duration, dt, adaptive, start_t, sa
         dt = (duration - start_t) / nsteps
         traj.dt = dt
         every = max(1, int(round(sample / dt)))
-        for step in range(1, nsteps + 1):
+        # Between two snapshots nothing looks at the system, so a run of pure
+        # point-mass gravity can hand that whole stretch to the compiled core.
+        compiled = (stop is None and not collisions and force.pure
+                    and hasattr(stepper, "run_fast") and _fast.available())
+        traj.compiled = compiled
+        step = 0
+        while compiled and step < nsteps:
+            k = min(every - step % every, nsteps - step)
+            try:
+                stepper.run_fast(dt, k)
+            except FloatingPointError:
+                raise PhysicsError(
+                    "the integration broke down near t = %g yr: positions or "
+                    "velocities became infinite or undefined" % stepper.t,
+                    hint="usually a close encounter the step cannot resolve; use a "
+                         "smaller `step`, `softening`, or `using bs tolerance 1e-12`")
+            step += k
+            steps += k
+            if step % every == 0 or step == nsteps:
+                snapshot()
+            maybe_checkpoint()
+            if progress:
+                progress(step / nsteps)
+        for step in range(step + 1, nsteps + 1):
             stepper.step(dt)
             steps += 1
             if force.tidal:

@@ -29,6 +29,7 @@ packages = ["ibscript", "ibscript.physics", "ibscript.data", "ibscript.examples"
 [tool.setuptools.package-data]
 "ibscript.examples" = ["*.ibs"]
 ibscript = [
+  "physics/_fast.c",
   "data/*.py",
   "data/textures/*.jpg",
   "data/textures/*.png",

@@ -182,6 +182,34 @@ linear in position. `report energy drift` measures the integration error
 *between* mergers and reports the merger bookkeeping separately, so the two are
 never confused.
 
+## Speed: the compiled core
+
+IBScript runs without a compiler, but uses one when it can. On the first run it
+builds a small C library (`ibscript/physics/_fast.c`) into
+`~/.cache/ibscript` and loads it with ctypes; if there is no compiler, the
+build fails, or `IBSCRIPT_NO_FAST=1` is set, everything stays in Python and
+gives the same answers more slowly.
+
+The compiled core takes over the stretch of steps between two snapshots when
+nothing needs to look at the system in between: `euler`, `leapfrog`,
+`yoshida`, `pefrl` and `whfast` with point-mass gravity (softening and `fixed`
+bodies are fine), and no `until`, `on`, `collisions` or extra forces. Large-N
+force evaluations for every other integrator also use it. A run that used it
+says `compiled` in its summary line. Store fewer snapshots (`sample`) for the
+biggest gain.
+
+| run | pure Python | compiled | speed-up |
+|---|---|---|---|
+| WHFast, four giant planets, 0.5 yr step | 9,300 steps/s | 840,000 steps/s | 90× |
+| Yoshida, same | 79,000 steps/s | 3,500,000 steps/s | 44× |
+| Leapfrog, same | 217,000 steps/s | 5,900,000 steps/s | 27× |
+| Leapfrog, N = 1000 cluster | 51 ms/step | 16 ms/step | 3× |
+
+The C loops mirror the Python ones operation for operation. Leapfrog and the
+other fixed-step schemes agree to the last digit printed; WHFast's Kepler
+solver agrees to about 10⁻⁹ AU after 40,000 steps, which is rounding. The test
+suite runs both paths against each other.
+
 ## Scaling
 
 Direct summation is O(N²) and vectorised through NumPy in row blocks, so memory

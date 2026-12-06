@@ -52,6 +52,9 @@ def newtonian_py(pos, masses, soft2, acc):
 _CHUNK_BYTES = 64 << 20
 
 
+from . import fast as _fast
+
+
 def newtonian_np(pos, masses, soft2):
     n = len(masses)
     rows = max(1, min(n, int(_CHUNK_BYTES // (24 * max(n, 1)))))
@@ -341,6 +344,9 @@ class ForceModel:
         self.spins = [list(s) for s in (spins or [])]
         self.any_frozen = any(self.frozen)
         self.velocity_dependent = bool(self.gr_sources or self.betas or self.tidal)
+        # point masses and nothing else: the compiled core can take over
+        self.pure = not (self.oblate or self.gr_sources or self.betas or self.tidal
+                         or self.potentials or tree is not None)
         self.evaluations = 0
         self._use_np = (_np is not None and self.n >= NUMPY_MIN_BODIES
                         and not self.oblate and not self.gr_sources
@@ -352,6 +358,9 @@ class ForceModel:
     # -- acceleration -------------------------------------------------
     def accel(self, pos, vel=None, t=0.0):
         self.evaluations += 1
+        if self.pure and self.n >= NUMPY_MIN_BODIES and _fast.available():
+            plist = pos.tolist() if hasattr(pos, "tolist") else pos
+            return _fast.accel(plist, self.masses, self.soft2, G, self.frozen)
         if self._use_np:
             p = pos if hasattr(pos, "shape") else _np.asarray(pos, dtype=float)
             a = newtonian_np(p, self._m, self.soft2)

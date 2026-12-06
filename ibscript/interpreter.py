@@ -2543,6 +2543,8 @@ class Interpreter(WorldsMixin):
         extra = ""
         if traj.tolerance:
             extra = ", tol %.0e, %d rejected" % (traj.tolerance, traj.rejected)
+        if getattr(traj, "compiled", False):
+            extra += ", compiled"
         if cont is not None:
             self.echo("continued %s: t = %s to %s %s in %d steps (%s%s), %d more "
                       "snapshots, %.2fs"

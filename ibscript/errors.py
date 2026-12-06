@@ -59,6 +59,13 @@ class RuntimeError_(IBScriptError):
         return "runtime error"
 
 
+class AssertionFailed(IBScriptError):
+    """An `assert` in the script did not hold."""
+
+    def kind(self):
+        return "assertion failed"
+
+
 class PhysicsError(IBScriptError):
     def kind(self):
         return "physics error"

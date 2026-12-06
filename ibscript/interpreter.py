@@ -12,7 +12,8 @@ from . import horizons as _horizons
 from .charts import MUTED as MUTED_MARK, PALETTE, Figure, animated_orbits_svg
 from .render3d import build_scene, has_texture as render_has_texture, write_scene_html
 from .scene3d import Scene3D, animated_scene3d_svg
-from .errors import IBScriptError, PhysicsError, RuntimeError_, UnitError
+from .errors import (AssertionFailed, IBScriptError, ParseError, PhysicsError,
+                     RuntimeError_, UnitError)
 from .parser import parse
 from .physics.observe import project as _project, sky_basis as _sky_basis
 from .physics import analysis as anal
@@ -188,6 +189,8 @@ class Interpreter(WorldsMixin):
         self.source = source
         self.filename = filename
         self.functions = {}
+        self.asserts_passed = 0
+        self._interp_cache = {}
         self.current = None           # the statement running now, for crash reports
         self.trial_failed = False     # writing the row of a sweep trial that blew up
         self.scopes = []              # parameter bindings of user functions
@@ -244,6 +247,11 @@ class Interpreter(WorldsMixin):
             self.close_collectors()
         return self
 
+    def report_checks(self):
+        if self.asserts_passed:
+            self.echo("all %d check%s passed" % (self.asserts_passed,
+                                                 "" if self.asserts_passed == 1 else "s"))
+
     def close_collectors(self):
         """`collect` outside a sweep leaves its file open for more rows; the
         end of the program is where it is finished."""
@@ -269,6 +277,7 @@ class Interpreter(WorldsMixin):
             A.ForStmt: self.do_for,
             A.CollectStmt: self.do_collect,
             A.IfStmt: self.do_if,
+            A.AssertStmt: self.do_assert,
             A.FunctionDef: self.do_function,
             A.IncludeStmt: self.do_include,
         }.get(type(node))
@@ -276,7 +285,7 @@ class Interpreter(WorldsMixin):
             self.fail("cannot execute %s" % type(node).__name__, node)
         self.current = node
         try:
-            return handler(node)
+            return handler(self._interpolated(node))
         except OSError as exc:
             where = exc.filename or "a file"
             self.fail("could not %s %s: %s"
@@ -307,7 +316,10 @@ class Interpreter(WorldsMixin):
             return None
         t = type(node)
         if t is A.Literal:
-            return node.value
+            v = node.value
+            if isinstance(v, str) and ("{" in v or "}" in v):
+                return self.interpolate(v, node)
+            return v
         if t is A.Name:
             key = node.name
             if self.scopes:
@@ -827,6 +839,119 @@ class Interpreter(WorldsMixin):
             self.env[node.name] = self.overrides[node.name]
             return
         self.env[node.name] = self.eval(node.value)
+
+    def do_assert(self, node):
+        cond = node.condition
+        if self.truth(self.eval(cond), cond):
+            self.asserts_passed += 1
+            return
+        detail = ""
+        if isinstance(cond, A.Binary) and cond.op in ("<", ">", "<=", ">=", "==", "!="):
+            left, right = self.eval(cond.left), self.eval(cond.right)
+            parts = ["%s is %s" % (_expr_text(side), _show_value(val))
+                     for side, val in ((cond.left, left), (cond.right, right))
+                     if not isinstance(side, A.Literal)]
+            detail = " (%s)" % ", ".join(parts) if parts else ""
+        msg = ""
+        if node.message is not None:
+            m = self.eval(node.message)
+            msg = ": " + (m if isinstance(m, str) else _show_value(m))
+        self.fail("%s%s%s" % (_expr_text(cond), detail, msg), node, cls=AssertionFailed)
+
+    # -- "{expr in unit:format}" inside strings --------------------------
+    def interpolate(self, text, node=None):
+        if "{" not in text and "}" not in text:
+            return text
+        out, i, n = [], 0, len(text)
+        while i < n:
+            c = text[i]
+            if c == "{" and text.startswith("{{", i):
+                out.append("{")
+                i += 2
+                continue
+            if c == "}" and text.startswith("}}", i):
+                out.append("}")
+                i += 2
+                continue
+            if c == "}":
+                self.fail("a '}' in a string needs to be written '}}'", node)
+            if c != "{":
+                out.append(c)
+                i += 1
+                continue
+            j = text.find("}", i)
+            if j < 0:
+                self.fail("a '{' in a string starts a value to fill in, and needs a "
+                          "closing '}' (write '{{' for a literal brace)", node)
+            out.append(self._fill(text[i + 1:j], node))
+            i = j + 1
+        return "".join(out)
+
+    def _fill(self, inner, node):
+        spec = ""
+        body = inner
+        k = inner.rfind(":")
+        if k >= 0:
+            body, spec = inner[:k], inner[k + 1:].strip()
+        if not body.strip():
+            self.fail("empty {} in a string", node)
+        part = self._interp_cache.get(body)
+        if part is None:
+            from .parser import Parser
+            try:
+                p = Parser(body, self.filename)
+                part = p.print_part()
+                if p.peek().kind not in ("NEWLINE", "EOF"):
+                    raise ParseError("unexpected %r" % p.peek().text)
+            except IBScriptError as exc:
+                self.fail("cannot read {%s} in a string: %s" % (inner, exc.message), node)
+            self._interp_cache[body] = part
+        if isinstance(part, A.InUnits):
+            v = self.eval(part.expr)
+            if not isinstance(v, Quantity) or (tuple(v.dims) != tuple(part.dims) and
+                                               not (v.dimensionless and v.value == 0)):
+                self.fail("cannot show %s in %s" % (_show_value(v), part.label), node,
+                          cls=UnitError)
+            factor, sym = part.factor, part.label
+        else:
+            v = self.eval(part)
+            if not isinstance(v, Quantity):
+                return _show_value(v) if not spec else self._fmt_spec(v, spec, node)
+            if not spec:
+                return v.display()
+            factor, sym = v.display_unit()
+        vals = v.value if v.is_vector else (v.value,)
+        nums = [self._fmt_spec(x / factor, spec, node) if spec else _fmt(x / factor)
+                for x in vals]
+        body_text = "(" + ", ".join(nums) + ")" if v.is_vector else nums[0]
+        return (body_text + " " + sym).strip()
+
+    def _fmt_spec(self, x, spec, node):
+        if spec and spec[-1] in "dxXob" and isinstance(x, float) and x == int(x):
+            x = int(x)               # numbers are floats; `:d` means "as a whole number"
+        try:
+            return format(x, spec)
+        except (ValueError, TypeError):
+            self.fail("bad format %r in a string (examples: .3f, .2e, 8.1f, d)" % spec,
+                      node)
+
+    def _interpolated(self, node):
+        """Statements are reused by sweeps, so fill in a copy, never the original."""
+        path = getattr(node, "path", None)
+        opts = getattr(node, "options", None)
+        needs = isinstance(path, str) and "{" in path
+        if isinstance(opts, dict):
+            needs = needs or any(isinstance(v, str) and "{" in v for v in opts.values())
+        if not needs or isinstance(node, A.IncludeStmt):
+            return node
+        import copy
+        twin = copy.copy(node)
+        if isinstance(path, str):
+            twin.path = self.interpolate(path, node)
+        if isinstance(opts, dict):
+            twin.options = {k: self.interpolate(v, node) if isinstance(v, str) else v
+                            for k, v in opts.items()}
+        return twin
 
     def do_if(self, node):
         for cond, body in node.branches:
@@ -3274,6 +3399,44 @@ def _sweep_worker(item):
     return index, list(interp.collect_buffer), printed, error
 
 
+def _show_value(v):
+    if isinstance(v, Quantity):
+        return v.display()
+    if isinstance(v, list):
+        return "[" + ", ".join(_show_value(x) for x in v) + "]"
+    return str(v)
+
+
+def _expr_text(node):
+    """An expression written back out readably, for messages."""
+    t = type(node)
+    if t is A.Literal:
+        v = node.value
+        return '"%s"' % v if isinstance(v, str) else _show_value(v)
+    if t is A.Name:
+        return node.name
+    if t is A.Attribute:
+        return ".".join(node.path)
+    if t is A.Call:
+        return "%s(%s)" % (node.func, ", ".join(_expr_text(a) for a in node.args))
+    if t is A.Unary:
+        return node.op + _expr_text(node.operand)
+    if t is A.Binary:
+        return "%s %s %s" % (_wrap(node.left), node.op, _wrap(node.right))
+    if t is A.Logical:
+        if node.op == "not":
+            return "not " + _wrap(node.left)
+        return "%s %s %s" % (_wrap(node.left), node.op, _wrap(node.right))
+    if t is A.VectorLit:
+        return "(" + ", ".join(_expr_text(p) for p in node.parts) + ")"
+    return "..."
+
+
+def _wrap(node):
+    text = _expr_text(node)
+    return "(%s)" % text if isinstance(node, (A.Binary, A.Logical)) else text
+
+
 def _kind(v):
     if isinstance(v, str):
         return "text (%r)" % v
@@ -3358,6 +3521,7 @@ def run_source(source, filename=None, out_dir=None, quiet=False, overrides=None)
     interp.execute(program)
     for name in sorted(set(interp.overrides) - interp.overrides_used):
         interp.echo("note: --set %s was never used by the script" % name, force=True)
+    interp.report_checks()
     return interp
 
 

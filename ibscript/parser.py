@@ -34,7 +34,7 @@ STATEMENT_WORDS = {
     "cluster", "observer", "simulate", "run", "record", "save", "plot", "animate",
     "report", "show", "view", "observe", "print", "say", "for", "scan", "sweep",
     "collect", "row", "if", "else", "elif", "otherwise", "fn", "function", "def",
-    "include", "import", "use",
+    "include", "import", "use", "assert", "require",
 }
 
 # clauses that may carry a plot/animate/view/report/observe onto the next line
@@ -202,6 +202,7 @@ class Parser:
             "for": self.for_stmt, "scan": self.for_stmt, "sweep": self.for_stmt,
             "collect": self.collect_stmt, "row": self.collect_stmt,
             "if": self.if_stmt,
+            "assert": self.assert_stmt, "require": self.assert_stmt,
             "fn": self.function_def, "function": self.function_def,
             "def": self.function_def,
             "include": self.include_stmt, "import": self.include_stmt,
@@ -212,7 +213,7 @@ class Parser:
             self.error("unknown statement %r" % t.text,
                        hint="statements are: let, fn, include, system, planet, star, "
                             "population, observer, simulate, record, observe, plot, "
-                            "animate, view, report, print, if, for, collect")
+                            "animate, view, report, print, if, for, collect, assert")
         return fn()
 
     # -- blocks --------------------------------------------------------
@@ -993,6 +994,16 @@ class Parser:
             node.otherwise = self.block(self.statement)
             break
         return node
+
+    def assert_stmt(self):
+        t = self.next()
+        cond = self.expression()
+        message = None
+        if self.peek().is_op(",") or self.eat_word("else", "otherwise"):
+            if self.peek().is_op(","):
+                self.next()
+            message = self.expression()
+        return A.AssertStmt(line=t.line, col=t.col, condition=cond, message=message)
 
     def function_def(self):
         t = self.next()

@@ -18,6 +18,8 @@ A complete reference. Everything here is implemented; nothing is aspirational.
 - [`fn` — your own functions](#fn--your-own-functions)
 - [`if` — conditions](#if--conditions)
 - [`include` — sharing definitions between scripts](#include--sharing-definitions-between-scripts)
+- [`assert` — checks that stop the run](#assert--checks-that-stop-the-run)
+- [Text and formatting](#text-and-formatting)
 - [Reference tables](#reference-tables)
 
 ---
@@ -955,6 +957,55 @@ file that includes it, and `.ibs` may be left off. `import` and `use` are
 synonyms. Errors point at the line in the included file, a file that ends up
 including itself is reported rather than looping, and `ibs check` checks the
 included files too. Output files still land next to the main script.
+
+---
+
+## `assert` — checks that stop the run
+
+```ibscript
+assert drift() < 1e-8, "energy not conserved"
+assert semimajor(Earth) > 0.99 AU and semimajor(Earth) < 1.01 AU
+```
+
+An `assert` that holds does nothing; one that fails stops the script with exit
+status 1 and says what the two sides of the comparison were:
+
+```
+model.ibs:7:1: assertion failed: drift() < 1e-08 (drift() is 3.2e-06): energy not conserved
+```
+
+That makes a science script its own regression test: run it in CI and a change
+that breaks the physics fails the build. At the end of a run that had any,
+`all N checks passed` is printed. Inside a sweep a failing `assert` fails that
+trial only, like any other error. `require` is a synonym.
+
+---
+
+## Text and formatting
+
+Strings are written in double or single quotes. `+` joins two strings, and
+`==` / `!=` compare them.
+
+Inside any string, `{...}` is filled in with a value:
+
+```ibscript
+print "Mars is at {a in AU:.3f} and moving at {v in km/s:.1f}"
+print "{n:d} trials, drift {drift():.1e}"
+plot orbits title "a = {a in AU:.2f}" into "orbit_{a / AU:.2f}.svg"
+```
+
+| written | gives |
+|---|---|
+| `{x}` | the value as `print` shows it, with its unit |
+| `{x in km}` | in the unit you name, with it |
+| `{x:.3f}`, `{x in km:.2e}` | with a Python format: `.3f`, `.2e`, `8.1f`, `d` for a whole number |
+| `{{` and `}}` | literal braces |
+
+This works in `print`, in `let`, in titles, and in output file names, so each
+trial of a sweep can write its own file. A unit is part of the text, so for a
+file name divide it out — `{a / AU:.2f}` gives `1.52`, where
+`{a in AU:.2f}` gives `1.52 AU`. A string cannot contain its own quote
+character; use the other kind of quote around it.
 
 ---
 

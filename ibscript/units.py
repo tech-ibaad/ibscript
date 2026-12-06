@@ -382,6 +382,16 @@ class Quantity:
         return self.value < other.value
 
     # -- display ------------------------------------------------------
+    def display_unit(self):
+        """(factor, symbol) of the unit `display` would choose."""
+        key = tuple(self.dims)
+        if key in _DISPLAY:
+            sym, factor = _DISPLAY[key]
+            return factor, sym
+        if all(d == 0 for d in self.dims):
+            return 1.0, ""
+        return 1.0, _base_symbol(self.dims)
+
     def display(self, unit=None):
         key = tuple(self.dims)
         if unit is not None:

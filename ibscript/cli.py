@@ -43,6 +43,7 @@ def cmd_run(args):
     interp.execute(parse(source, name))
     for unused in sorted(set(interp.overrides) - interp.overrides_used):
         interp.echo("note: --set %s was never used by the script" % unused, force=True)
+    interp.report_checks()
     return 0
 
 

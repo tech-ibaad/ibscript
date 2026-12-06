@@ -2547,6 +2547,54 @@ class TestPackaging(unittest.TestCase):
                         os.environ[k] = v
 
 
+class TestAssertAndInterpolation(unittest.TestCase):
+    def test_assert_passes_and_counts(self):
+        i = run('let x = 2\nassert x > 1\nassert x == 2, "two"')
+        self.assertEqual(i.asserts_passed, 2)
+
+    def test_assert_failure_shows_values(self):
+        from ibscript.errors import AssertionFailed
+        with self.assertRaises(AssertionFailed) as ctx:
+            run('let x = 3 AU\nassert x < 2 AU, "too far: {x in AU:.1f}"')
+        msg = ctx.exception.message
+        self.assertIn("x < 2 AU", msg)
+        self.assertIn("x is 3 AU", msg)
+        self.assertIn("too far: 3.0 AU", msg)
+        self.assertEqual(ctx.exception.line, 2)
+
+    def test_assert_in_a_sweep_fails_only_that_trial(self):
+        with tempfile.TemporaryDirectory() as d:
+            i = run('for k in 1, 2, 3 {\n  assert k != 2\n  collect k into "k.csv"\n}',
+                    out_dir=d)
+            with open(os.path.join(d, "k.csv")) as fh:
+                rows = fh.read().split()
+        # the failed trial still gets its row, so a map has no holes
+        self.assertEqual(rows, ["k", "1", "2", "3"])
+        self.assertIn("2 of 3 runs completed (1 failed)", "\n".join(i.lines))
+
+    def test_interpolation_formats(self):
+        i = run('let a = 1.523 AU\n'
+                'let s1 = "{a in AU:.2f}"\nlet s2 = "{a}"\nlet s3 = "{{x}} {3:d} {a / AU:.1f}"\n'
+                'let s4 = "{(1 AU, 0, 0) in km:.0f}"\nlet s5 = "{a in km:.3e}"')
+        self.assertEqual(i.env["s1"], "1.52 AU")
+        self.assertEqual(i.env["s2"], "1.523 AU")
+        self.assertEqual(i.env["s3"], "{x} 3 1.5")
+        self.assertEqual(i.env["s4"], "(149597871, 0, 0) km")
+        self.assertEqual(i.env["s5"], "2.278e+08 km")
+
+    def test_interpolation_errors(self):
+        for src in ('let s = "{1 AU in kg}"', 'let s = "{nosuch}"', 'let s = "{1:.q}"',
+                    'let s = "{1"', 'let s = "a } b"', 'let s = "{}"'):
+            with self.subTest(src):
+                with self.assertRaises(IBScriptError):
+                    run(src)
+
+    def test_paths_and_titles_are_filled_per_trial(self):
+        with tempfile.TemporaryDirectory() as d:
+            run('for k in 1, 2 {\n  collect k into "k_{k:d}.csv"\n}\n', out_dir=d)
+            self.assertEqual(sorted(os.listdir(d)), ["k_1.csv", "k_2.csv"])
+
+
 def run_value(interp, expr):
     from ibscript.parser import Parser
     return interp.eval(Parser(expr).expression()).value

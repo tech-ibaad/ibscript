@@ -202,6 +202,12 @@ class FunctionDef(Node):
 
 
 @dataclass
+class AssertStmt(Node):
+    condition: Any = None
+    message: Any = None          # an expression, usually a string
+
+
+@dataclass
 class IncludeStmt(Node):
     path: str = ""
 

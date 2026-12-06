@@ -43,6 +43,8 @@ running under every later 1.x.
   `for x in LIST`.
 - `record` takes any expression as a column, with `in UNIT` and `as "label"`.
 - `series(EXPR [, FROM, TO])` and `times()` turn a run into lists.
+- Function parameters and results may name their kind: `fn f(a: length, v: km/s) -> time`.
+  Wrong arguments are reported at the call; unit mistakes in the body at the `fn`.
 - Example `20_instability_map.ibs`.
 
 ### Changed

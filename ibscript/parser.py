@@ -4,7 +4,9 @@ from __future__ import annotations
 from . import ast_nodes as A
 from .errors import ParseError
 from .lexer import EOF, IDENT, NEWLINE, NUMBER, OP, STRING, tokenize
-from .units import DIMLESS, Quantity, is_unit, lookup_unit, div_dims, mul_dims, pow_dims
+from .units import (ACCELERATION, ANGLE, DENSITY, DIMLESS, FLUX, LENGTH, LUMINOSITY, MASS,
+                    PRESSURE, TEMPERATURE, TIME, VELOCITY, Quantity, is_unit, lookup_unit,
+                    div_dims, mul_dims, pow_dims)
 
 # words that terminate a name list or a bare target
 CLAUSE_WORDS = {
@@ -1020,18 +1022,23 @@ class Parser:
         t = self.next()
         name = self.expect_ident("a function name")
         self.expect_op("(")
-        params = []
+        params, types = [], []
         self.skip_newlines()
         if not self.peek().is_op(")"):
-            params.append(self.expect_ident("a parameter name").text)
-            while self.peek().is_op(","):
+            while True:
+                params.append(self.expect_ident("a parameter name").text)
+                types.append(self.type_spec() if self.peek().is_op(":") else None)
+                if not self.peek().is_op(","):
+                    break
                 self.next()
                 self.skip_newlines()
-                params.append(self.expect_ident("a parameter name").text)
         self.skip_newlines()
         self.expect_op(")")
         if len(set(params)) != len(params):
             self.error("a parameter name is repeated in %s()" % name.text, name)
+        returns = None
+        if self.peek().is_op("->"):
+            returns = self.type_spec()
         if not (self.peek().is_op("=") or self.eat_word("is")):
             self.error("expected `=` and an expression: fn %s(%s) = ..."
                        % (name.text, ", ".join(params)))
@@ -1040,7 +1047,50 @@ class Parser:
         self.skip_newlines()
         body = self.expression()
         return A.FunctionDef(line=t.line, col=t.col, name=name.text.lower(),
-                             params=params, body=body)
+                             params=params, body=body, types=types, returns=returns)
+
+    TYPE_NAMES = {
+        "length": LENGTH, "distance": LENGTH, "mass": MASS, "time": TIME,
+        "duration": TIME, "angle": ANGLE, "temperature": TEMPERATURE,
+        "velocity": VELOCITY, "speed": VELOCITY, "acceleration": ACCELERATION,
+        "luminosity": LUMINOSITY, "power": LUMINOSITY, "pressure": PRESSURE,
+        "density": DENSITY, "flux": FLUX, "irradiance": FLUX,
+        "energy": (2.0, 1.0, -2.0, 0.0, 0.0), "momentum": (1.0, 1.0, -1.0, 0.0, 0.0),
+        "frequency": (0.0, 0.0, -1.0, 0.0, 0.0),
+        "number": DIMLESS, "dimensionless": DIMLESS, "ratio": DIMLESS, "count": DIMLESS,
+    }
+    TYPE_KINDS = {"text": "text", "string": "text", "body": "body", "list": "list",
+                  "any": "any"}
+
+    def type_spec(self):
+        """`: length`, `: km/s`, `-> mass`: the kind of value a parameter takes
+        or a function gives back."""
+        self.next()                                   # ':' or '->'
+        tok = self.peek()
+        if tok.kind != IDENT:
+            self.error("expected a kind of value after %r, such as length, mass, "
+                       "time, velocity, number, text or body, or a unit such as km/s"
+                       % self.toks[self.i - 1].text, tok)
+        word = tok.text.lower()
+        if word in self.TYPE_NAMES:
+            self.next()
+            return A.TypeSpec(line=tok.line, col=tok.col, kind="dims",
+                              dims=self.TYPE_NAMES[word], label=word)
+        if word in self.TYPE_KINDS:
+            self.next()
+            return A.TypeSpec(line=tok.line, col=tok.col, kind=self.TYPE_KINDS[word],
+                              label=word)
+        if is_unit(tok.text):
+            start = self.i
+            q = self.unit_suffix(1.0)
+            label = "".join(t.text if t.kind != NUMBER else "%g" % t.value
+                            for t in self.toks[start:self.i])
+            return A.TypeSpec(line=tok.line, col=tok.col, kind="dims", dims=q.dims,
+                              label=label)
+        self.error("unknown kind of value %r: use length, mass, time, angle, velocity, "
+                   "acceleration, energy, temperature, luminosity, pressure, density, "
+                   "number, text, body, list or any, or a unit such as km/s"
+                   % tok.text, tok)
 
     def include_stmt(self):
         t = self.next()

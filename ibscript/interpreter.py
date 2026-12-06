@@ -21,7 +21,7 @@ from .physics import kepler, nbody, observe as obsmod, potentials as pots, stell
 from .worlds import WorldsMixin
 from .units import (ANGLE, DIMLESS, G, LENGTH, LSUN, LUMINOSITY, MASS, RSUN, TEMPERATURE,
                     TIME, VELOCITY, Quantity, as_quantity, cross, dot, is_unit, lookup_unit,
-                    quantity, AU_M, YR_S)
+                    quantity, AU_M, YR_S, dims_label)
 
 DEG = math.pi / 180.0
 MAX_LIST = 1000000          # longest list a script may build
@@ -895,6 +895,75 @@ class Interpreter(WorldsMixin):
             self.echo("note: fn %s() replaces the built-in function of that name"
                       % node.name)
         self.functions[node.name] = node
+        self._probe_function(node)
+
+    def _probe_function(self, fn):
+        """With every parameter typed by its dimensions, try the body once on
+        stand-in values so a unit mistake shows at the definition, not at the
+        first call deep inside a sweep. Only unit errors count: anything else
+        (a domain error at the stand-in value, a run not done yet) waits for a
+        real call."""
+        if not fn.params or not all(t is not None and t.kind == "dims" for t in fn.types):
+            return
+        args = [Quantity(1.0, t.dims) for t in fn.types]
+        saved_live, saved_depth = self.live, self.call_depth
+        self.scopes.append(dict(zip(fn.params, args)))
+        self.probing = getattr(self, "probing", 0) + 1
+        self.probe_calls = 0
+        try:
+            result = self.eval(fn.body)
+        except UnitError as exc:
+            if exc.line is None:
+                exc.line, exc.col = fn.line, fn.col
+            exc.message = "in fn %s(): %s" % (fn.name, exc.message)
+            raise
+        except (IBScriptError, ArithmeticError, ValueError, TypeError, RecursionError,
+                _ProbeTooLong):
+            return
+        finally:
+            self.probing -= 1
+            self.scopes.pop()
+            self.live, self.call_depth = saved_live, saved_depth
+        if fn.returns is not None:
+            self._check_type(fn.returns, result, "%s() should return" % fn.name, fn)
+
+    def _check_type(self, spec, value, what, node):
+        """Raise unless VALUE is the kind SPEC asks for."""
+        if spec is None or spec.kind == "any":
+            return
+        if spec.kind == "list":
+            if not isinstance(value, list):
+                self.fail("%s a list, got %s" % (what, _describe(value)), node)
+            return
+        if spec.kind in ("text", "body"):
+            if not isinstance(value, str):
+                self.fail("%s %s, got %s" % (what, "text" if spec.kind == "text"
+                                              else "a body name", _describe(value)), node)
+            names = self._body_names() if spec.kind == "body" else None
+            if names and value.lower() not in names:
+                self.fail("%s a body name, got %r, which is not a body here"
+                          % (what, value), node)
+            return
+        items = value if isinstance(value, list) else [value]
+        for v in items:
+            if not isinstance(v, Quantity):
+                self.fail("%s %s %s, got %s" % (what, _a(spec.label), spec.label,
+                                                _describe(v)), node)
+            if tuple(float(d) for d in v.dims) != \
+                    tuple(float(d) for d in spec.dims):
+                want = spec.label if spec.label in self.UNIT_WORDS \
+                    else "%s (like %s)" % (dims_label(spec.dims), spec.label)
+                raise UnitError("%s %s %s, got %s" % (what, _a(want), want, _describe(v)),
+                                line=node.line, col=node.col)
+
+    def _name_defined(self, name):
+        return (self.scopes and name in self.scopes[-1]) or name in self.env \
+            or name.lower() in self.env or name.lower() in self.CONSTANTS
+
+    UNIT_WORDS = {"length", "distance", "mass", "time", "duration", "angle", "temperature",
+                  "velocity", "speed", "acceleration", "luminosity", "power", "pressure",
+                  "density", "flux", "irradiance", "energy", "momentum", "frequency",
+                  "number", "dimensionless", "ratio", "count"}
 
     def call_function(self, name, node):
         fn = self.functions[name]
@@ -906,10 +975,28 @@ class Interpreter(WorldsMixin):
             self.fail("%s() called itself more than 100 deep - is a base case "
                       "missing?" % name, node,
                       hint="stop the recursion with if(cond, value, recursive call)")
-        args = [self.eval(a) for a in node.args]
+        if getattr(self, "probing", 0):
+            self.probe_calls += 1
+            if self.probe_calls > 1000:
+                raise _ProbeTooLong()
+        args = []
+        for a, spec in zip(node.args, fn.types or [None] * len(node.args)):
+            if spec is not None and spec.kind == "body" and type(a) is A.Name \
+                    and not self._name_defined(a.name) \
+                    and a.name.lower() in self._body_names():
+                args.append(a.name)
+            else:
+                args.append(self.eval(a))
+        for pname, spec, value, a in zip(fn.params, fn.types, args, node.args):
+            if spec is not None:
+                self._check_type(spec, value, "%s() expects %s to be" % (name, pname), a)
         self.scopes.append(dict(zip(fn.params, args)))
         self.call_depth += 1
         try:
+            if fn.returns is not None:
+                result = self.eval(fn.body)
+                self._check_type(fn.returns, result, "%s() should return" % name, node)
+                return result
             return self.eval(fn.body)
         except IBScriptError as exc:
             if exc.line is None:
@@ -3671,6 +3758,25 @@ def _sweep_worker(item):
         error = str(exc)
     printed = [ln for ln in interp.lines[lines_before:]]
     return index, list(interp.collect_buffer), printed, error
+
+
+class _ProbeTooLong(Exception):
+    """Trying a function body at its definition is taking too long: give up."""
+
+
+def _describe(v):
+    """A value and what kind it is, for type errors."""
+    if isinstance(v, Quantity):
+        return "%s (%s)" % (v.display(), dims_label(v.dims))
+    if isinstance(v, list):
+        return "a list"
+    if isinstance(v, str):
+        return "text %r" % v
+    return _show_value(v)
+
+
+def _a(word):
+    return "an" if word[:1].lower() in "aeiou" else "a"
 
 
 def _show_value(v):

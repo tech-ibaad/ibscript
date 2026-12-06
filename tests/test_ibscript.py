@@ -2685,6 +2685,70 @@ class TestRecordExpressionsAndSeries(unittest.TestCase):
             run(self.SRC + "let x = series(time(), 1 AU)")
 
 
+class TestTypedFunctions(unittest.TestCase):
+    HILL = 'fn hill(a: length, m: mass, M: mass) -> length = a * (m / (3 * M))^(1/3)\n'
+
+    def test_typed_function_works(self):
+        i = run(self.HILL + 'let r = hill(1 AU, 3e-6 Msun, 1 Msun)')
+        self.assertAlmostEqual(i.env["r"].value, 0.01, places=6)
+
+    def test_wrong_argument_dimensions(self):
+        with self.assertRaises(UnitError) as ctx:
+            run(self.HILL + 'let r = hill(1 yr, 1 Mearth, 1 Msun)')
+        self.assertIn("expects a to be a length, got 1 yr (time)", ctx.exception.message)
+        self.assertEqual(ctx.exception.line, 2)
+
+    def test_unit_as_type(self):
+        src = 'fn f(v: km/s) = v * 2\n'
+        self.assertEqual(run(src + "let x = f(1 AU/yr)").env["x"].dims, units.VELOCITY)
+        with self.assertRaises(UnitError) as ctx:
+            run(src + 'let x = f(1 AU)')
+        self.assertIn("velocity (like km/s)", ctx.exception.message)
+
+    def test_unit_mistake_caught_at_definition(self):
+        with self.assertRaises(UnitError) as ctx:
+            run('let x = 1\nfn bad(a: length, t: time) = a + t')
+        self.assertEqual(ctx.exception.line, 2)
+        self.assertIn("in fn bad()", ctx.exception.message)
+
+    def test_return_type(self):
+        with self.assertRaises(UnitError) as ctx:
+            run('fn f(a: length) -> time = a * 2')
+        self.assertIn("should return a time", ctx.exception.message)
+        with self.assertRaises(UnitError):
+            run('fn f(a) -> time = a * 2\nlet x = f(1 AU)')
+        run('fn f(a) -> time = a * 2\nlet x = f(1 yr)')
+
+    def test_probe_ignores_domain_errors(self):
+        i = run('fn f(x: number) = log(x - 1)\nlet y = f(3)')
+        self.assertAlmostEqual(i.env["y"].value, math.log(2))
+
+    def test_text_body_list_any(self):
+        src = PAIR % "2 AU" + ('fn who(b: body) -> text = "<{b}>"\n'
+                               'fn n(xs: list, t: text, z: any) = len(xs)\n')
+        i = run(src + 'let a = who(Inner)\nlet c = n([1, 2], "x", 3 AU)')
+        self.assertEqual(i.env["a"], "<Inner>")
+        self.assertEqual(i.env["c"].value, 2)
+        for bad in ('let a = who("Nobody")', 'let a = who(3)', 'let c = n(1, "x", 1)',
+                    'let c = n([1], 2, 1)'):
+            with self.assertRaises(IBScriptError):
+                run(src + bad)
+
+    def test_list_of_quantities_checked_elementwise(self):
+        src = 'fn total(xs: length) = sum(xs)\n'
+        self.assertAlmostEqual(run(src + 'let t = total([1 AU, 2 AU])').env["t"].value, 3)
+        with self.assertRaises(UnitError):
+            run(src + 'let t = total([1 AU, 2 yr])')
+
+    def test_probe_gives_up_on_expensive_bodies(self):
+        i = run('fn g(n: number) = if(n <= 100, g(n + 1) + g(n + 1), 1)\nlet x = 1')
+        self.assertEqual(i.env["x"].value, 1)
+
+    def test_unknown_kind_is_a_syntax_error(self):
+        with self.assertRaises(ParseError):
+            run("fn x(a: wombat) = a")
+
+
 def run_value(interp, expr):
     from ibscript.parser import Parser
     return interp.eval(Parser(expr).expression()).value

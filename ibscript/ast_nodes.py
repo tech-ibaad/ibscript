@@ -213,10 +213,19 @@ class IfStmt(Node):
 
 
 @dataclass
+class TypeSpec(Node):
+    kind: str = "dims"           # dims, text, body, list or any
+    dims: Any = None             # for kind "dims"
+    label: str = ""              # as written: "length", "km/s"
+
+
+@dataclass
 class FunctionDef(Node):
     name: str = ""
     params: List[str] = field(default_factory=list)
     body: Any = None             # an expression
+    types: List[Any] = field(default_factory=list)   # a TypeSpec or None per parameter
+    returns: Any = None          # a TypeSpec or None
 
 
 @dataclass

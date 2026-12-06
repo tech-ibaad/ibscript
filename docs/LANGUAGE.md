@@ -953,6 +953,33 @@ sees the latest `let`s and the last simulation. Units flow through as usual.
 function call itself. Recursion deeper than 100 calls is reported as an error.
 A function with the same name as a built-in replaces it, and says so once.
 
+### Saying what a function takes
+
+A parameter may name the kind of value it takes, and the function what it gives
+back:
+
+```ibscript
+fn hill(a: length, m: mass, M: mass) -> length = a * (m / (3 * M))^(1/3)
+fn crossing(v: km/s, d: AU) -> time = d / v
+fn tag(b: body, note: text) -> text = "{b}: {note}"
+```
+
+A call with the wrong kind of value stops at that call, saying which parameter
+was wrong: `hill() expects a to be a length, got 1 yr (time)`. When every
+parameter names its dimensions, the body is also tried once where the `fn` is
+written, so `fn bad(a: length, t: time) = a + t` is reported at its own line
+rather than at the first call, perhaps deep inside a sweep.
+
+| kind | accepts |
+|---|---|
+| `length`, `mass`, `time`, `angle`, `temperature`, `velocity`, `acceleration`, `energy`, `momentum`, `luminosity`, `pressure`, `density`, `flux`, `frequency` | a quantity with those dimensions (also `distance`, `duration`, `speed`, `power`, `irradiance`) |
+| a unit, such as `km/s` or `AU` | a quantity with that unit's dimensions, in any unit |
+| `number` | a plain number (also `dimensionless`, `ratio`, `count`) |
+| `text`, `body`, `list`, `any` | text; a body name, which may be written bare; a list; anything |
+
+A list passed to a dimension kind must hold only values of that kind. Typed and
+untyped parameters can be mixed.
+
 ---
 
 ## `if` — conditions

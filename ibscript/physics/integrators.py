@@ -492,14 +492,16 @@ class WHFast(Stepper):
         for _ in range(k):
             self.t += dt
         self.accepted += k
-        self.force.evaluations += 2 * k
+        self.force.evaluations += k
 
     def step(self, dt):
-        self._kick(0.5 * dt)
+        # drift-kick-drift, as REBOUND does: the leading error term is half
+        # that of kick-drift-kick, and it costs one force evaluation, not two
+        self._kepler(0.5 * dt)
         self._jump(0.5 * dt)
-        self._kepler(dt)
+        self._kick(dt)
         self._jump(0.5 * dt)
-        self._kick(0.5 * dt)
+        self._kepler(0.5 * dt)
         self.t += dt
         self.accepted += 1
         self._checks += 1

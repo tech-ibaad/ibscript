@@ -3354,6 +3354,64 @@ class TestIAS15(unittest.TestCase):
         self.assertAlmostEqual(i.run.stopped_at, 2.5, delta=0.05)
 
 
+class TestValidation(unittest.TestCase):
+    ECC = ('system {\n  body Star { mass 1 Msun }\n'
+           '  body P { mass 1e-12 Msun; orbit Star { a 1 AU; e 0.999 } }\n}\n')
+
+    def test_validate_suite_passes(self):
+        from ibscript import validation
+        lines = []
+        self.assertEqual(validation.run(out=lines.append), 0, "\n".join(lines))
+
+    def test_validate_cli_lists_cases(self):
+        from ibscript import cli, validation
+        import io
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(cli.main(["validate", "--list"]), 0)
+        self.assertEqual(len(buf.getvalue().strip().splitlines()), len(validation.CASES))
+
+    def test_adaptive_runs_end_at_the_requested_time(self):
+        # the duration is not a whole number of samples
+        for using in ("ias15", "bs", "dp54"):
+            with python_only():
+                i = run(PAIR % "1.5 AU" + "simulate 1 yr using %s sample 0.3 yr" % using)
+            self.assertAlmostEqual(i.run.times[-1], 1.0, places=12, msg=using)
+
+    def test_elements_to_state_keeps_precision_near_e_1(self):
+        from ibscript.physics import kepler
+        mu = units.G
+        for e, a in ((0.999, 1.0), (0.999999, 1.0), (1.001, -1.0), (0.3, 1.0)):
+            r, v = kepler.elements_to_state(mu, a=a, e=e)
+            back = kepler.state_to_elements(mu, r, v)
+            # the problem itself amplifies one rounding of the speed by
+            # (1 + e) / (1 - e); the old formulas lost ten times more than this
+            limit = 4e-15 * (1 + e) / abs(1 - e)
+            self.assertLess(abs(back["a"] / a - 1), limit, (e, back["a"]))
+
+    def test_ias15_first_step_is_safe_on_a_radial_orbit(self):
+        # one sample spanning the run: the first trial step must not be 50 yr
+        for ctx in (python_only(), contextlib.nullcontext()):
+            with ctx:
+                i = run(self.ECC + "simulate 10 yr using ias15 sample 10 yr")
+            self.assertLess(i.run.energy_drift(), 1e-11)
+
+    def test_whfast_is_drift_kick_drift(self):
+        # REBOUND's splitting: half the error of kick-drift-kick on this system
+        src = ("system {\n  body Sun { preset sun }\n  body Jupiter { preset jupiter }\n"
+               "  body Saturn { preset saturn }\n}\n"
+               "simulate 200 yr %s sample 200 yr")
+        ref = run(src % "using ias15").run.pos[-1]
+        for ctx in (python_only(), contextlib.nullcontext()):
+            with ctx:
+                wh = run(src % "step 0.5 yr using whfast").run.pos[-1]
+            err = max(math.dist(a, b) for a, b in zip(ref, wh))
+            # 2.8e-3 AU; kick-drift-kick gave twice that
+            self.assertLess(err, 4e-3)
+            self.assertGreater(err, 1e-3)
+
+
 def run_value(interp, expr):
     from ibscript.parser import Parser
     return interp.eval(Parser(expr).expression()).value

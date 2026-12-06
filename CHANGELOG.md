@@ -8,13 +8,18 @@ running under every later 1.x.
 ## [Unreleased]
 
 ### Added
+- `ibs validate`: seven classic problems with known answers (Pythagorean
+  three-body, figure-eight, Routh's Trojan criterion, Kozai-Lidov, Mercury,
+  lunar recession, e = 0.999 Kepler), checked on this install in seconds.
+- `tools/compare_rebound.py` and a table in docs/PHYSICS.md: IBScript agrees
+  with REBOUND to 1e-9 AU or better wherever the system is not chaotic.
 - `using ias15`: the 15th-order adaptive IAS15 integrator (Rein & Spiegel
   2015), accurate to machine precision through close encounters and at
   eccentricities up to 0.999 with no step or tolerance to choose. Runs in the
   compiled core for point-mass gravity. A collision between point masses ends
   the run with an error instead of an endless loop.
 - A compiled core, built on first use when a C compiler is available:
-  WHFast runs about 90 times faster, the fixed-step symplectic schemes 25-45
+  WHFast runs about 35 times faster, the fixed-step symplectic schemes 25-45
   times, and large-N force sums about 3 times. Without a compiler, or with
   `IBSCRIPT_NO_FAST=1`, everything runs in Python as before.
 - `simulate ... until COND` (also `stop when COND`): end a run the moment a
@@ -90,6 +95,12 @@ running under every later 1.x.
 - User functions may recurse at most 100 deep.
 
 ### Fixed
+- WHFast now steps drift-kick-drift, like REBOUND: half the error at the same
+  step, and one force evaluation per step instead of two (faster too).
+- Adaptive runs (`bs`, `dp54`) whose length was not a whole number of `sample`
+  intervals ended without storing the final state.
+- Orbital elements to position and velocity lost about five digits near
+  e = 1; at e = 0.999 that was a 3e-11 error in the semi-major axis.
 - After a merger, `record`, `plot` and the measurement functions read the
   wrong body for every snapshot before the merger, because the body list
   shrank. Every snapshot now holds every body; a merged-away body's `record`

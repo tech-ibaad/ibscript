@@ -131,20 +131,26 @@ def elements_to_state(mu, a=None, e=0.0, i=0.0, node=0.0, peri=0.0, anomaly=0.0,
         E = eccentric_from_true(true_anomaly, e)
     else:
         E = solve_kepler(anomaly, e)
+    # written so that nothing cancels as e -> 1: 1 - e^2 as (1 - e)(1 + e),
+    # 1 - cos E as 2 sin^2(E/2). At e = 0.999 the direct forms lose about five
+    # digits, which shows up as a 3e-11 error in the semi-major axis
     if e < 1.0:
-        p = a * (1 - e * e)
         cosE, sinE = math.cos(E), math.sin(E)
-        r = a * (1 - e * cosE)
-        pos_pf = (a * (cosE - e), a * math.sqrt(1 - e * e) * sinE, 0.0)
+        one_m_cos = 2.0 * math.sin(0.5 * E) ** 2
+        root = math.sqrt((1.0 - e) * (1.0 + e))
+        r = a * ((1.0 - e) + e * one_m_cos)
+        pos_pf = (a * ((1.0 - e) - one_m_cos), a * root * sinE, 0.0)
         fac = math.sqrt(mu * a) / r
-        vel_pf = (-fac * sinE, fac * math.sqrt(1 - e * e) * cosE, 0.0)
+        vel_pf = (-fac * sinE, fac * root * cosE, 0.0)
     else:
         a = -abs(a)
         coshH, sinhH = math.cosh(E), math.sinh(E)
-        r = a * (1 - e * coshH)
-        pos_pf = (a * (coshH - e), -a * math.sqrt(e * e - 1) * sinhH, 0.0)
+        cosh_m1 = 2.0 * math.sinh(0.5 * E) ** 2
+        root = math.sqrt((e - 1.0) * (e + 1.0))
+        r = a * ((1.0 - e) - e * cosh_m1)
+        pos_pf = (a * (cosh_m1 + (1.0 - e)), -a * root * sinhH, 0.0)
         fac = math.sqrt(-mu * a) / r
-        vel_pf = (-fac * sinhH, fac * math.sqrt(e * e - 1) * coshH, 0.0)
+        vel_pf = (-fac * sinhH, fac * root * coshH, 0.0)
     return _finish(mu, pos_pf, vel_pf, i, node, peri, since_periapsis)
 
 

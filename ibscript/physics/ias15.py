@@ -106,6 +106,36 @@ class IAS15:
         self.b = [[0.0] * m for _ in range(_ORDER)]
         self.a0 = self._accel(self.x, self.v, t0)
         self.pos, self.vel = self.state()
+        # the first step: a small fraction of the shortest two-body timescale.
+        # Starting from a long step is not safe: on a nearly radial orbit the
+        # predictor-corrector can converge on a wrong solution whose error
+        # estimate still looks small
+        guess = self._timescale(pos, vel) / 100.0
+        if self.dt:
+            guess = min(guess, self.dt)
+        self._planned = guess if math.isfinite(guess) and guess > 0 else self.dt
+
+    def _timescale(self, pos, vel):
+        masses = getattr(self.force, "masses", None)
+        n = len(pos)
+        best = float("inf")
+        for i in range(n):
+            for j in range(i):
+                d = [pos[i][k] - pos[j][k] for k in range(3)]
+                r = math.sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2])
+                if r == 0.0:
+                    continue
+                dv = [vel[i][k] - vel[j][k] for k in range(3)]
+                w = math.sqrt(dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2])
+                if w > 0:
+                    best = min(best, r / w)
+                if masses is not None:
+                    mu = self.G * (masses[i] + masses[j])
+                    if mu > 0:
+                        best = min(best, math.sqrt(r ** 3 / mu))
+            if n > 200 and i > 200:
+                break                     # a guess: the first pairs are enough
+        return best
 
     def state(self):
         n = self.n

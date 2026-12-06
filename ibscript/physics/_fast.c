@@ -308,35 +308,47 @@ static void wh_jump(int n, const double *m, int c, double *Q, const double *V, d
                 Q[3 * i + k] += s[k];
 }
 
+/* Kepler drift of every body but the centre about it, for time h, with the
+ * universal anomaly of the previous solve as the starting guess */
+static int wh_drift(int n, int c, double mu, double *Q, double *V, double *chi, double h)
+{
+    for (int i = 0; i < n; i++) {
+        if (i == c)
+            continue;
+        if (isnan(chi[i])) {
+            /* as in Python: solve once without a guess, then seed the cache
+             * from a solve that starts at zero */
+            double r[3] = {Q[3 * i], Q[3 * i + 1], Q[3 * i + 2]};
+            double v[3] = {V[3 * i], V[3 * i + 1], V[3 * i + 2]};
+            double seed = 0.0;
+            if (kepler_step(mu, r, v, h, &seed))
+                return 1;
+            double none = NAN;
+            if (kepler_step(mu, &Q[3 * i], &V[3 * i], h, &none))
+                return 1;
+            chi[i] = seed;
+        } else if (kepler_step(mu, &Q[3 * i], &V[3 * i], h, &chi[i])) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 API int ibs_whfast(int n, const double *m, int c, double soft2, double G, double *Q,
                    double *V, double *chi, double dt, long nsteps, double *closest,
                    long *checks)
 {
     const double mu = G * m[c];
+    const double h = 0.5 * dt;
     for (long s = 0; s < nsteps; s++) {
-        wh_kick(n, m, c, Q, V, soft2, G, 0.5 * dt);
-        wh_jump(n, m, c, Q, V, 0.5 * dt);
-        for (int i = 0; i < n; i++) {
-            if (i == c)
-                continue;
-            if (isnan(chi[i])) {
-                /* as in Python: solve once without a guess, then seed the
-                 * cache from a solve that starts at zero */
-                double r[3] = {Q[3 * i], Q[3 * i + 1], Q[3 * i + 2]};
-                double v[3] = {V[3 * i], V[3 * i + 1], V[3 * i + 2]};
-                double seed = 0.0;
-                if (kepler_step(mu, r, v, dt, &seed))
-                    return 1;
-                double none = NAN;
-                if (kepler_step(mu, &Q[3 * i], &V[3 * i], dt, &none))
-                    return 1;
-                chi[i] = seed;
-            } else if (kepler_step(mu, &Q[3 * i], &V[3 * i], dt, &chi[i])) {
-                return 1;
-            }
-        }
-        wh_jump(n, m, c, Q, V, 0.5 * dt);
-        wh_kick(n, m, c, Q, V, soft2, G, 0.5 * dt);
+        /* drift-kick-drift, as WHFast.step in integrators.py */
+        if (wh_drift(n, c, mu, Q, V, chi, h))
+            return 1;
+        wh_jump(n, m, c, Q, V, h);
+        wh_kick(n, m, c, Q, V, soft2, G, dt);
+        wh_jump(n, m, c, Q, V, h);
+        if (wh_drift(n, c, mu, Q, V, chi, h))
+            return 1;
         *checks += 1;
         if (n > 2 && *checks % 16 == 0) {
             for (int i = 0; i < n; i++) {

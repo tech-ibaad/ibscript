@@ -99,6 +99,15 @@ def cmd_examples(args):
     return 0
 
 
+def cmd_validate(args):
+    from . import validation
+    if args.list:
+        for c in validation.CASES:
+            print("%-40s %s (%s)" % (c.name, c.reference, c.source))
+        return 0
+    return 1 if validation.run(args.names) else 0
+
+
 def cmd_repl(args):
     interp = Interpreter("", None, args.out or os.getcwd())
     print("IBScript %s - type statements, or 'quit'. Blocks: keep typing until "
@@ -160,6 +169,12 @@ def main(argv=None):
     e.add_argument("--copy", metavar="DIR",
                    help="copy the examples (or the one matching NAME) into DIR")
     e.set_defaults(func=cmd_examples)
+
+    v = sub.add_parser("validate", help="run classic problems with known answers "
+                                         "and check this install reproduces them")
+    v.add_argument("names", nargs="*", help="run only the cases whose name contains one of these")
+    v.add_argument("--list", action="store_true", help="list the cases without running them")
+    v.set_defaults(func=cmd_validate)
 
     q = sub.add_parser("repl", help="interactive session")
     q.add_argument("-o", "--out")

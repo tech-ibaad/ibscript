@@ -528,7 +528,7 @@ def _integrate(traj, stepper, force, system, duration, dt, adaptive, start_t, sa
     snapshot()
     eps = 1e-12 * max(duration, 1.0)
     next_sample = start_t + sample
-    dt_next = dt
+    dt_next = getattr(stepper, "_planned", None) or dt
     steps = 0
     next_checkpoint = (start_t + checkpoint_every) if (checkpoint and checkpoint_every) \
         else None
@@ -597,6 +597,10 @@ def _integrate(traj, stepper, force, system, duration, dt, adaptive, start_t, sa
             maybe_checkpoint()
             if progress and steps % 512 == 0:
                 progress(stepper.t / duration)
+        # a run that is not a whole number of samples long still ends with
+        # its final state
+        if traj.times[-1] < stepper.t - eps:
+            snapshot()
     else:
         nsteps = max(1, int(round((duration - start_t) / dt)))
         dt = (duration - start_t) / nsteps

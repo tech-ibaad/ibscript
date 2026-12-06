@@ -4,6 +4,47 @@ Every capability below is verified against an analytic result or a published
 number, by a test in `tests/test_ibscript.py`. Where IBScript approximates, it
 says so here and in the report that uses it.
 
+## Check your own install: `ibs validate`
+
+`ibs validate` runs seven classic problems in about three seconds and checks
+each against its known answer. Run it after installing or upgrading, and on
+any new machine before a long job. `ibs validate kozai` runs only the cases
+whose name matches; `ibs validate --list` lists them.
+
+| case | IBScript | reference |
+|---|---|---|
+| Kepler orbit at e = 0.999, 20 periods, `ias15` | closes to 5e-9 AU | exactly periodic |
+| Figure-eight choreography, one period | returns to 5e-6 AU | periodic, T = 6.32591 (Chenciner & Montgomery 2000) |
+| Pythagorean three-body problem to t = 70 | mass 3 escapes, 4 + 5 form a binary | Szebehely & Peters (1967) |
+| Trojans at L4 | μ = 0.035 librates ±7°, μ = 0.042 escapes | stable only for μ < 0.0385 (Routh 1875) |
+| Kozai–Lidov at i₀ = 65° | e_max = 0.8406 | √(1 − 5/3 cos² i₀) = 0.8380 |
+| Mercury's perihelion advance | 42.98 ″/century | 42.98 ″/century |
+| Tidal recession of the Moon | 3.87 cm/yr | 3.83 cm/yr (lunar laser ranging) |
+
+## Agreement with REBOUND
+
+REBOUND (Rein & Liu 2012) is the reference N-body code in planetary
+dynamics. `tools/compare_rebound.py` starts it from IBScript's own initial
+state and integrates the same span, so any difference comes from the
+integration alone (REBOUND 5.2.3, same G):
+
+| system | integrator | largest position difference | energy error, IBScript / REBOUND |
+|---|---|---|---|
+| Sun + four giants, 10,000 yr | `whfast`, 0.5 yr step | 1.0e-9 AU | 2.2e-7 / 2.2e-7 |
+| Sun + four giants, 10,000 yr | `ias15` | 2.5e-10 AU | 1.4e-15 / 4.6e-15 |
+| Kepler orbit, e = 0.999, 50 orbits | `ias15` | 1.7e-10 AU | 8e-13 / 2e-14 |
+| Kozai cycle in a wide binary, 3,000 yr | `ias15` | 2.5e-10 AU | 6e-16 / 2e-16 |
+| Pythagorean problem to t = 10 | `ias15` | 1.9e-12 AU | 2e-13 / 0 |
+| Two Jupiters through a 0.033 AU encounter | `ias15` | 5e-5 AU | 1.7e-15 / 2.1e-15 |
+
+The last row is chaos, not disagreement: nudging IBScript's own starting
+position by 10⁻¹⁵ AU moves its result by 10⁻³ AU. Building this comparison
+found and fixed four problems: WHFast used kick–drift–kick, with twice the
+error of REBOUND's drift–kick–drift; IAS15 could take a ruinous first step on
+a near-radial orbit; orbital elements lost digits near e = 1; and adaptive
+runs whose length was not a whole number of samples did not store their final
+state.
+
 ## Validation summary
 
 | what | IBScript | reference |
@@ -80,7 +121,8 @@ worst and the final error precisely so you can tell which you are looking at.
 **Wisdom–Holman** (`whfast`) splits the Hamiltonian into exact Kepler motion
 about the dominant mass, the small mutual interactions, and the central body's
 momentum coupling, using democratic heliocentric coordinates (Duncan, Levison &
-Lee 1998). Kepler motion is advanced with a universal-variable propagator, exact
+Lee 1998). Each step is half a Kepler drift, the interaction kick, and another
+half drift, as in REBOUND, whose results it reproduces to 10⁻⁹ AU. Kepler motion is advanced with a universal-variable propagator, exact
 to machine precision for any eccentricity including hyperbolic. This is what
 makes million-year planetary integrations affordable — but it assumes
 well-separated orbits, and it will tell you plainly when a close encounter
@@ -216,7 +258,7 @@ biggest gain.
 
 | run | pure Python | compiled | speed-up |
 |---|---|---|---|
-| WHFast, four giant planets, 0.5 yr step | 9,300 steps/s | 840,000 steps/s | 90× |
+| WHFast, four giant planets, 0.5 yr step | 30,000 steps/s | 1,060,000 steps/s | 35× |
 | Yoshida, same | 79,000 steps/s | 3,500,000 steps/s | 44× |
 | Leapfrog, same | 217,000 steps/s | 5,900,000 steps/s | 27× |
 | Leapfrog, N = 1000 cluster | 51 ms/step | 16 ms/step | 3× |

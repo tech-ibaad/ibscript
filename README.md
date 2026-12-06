@@ -100,6 +100,7 @@ ibs check model.ibs        # parse only
 ibs examples               # list the bundled examples
 ibs examples transit       # print one
 ibs repl                   # try statements interactively
+ibs validate               # check this install against classic problems
 ```
 
 ## The examples

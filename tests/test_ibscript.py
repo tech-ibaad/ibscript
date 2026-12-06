@@ -2424,7 +2424,8 @@ class TestRobustness(unittest.TestCase):
         from ibscript.interpreter import Interpreter
         funcs = sorted(set(Interpreter.FUNCS1) | Interpreter.MATH_FUNCS | Interpreter.LIVE_FUNCS
                        | Interpreter.LIST_FUNCS) + [
-            "min", "max", "period_of", "drift", "survived", "max_e", "stop_time", "if"]
+            "min", "max", "period_of", "drift", "survived", "max_e", "stop_time", "if",
+            "series", "times"]
         atoms = ["0", "1", "-2.5", "3 AU", "1 Msun", "2 yr", "30 km/s", "90 deg", "1e300",
                  "1e-300", '"Earth"', '"x"', "Earth", "pi", "origin", "(1 AU, 0, 0)",
                  "(1,2,3)", "nosuch", "[1, 2]", "[1 AU, 2 AU, 3 AU]", "[]", '["a", 1]',
@@ -2645,6 +2646,43 @@ class TestLists(unittest.TestCase):
                 rows = fh.read().split()
         self.assertEqual([r.split(",")[0] for r in rows[1:]], ["1", "2", "5"])
         self.assertEqual(len(rows[1].split(",")[1].split(";")), 2)
+
+
+class TestRecordExpressionsAndSeries(unittest.TestCase):
+    SRC = PAIR % "2 AU" + 'simulate 10 yr step 2 day using whfast sample 0.5 yr\n'
+
+    def test_expression_columns(self):
+        with tempfile.TemporaryDirectory() as d:
+            run(self.SRC + 'record separation(Inner, Outer) in km as "sep", energy_error(),\n'
+                '  Inner.position, eccentricity(Inner) every 1 yr into "r.csv"', out_dir=d)
+            with open(os.path.join(d, "r.csv")) as fh:
+                rows = list(csv_reader(fh))
+        self.assertEqual(rows[0][:3], ["time[yr]", "sep[km]", "energy_error()"])
+        self.assertEqual(len(rows[0]), 7)
+        self.assertGreater(float(rows[1][1]), 1e8)        # about 1 AU, in km
+        self.assertEqual(float(rows[1][2]), 0.0)
+
+    def test_as_still_means_into_at_the_end(self):
+        with tempfile.TemporaryDirectory() as d:
+            run(self.SRC + 'record Inner.position as "p.csv"', out_dir=d)
+            self.assertTrue(os.path.exists(os.path.join(d, "p.csv")))
+
+    def test_series_matches_the_builtin_measurements(self):
+        i = run(self.SRC + 'let es = series(eccentricity(Inner))\nlet n = len(times())')
+        self.assertEqual(len(i.env["es"]), i.env["n"].value)
+        self.assertAlmostEqual(max(q.value for q in i.env["es"]),
+                               run_value(i, "max_e(Inner)"), places=12)
+
+    def test_series_windows(self):
+        i = run(self.SRC + 'let last = series(time(), -2 yr)\nlet mid = series(time(), 2 yr, 4 yr)')
+        self.assertTrue(all(q.value >= 8 - 1e-9 for q in i.env["last"]))
+        self.assertTrue(all(2 - 1e-9 <= q.value <= 4 + 1e-9 for q in i.env["mid"]))
+
+    def test_series_needs_a_run_and_times(self):
+        with self.assertRaises(IBScriptError):
+            run("let x = series(time())")
+        with self.assertRaises(IBScriptError):
+            run(self.SRC + "let x = series(time(), 1 AU)")
 
 
 def run_value(interp, expr):

@@ -743,6 +743,17 @@ class Parser:
         return node
 
     def target(self):
+        t = self.peek()
+        if (t.kind == IDENT and self.peek(1).is_op("(")) or t.kind in (NUMBER, STRING) \
+                or t.is_op("(", "[", "-"):
+            part = self.print_part()
+            label = None
+            if self.word() == "as" and self.peek(1).kind == STRING and (
+                    self.peek(2).is_op(",") or (self.peek(2).kind == IDENT and
+                    self.peek(2).text.lower() in ("every", "sampled", "into", "to"))):
+                self.next()
+                label = self.next().value
+            return A.RecordExpr(line=t.line, col=t.col, expr=part, label=label)
         t = self.expect_ident("something to record (a body name, or energy/momentum)")
         parts = [t.text]
         while self.peek().is_op("."):

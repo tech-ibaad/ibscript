@@ -147,6 +147,13 @@ class RecordStmt(Node):
 
 
 @dataclass
+class RecordExpr(Node):
+    """An expression column of a `record`: evaluated at every snapshot."""
+    expr: Any = None             # an expression, or InUnits
+    label: Optional[str] = None
+
+
+@dataclass
 class PlotStmt(Node):
     kind: str = ""
     subjects: List[str] = field(default_factory=list)

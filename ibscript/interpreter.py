@@ -250,8 +250,8 @@ class Interpreter(WorldsMixin):
 
     def report_checks(self):
         if self.asserts_passed:
-            self.echo("all %d check%s passed" % (self.asserts_passed,
-                                                 "" if self.asserts_passed == 1 else "s"))
+            n = self.asserts_passed
+            self.echo("1 check passed" if n == 1 else "all %d checks passed" % n)
 
     def close_collectors(self):
         """`collect` outside a sweep leaves its file open for more rows; the
@@ -574,6 +574,18 @@ class Interpreter(WorldsMixin):
             chosen = node.args[1] if self.truth(self.eval(node.args[0]), node) \
                 else node.args[2]
             return self.eval(chosen)
+        if name in ("series", "times"):
+            if name == "times":
+                if node.args:
+                    vals, ts = self.series_values(A.Call(func="series", args=[
+                        A.Literal(value=Quantity(0.0))] + node.args))
+                    return [Quantity(t, TIME) for t in ts]
+                base = self.live._traj if isinstance(
+                    self.live, (SnapshotView, nbody.LiveState)) else self.run
+                if base is None:
+                    self.fail("`times()` needs a simulation first", node)
+                return [Quantity(t, TIME) for t in base.times]
+            return self.series_values(node)[0]
         if name in self.functions:
             return self.call_function(name, node)
         if name in self.BODY_FUNCS:
@@ -2164,7 +2176,10 @@ class Interpreter(WorldsMixin):
         columns = [("time[%s]" % traj.system.units.get("time", "yr"),
                     lambda i: traj.times[i] / lookup_unit(traj.system.units.get("time", "yr"))[0])]
         for target in node.targets:
-            columns.extend(self.columns_for(target, traj))
+            if isinstance(target, A.RecordExpr):
+                columns.extend(self.expression_columns(target, traj, idx))
+            else:
+                columns.extend(self.columns_for(target, traj))
         path = self.path_for(node.path)
         _ensure_dir(path)
         with open(path, "w", newline="", encoding="utf-8") as fh:
@@ -2174,6 +2189,71 @@ class Interpreter(WorldsMixin):
                 w.writerow(["%.10g" % c[1](i) for c in columns])
         self.outputs.append(path)
         self.echo("wrote %s  (%d rows x %d columns)" % (node.path, len(idx), len(columns)))
+
+    def at_snapshot(self, traj, i, expr):
+        """Evaluate an expression as the system stood at stored snapshot i."""
+        saved = self.live
+        self.live = SnapshotView(traj, i)
+        try:
+            return self.eval(expr)
+        finally:
+            self.live = saved
+
+    def expression_columns(self, target, traj, idx):
+        part = target.expr
+        expr = part.expr if isinstance(part, A.InUnits) else part
+        values = [self.at_snapshot(traj, i, expr) for i in idx]
+        first = next((v for v in values if isinstance(v, Quantity)), None)
+        if first is None:
+            label = target.label or _expr_text(expr)
+            return [(label, (lambda vals: lambda i: vals[i])(
+                dict(zip(idx, (_csv_cell(v) for v in values)))))]
+        if isinstance(part, A.InUnits):
+            factor, sym = part.factor, part.label
+            want = tuple(part.dims)
+        else:
+            factor, sym = first.display_unit()
+            want = tuple(first.dims)
+        for v in values:
+            if not isinstance(v, Quantity) or tuple(v.dims) != want or \
+                    v.is_vector != first.is_vector:
+                self.fail("a recorded expression must give the same kind of value at "
+                          "every snapshot: got %s and %s"
+                          % (_show_value(first), _show_value(v)), target, cls=UnitError)
+        label = target.label or _expr_text(expr)
+        unit = "[%s]" % sym if sym else ""
+        table = dict(zip(idx, values))
+        if first.is_vector:
+            return [("%s.%s%s" % (label, ax, unit),
+                     (lambda j: lambda i: table[i].value[j] / factor)(j))
+                    for j, ax in enumerate("xyz")]
+        return [(label + unit, lambda i: table[i].value / factor)]
+
+    def series_values(self, node):
+        """series(expr [, from [, to]]): expr at every stored snapshot, as a list."""
+        if not 1 <= len(node.args) <= 3:
+            self.fail("series(expression [, from [, to]])", node)
+        base = self.live._traj if isinstance(self.live, (SnapshotView, nbody.LiveState)) \
+            else self.run
+        if base is None:
+            self.fail("`series()` needs a simulation first", node)
+        t_end = base.times[-1]
+        bounds = []
+        for k, arg in enumerate(node.args[1:]):
+            v = self.eval(arg)
+            if not isinstance(v, Quantity) or not (v.same_dims(Quantity(0.0, TIME)) or
+                                                   (v.dimensionless and v.value == 0)):
+                self.fail("series() limits are times, got %s" % _show_value(v), node,
+                          cls=UnitError)
+            bounds.append(v.value if v.value >= 0 else t_end + v.value)
+        t0 = bounds[0] if bounds else base.times[0]
+        t1 = bounds[1] if len(bounds) > 1 else t_end
+        eps = 1e-12 * max(abs(t_end), 1.0)
+        idx = [i for i, t in enumerate(base.times) if t0 - eps <= t <= t1 + eps]
+        if len(idx) > MAX_LIST:
+            self.fail("that series would hold %d values" % len(idx), node)
+        return [self.at_snapshot(base, i, node.args[0]) for i in idx], \
+            [base.times[i] for i in idx]
 
     def columns_for(self, target, traj):
         path = [p.lower() for p in target.path]
@@ -3629,6 +3709,24 @@ def _expr_text(node):
 def _wrap(node):
     text = _expr_text(node)
     return "(%s)" % text if isinstance(node, (A.Binary, A.Logical)) else text
+
+
+class SnapshotView:
+    """A stored snapshot of a finished run, shaped like a one-snapshot
+    trajectory, so the current-state functions can be asked about it."""
+
+    def __init__(self, traj, i):
+        self._traj = traj
+        self._i = i
+        self.times = [traj.times[i]]
+        self.pos = [traj.pos[i]]
+        self.vel = [traj.vel[i]]
+
+    def __getattr__(self, name):
+        return getattr(self._traj, name)
+
+    def current_energy(self):
+        return self._traj.energy[self._i]
 
 
 class _Const(A.Node):

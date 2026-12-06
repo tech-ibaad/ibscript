@@ -35,6 +35,14 @@ running under every later 1.x.
   `max_e(Inner)`.
 - `plot`, `record`, `observe`, `report`, `animate`, `view` and `collect` may
   continue onto the next line when it begins with one of their clause words.
+- `assert COND [, "message"]` stops a script with a clear report when a
+  check fails; `ibs run` prints how many checks passed.
+- `{expr}` and `{expr:fmt}` inside strings, titles and file names.
+- Lists: `[1, 2, 3]`, indexing, element-wise arithmetic, `len`, `sum`,
+  `mean`, `median`, `std`, `sort`, `linspace`, `logspace`, `range` and more;
+  `for x in LIST`.
+- `record` takes any expression as a column, with `in UNIT` and `as "label"`.
+- `series(EXPR [, FROM, TO])` and `times()` turn a run into lists.
 - Example `20_instability_map.ibs`.
 
 ### Changed

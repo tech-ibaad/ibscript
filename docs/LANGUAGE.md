@@ -564,6 +564,22 @@ units, and each header says which.
 `every` selects from the stored snapshots. Asking for finer spacing than the run
 stored prints a note telling you to add `sample` to the `simulate` statement.
 
+### Expressions as columns
+
+Any expression can be a column. It is worked out at every recorded snapshot, so
+the current-state functions (see [Measuring a run](#measuring-a-run)) give their
+value at that moment:
+
+```ibscript
+record separation(Earth, Moon) in km as "sep", energy_error(),
+       eccentricity(Mars), speed(Earth) every 10 day into "watch.csv"
+```
+
+`in UNIT` chooses the unit, and `as "label"` names the column; otherwise the
+header is the expression as written. A vector expression gives three columns.
+Every value of one column must have the same dimensions. `record X as "f.csv"`
+at the end of the statement still names the file.
+
 ---
 
 ## `observe` — measuring what you would see
@@ -876,6 +892,17 @@ an `until` condition, the step being checked:
 
 Body names may be written bare, `max_e(Inner)`, or quoted, `max_e("Inner")`. A
 variable of the same name wins over the bare body name.
+
+`series(EXPR [, FROM [, TO]])` evaluates a current-state expression at every
+stored snapshot of the last run and returns a [list](#lists); `times(...)` gives
+the matching times. A negative `FROM` counts back from the end:
+
+```ibscript
+let e = series(eccentricity(Mars))
+print "mean e = {mean(e):.4f}, scatter {std(e):.2e}"
+let late = series(separation(A, B), -100 yr)        # the last 100 years
+let window = series(time(), 10 yr, 20 yr)
+```
 
 ## `let` and `print`
 

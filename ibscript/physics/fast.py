@@ -88,6 +88,11 @@ def _build():
                                ctypes.c_double, _D, _D, _D, ctypes.c_double, ctypes.c_long,
                                _D, ctypes.POINTER(ctypes.c_long)]
     lib.ibs_whfast.restype = ctypes.c_int
+    L = ctypes.POINTER(ctypes.c_long)
+    lib.ibs_ias15.argtypes = [ctypes.c_int, _D, ctypes.c_double, ctypes.c_double, _I,
+                              _D, _D, _D, _D, _D, _D, _D, ctypes.c_double, _D,
+                              ctypes.c_double, _D, _D, L, L, L]
+    lib.ibs_ias15.restype = ctypes.c_int
     return lib
 
 
@@ -142,6 +147,29 @@ def symplectic(scheme, pos, vel, acc, masses, soft2, G, frozen, dt, nsteps):
     if rc:
         raise FloatingPointError("the state became infinite or undefined")
     return _rows(p, n), _rows(v, n), _rows(a, n)
+
+
+def ias15(st, t_end):
+    """Advance an ias15.IAS15 stepper to t_end in the compiled core."""
+    from .ias15 import H, C
+    n, m = st.n, 3 * st.n
+    x, v, cx, cv, a0 = (_arr(st.x), _arr(st.v), _arr(st.cx), _arr(st.cv), _arr(st.a0))
+    B = _arr([c for row in st.b for c in row])
+    t = ctypes.c_double(st.t)
+    planned = ctypes.c_double(st._planned or 0.0)
+    acc, rej, ev = ctypes.c_long(0), ctypes.c_long(0), ctypes.c_long(0)
+    f = st.force
+    rc = lib().ibs_ias15(n, _arr(f.masses), f.soft2, st.G, _frozen(f.frozen), x, v, cx, cv,
+                         a0, B, ctypes.byref(t), t_end, ctypes.byref(planned),
+                         st.tolerance, _arr(H), _arr([c for row in C for c in row]),
+                         ctypes.byref(acc), ctypes.byref(rej), ctypes.byref(ev))
+    st.x, st.v, st.cx, st.cv, st.a0 = list(x), list(v), list(cx), list(cv), list(a0)
+    st.b = [list(B[k * m:(k + 1) * m]) for k in range(7)]
+    st.t, st._planned = t.value, planned.value
+    st.accepted += acc.value
+    st.rejected += rej.value
+    f.evaluations += ev.value
+    return rc
 
 
 def whfast(masses, centre, soft2, G, Q, V, chi, dt, nsteps, closest, checks):

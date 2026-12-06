@@ -12,6 +12,8 @@
  */
 #include <math.h>
 #include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -360,4 +362,180 @@ API int ibs_whfast(int n, const double *m, int c, double soft2, double G, double
         }
     }
     return finite3(Q, n) && finite3(V, n) ? 0 : 1;
+}
+
+/* --- IAS15 (ias15.py) ------------------------------------------------------
+ * Steps from *t up to t_end (the last step is shortened to land on it).
+ * H[8]: Gauss-Radau nodes; Cm[7*7]: Newton -> power coefficients (row k,
+ * column j); B[7*m]: the polynomial, carried between calls; planned: the
+ * step the last call chose next. Returns 0, 1 on breakdown, 2 if the step
+ * fell below the floor. Counts accepted/rejected steps and evaluations. */
+#define IAS_ORDER 7
+API int ibs_ias15(int n, const double *mass, double soft2, double G, const int *frozen,
+                  double *x, double *v, double *cx, double *cv, double *a0, double *B,
+                  double *t, double t_end, double *planned, double tolerance,
+                  const double *H, const double *Cm, long *accepted, long *rejected,
+                  long *evals)
+{
+    const int m = 3 * n;
+    static double *buf = NULL;
+    static int cap = 0;
+    const int need = m * (IAS_ORDER * 3 + 5);
+    if (need > cap) {
+        double *nb = (double *)realloc(buf, sizeof(double) * need);
+        if (!nb)
+            return 1;
+        buf = nb;
+        cap = need;
+    }
+    double *G_ = buf, *saved = G_ + IAS_ORDER * m, *nb_ = saved + IAS_ORDER * m;
+    double *xs = nb_ + IAS_ORDER * m, *vs = xs + m, *a = vs + m, *b6old = a + m,
+           *tmp = b6old + m;
+    (void)tmp;
+    while (*t < t_end) {
+        double dt = *planned > 0 ? *planned : (t_end - *t);
+        if (*t + dt > t_end)
+            dt = t_end - *t;
+        if (*planned > 0 && dt != *planned) {
+            const double r = dt / *planned;
+            double f = r;
+            for (int k = 0; k < IAS_ORDER; k++, f *= r)
+                for (int i = 0; i < m; i++)
+                    B[k * m + i] *= f;
+        }
+        memcpy(saved, B, sizeof(double) * IAS_ORDER * m);
+        double err, newdt, last_err = -1.0;
+        int stalls = 0;
+        for (;;) {
+            /* g from b (back-substitution through the triangular C) */
+            for (int j = IAS_ORDER - 1; j >= 0; j--)
+                for (int i = 0; i < m; i++) {
+                    double s = B[j * m + i];
+                    for (int k = j + 1; k < IAS_ORDER; k++)
+                        s -= Cm[j * IAS_ORDER + k] * G_[k * m + i];
+                    G_[j * m + i] = s / Cm[j * IAS_ORDER + j];
+                }
+            double previous = INFINITY, amax = 0.0;
+            for (int i = 0; i < m; i++)
+                if (fabs(a0[i]) > amax)
+                    amax = fabs(a0[i]);
+            if (amax == 0.0)
+                amax = 1.0;
+            for (int it = 0; it < 12; it++) {
+                memcpy(b6old, &B[(IAS_ORDER - 1) * m], sizeof(double) * m);
+                for (int nn = 1; nn < 8; nn++) {
+                    const double h = H[nn];
+                    double hp[8];
+                    for (int k = 0; k < 8; k++)
+                        hp[k] = pow(h, k + 2);
+                    for (int i = 0; i < m; i++) {
+                        double sx = a0[i] * hp[0] / 2.0, sv = a0[i] * h;
+                        for (int k = 0; k < IAS_ORDER; k++) {
+                            const double bk = B[k * m + i];
+                            sx += bk * hp[k + 1] / ((k + 2) * (k + 3));
+                            sv += bk * hp[k] / (k + 2);
+                        }
+                        xs[i] = x[i] + v[i] * h * dt + sx * dt * dt - cx[i];
+                        vs[i] = v[i] + sv * dt - cv[i];
+                    }
+                    ibs_accel(n, mass, xs, soft2, G, frozen, a);
+                    *evals += 1;
+                    for (int i = 0; i < m; i++) {
+                        double r = (a[i] - a0[i]) / h;
+                        for (int j = 1; j < nn; j++)
+                            r = (r - G_[(j - 1) * m + i]) / (h - H[j]);
+                        G_[(nn - 1) * m + i] = r;
+                    }
+                    for (int k = 0; k < IAS_ORDER; k++)
+                        for (int i = 0; i < m; i++) {
+                            double s = 0.0;
+                            for (int j = k; j < IAS_ORDER; j++)
+                                s += Cm[k * IAS_ORDER + j] * G_[j * m + i];
+                            B[k * m + i] = s;
+                        }
+                }
+                double change = 0.0;
+                for (int i = 0; i < m; i++) {
+                    const double d = fabs(B[(IAS_ORDER - 1) * m + i] - b6old[i]);
+                    if (d > change)
+                        change = d;
+                }
+                change /= amax;
+                if (!isfinite(change))
+                    return 1;
+                if (change < 1e-16 || (it >= 2 && change >= previous))
+                    break;
+                previous = change;
+            }
+            double b6max = 0.0;
+            for (int i = 0; i < m; i++)
+                if (fabs(B[(IAS_ORDER - 1) * m + i]) > b6max)
+                    b6max = fabs(B[(IAS_ORDER - 1) * m + i]);
+            err = b6max / amax;
+            stalls = (last_err >= 0.0 && err > 0.5 * last_err) ? stalls + 1 : 0;
+            if (stalls >= 3) {
+                newdt = dt;        /* rounding noise: accept (as in ias15.py) */
+                break;
+            }
+            last_err = err;
+            newdt = (err > 0 && isfinite(err)) ? dt * pow(tolerance / err, 1.0 / 7.0)
+                                               : dt / 0.25;
+            if (newdt < dt * 0.25) {
+                *rejected += 1;
+                memcpy(B, saved, sizeof(double) * IAS_ORDER * m);
+                dt = newdt;
+                if (dt < 1e-14 * (fabs(*t) > 1.0 ? fabs(*t) : 1.0))
+                    return 2;
+                continue;
+            }
+            break;
+        }
+        /* advance with compensated sums */
+        for (int i = 0; i < m; i++) {
+            double sx = a0[i] / 2.0, sv = a0[i];
+            for (int k = 0; k < IAS_ORDER; k++) {
+                sx += B[k * m + i] / ((k + 2) * (k + 3));
+                sv += B[k * m + i] / (k + 2);
+            }
+            const double dx = dt * v[i] + dt * dt * sx, dv = dt * sv;
+            double y = dx - cx[i], s = x[i] + y;
+            cx[i] = (s - x[i]) - y;
+            x[i] = s;
+            y = dv - cv[i];
+            s = v[i] + y;
+            cv[i] = (s - v[i]) - y;
+            v[i] = s;
+        }
+        *t += dt;
+        ibs_accel(n, mass, x, soft2, G, frozen, a0);
+        *evals += 1;
+        *accepted += 1;
+        /* an accepted step that wants a successor below the floor means the
+           clock can no longer advance (t + dt == t): a point-mass collision */
+        if (newdt < 1e-14 * (fabs(*t) > 1.0 ? fabs(*t) : 1.0))
+            return 2;
+        if (newdt > dt / 0.25)
+            newdt = dt / 0.25;
+        /* extrapolate the polynomial to the next step */
+        const double q = newdt / dt;
+        for (int p = 1; p <= IAS_ORDER; p++) {
+            const double qp = pow(q, p);
+            for (int i = 0; i < m; i++) {
+                double s = 0.0;
+                for (int k = p - 1; k < IAS_ORDER; k++) {
+                    /* binomial(k+1, p) */
+                    double c = 1.0;
+                    for (int r = 0; r < p; r++)
+                        c = c * (k + 1 - r) / (r + 1);
+                    s += c * B[k * m + i];
+                }
+                nb_[(p - 1) * m + i] = s * qp;
+            }
+        }
+        memcpy(B, nb_, sizeof(double) * IAS_ORDER * m);
+        *planned = newdt;
+        if (!finite3(x, n) || !finite3(v, n))
+            return 1;
+    }
+    return 0;
 }

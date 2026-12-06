@@ -425,7 +425,7 @@ def simulate(system, duration, dt=None, integrator="leapfrog", sample_dt=None,
     adaptive = key in _int.ADAPTIVE
 
     if adaptive:
-        tolerance = tolerance or 1e-11
+        tolerance = tolerance or (1e-9 if key == "ias15" else 1e-11)
         if dt is None:
             dt = span / 1000.0
     else:
@@ -559,7 +559,24 @@ def _integrate(traj, stepper, force, system, duration, dt, adaptive, start_t, sa
         traj.checkpoints += 1
         next_checkpoint += checkpoint_every
 
-    if adaptive:
+    compiled = (adaptive and stop is None and not collisions and force.pure
+                and hasattr(stepper, "run_until") and _fast.available())
+    traj.compiled = compiled
+    if compiled:
+        while stepper.t < duration - eps:
+            target = min(duration, next_sample)
+            before = stepper.accepted
+            stepper.run_until(target)
+            steps += stepper.accepted - before
+            if stepper.t >= next_sample - eps:
+                snapshot()
+                next_sample += sample
+            maybe_checkpoint()
+            if progress:
+                progress(stepper.t / duration)
+        if traj.times[-1] < stepper.t - eps:
+            snapshot()
+    elif adaptive:
         while stepper.t < duration - eps:
             limit = min(duration, next_sample)
             dt_try = min(dt_next, limit - stepper.t)

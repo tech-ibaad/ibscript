@@ -1,4 +1,5 @@
 """Test suite for IBScript.  Run with:  python3 -m unittest discover -s tests"""
+import contextlib
 import math
 import os
 import sys
@@ -10,7 +11,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import ibscript
 from ibscript import units
-from ibscript.errors import IBScriptError, ParseError, UnitError
+from ibscript.errors import IBScriptError, ParseError, PhysicsError, UnitError
 from ibscript import catalog
 from ibscript.physics import analysis, kepler, nbody, observe, potentials, stellar
 from ibscript.scene3d import Camera, Scene3D
@@ -3279,6 +3280,78 @@ class TestCompiledCore(unittest.TestCase):
     def test_summary_says_compiled(self):
         i = run(self.PLANETS + 'simulate 10 yr step 0.1 yr using whfast')
         self.assertTrue(any("compiled" in ln for ln in i.lines))
+
+
+class TestIAS15(unittest.TestCase):
+    KEPLER = ('system { body Sun { mass 1 Msun }\n'
+              '  body P { mass 1e-9 Msun; orbit Sun { a 1 AU; e %s } } }\n')
+
+    def test_nodes_are_the_published_gauss_radau_spacings(self):
+        from ibscript.physics import ias15
+        published = [0.0, 0.0562625605369221464656522, 0.1802406917368923649875799,
+                     0.3526247171131696373739078, 0.5471536263305553830014486,
+                     0.7342101772154105315232106, 0.8853209468390957680903598,
+                     0.9775206135612875018911745]
+        for a, b in zip(ias15.H, published):
+            self.assertAlmostEqual(a, b, places=15)
+
+    def test_machine_precision_on_eccentric_orbits(self):
+        for e, limit in (("0.0167", 1e-13), ("0.9", 1e-12)):
+            for path in ("compiled", "python"):
+                src = self.KEPLER % e + 'simulate 20 yr using ias15'
+                if path == "python":
+                    with python_only():
+                        i = run(src)
+                else:
+                    i = run(src)
+                self.assertLess(i.run.energy_drift(), limit, (e, path))
+                a = run_value(i, "final_a(P)")
+                self.assertAlmostEqual(a, 1.0, delta=limit * 10)
+
+    def test_compiled_and_python_agree(self):
+        from ibscript.physics import fast
+        if not fast.available():
+            self.skipTest("no compiler")
+        src = ('system { body Sun { mass 1 Msun }\n'
+               '  body A { mass 1 Mjup; orbit Sun { a 1 AU; e 0.1 } }\n'
+               '  body B { mass 1 Mjup; orbit Sun { a 1.3 AU; e 0.1; anomaly 50 deg } } }\n'
+               'simulate 30 yr using ias15 sample 1 yr')
+        c = run(src).run
+        with python_only():
+            p = run(src).run
+        self.assertTrue(c.compiled)
+        self.assertFalse(p.compiled)
+        for k in range(3):
+            for j in range(3):
+                self.assertAlmostEqual(c.pos[5][k][j], p.pos[5][k][j], delta=1e-9)
+
+    def test_close_encounter_matches_tight_bs(self):
+        src = ('system { body Sun { mass 1 Msun }\n'
+               '  body A { mass 1 Mjup; orbit Sun { a 1 AU } }\n'
+               '  body B { mass 1 Mjup; orbit Sun { a 1.08 AU; anomaly 15 deg } } }\n'
+               'simulate 30 yr using %s sample 0.5 yr\nlet d = min_separation(A, B)')
+        ias = run(src % "ias15")
+        bs = run(src % "bs tolerance 1e-13")
+        d = ias.env["d"].value
+        self.assertLess(d, 0.05)                              # a real close approach
+        self.assertAlmostEqual(d, bs.env["d"].value, delta=1e-7)
+        self.assertLess(ias.run.energy_drift(), 1e-11)
+
+    def test_point_mass_collision_is_an_error_not_a_hang(self):
+        src = ('system { body Sun { mass 1 Msun }\n'
+               '  body A { mass 1 Mjup; orbit Sun { a 1 AU } }\n'
+               '  body B { mass 1 Mjup; orbit Sun { a 1.08 AU } } }\n'
+               'simulate 1 yr using ias15 sample 0.1 yr')
+        for ctx in (python_only(), contextlib.nullcontext()):
+            with ctx, self.assertRaises(PhysicsError) as e:
+                run(src)
+            self.assertIn("collision", e.exception.hint)
+
+    def test_works_with_stop_events_and_extra_forces(self):
+        i = run(self.KEPLER % "0.5" + 'simulate 5 yr using ias15 relativity\n'
+                '  until time() > 2.5 yr')
+        self.assertFalse(i.run.compiled)
+        self.assertAlmostEqual(i.run.stopped_at, 2.5, delta=0.05)
 
 
 def run_value(interp, expr):

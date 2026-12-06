@@ -59,14 +59,16 @@ says so here and in the report that uses it.
 | `rk4` | 4 | no | fixed | short, smooth problems |
 | `whfast` | 2 | yes | fixed | **planetary systems**, million-year spans |
 | `hybrid` | 2 | yes | fixed | planetary systems **with close encounters** |
-| `bs` | adaptive | no | adaptive | **close encounters, high eccentricity** |
+| `ias15` | 15 | no | adaptive | **close encounters, high eccentricity**, machine precision |
+| `bs` | adaptive | no | adaptive | close encounters, high eccentricity |
 | `dp54` | 5(4) | no | adaptive | general-purpose tolerance control |
 
 The same e = 0.7 orbit, 200 years, 2-day step (or the stated tolerance):
 
 ```
 euler     3.0e-01      yoshida   3.6e-04      whfast    2.0e-13
-leapfrog  3.1e-02      pefrl     5.9e-05      bs        4.1e-11  (tol 1e-12)
+leapfrog  3.1e-02      pefrl     5.9e-05      ias15     5.5e-15  (default)
+                                              bs        4.1e-11  (tol 1e-12)
 rk4       2.6e-02                             dp54      2.1e-08  (tol 1e-10)
 ```
 
@@ -88,6 +90,20 @@ breaks that assumption. Use `bs` there instead.
 its order rises with the smoothness of the solution. Ask for a tolerance and it
 finds the step, shortening it automatically through perihelion and close
 encounters.
+
+**IAS15** (`ias15`, Rein & Spiegel 2015) is a 15th-order implicit
+Runge–Kutta scheme on Gauss–Radau spacings, solved by predictor–corrector
+iteration. Its step is chosen so that the last term of the force polynomial,
+|b₆|/|a|, stays below the tolerance (default 1e-9): for any orbit this puts
+the truncation error below double-precision rounding. Positions and velocities
+are summed with Kahan compensation, so the remaining error is unbiased
+rounding that grows only as the square root of the number of steps (Brouwer's
+law). Measured energy errors: 4e-16 on Earth's orbit over 100 years, 1e-15 at
+e = 0.9, 1e-13 at e = 0.999 over 50 orbits, 3e-15 across a 0.033 AU
+Jupiter–Jupiter encounter. When two point masses fall into each other the
+step would shrink below 10⁻¹⁴ yr; IAS15 stops there with an error suggesting
+`collisions` or `softening`, rather than grinding on. With point-mass gravity
+and no `until`, `on` or `collisions`, IAS15 runs in the compiled core.
 
 ## Forces
 
@@ -192,7 +208,7 @@ gives the same answers more slowly.
 
 The compiled core takes over the stretch of steps between two snapshots when
 nothing needs to look at the system in between: `euler`, `leapfrog`,
-`yoshida`, `pefrl` and `whfast` with point-mass gravity (softening and `fixed`
+`yoshida`, `pefrl`, `whfast` and `ias15` with point-mass gravity (softening and `fixed`
 bodies are fine), and no `until`, `on`, `collisions` or extra forces. Large-N
 force evaluations for every other integrator also use it. A run that used it
 says `compiled` in its summary line. Store fewer snapshots (`sample`) for the

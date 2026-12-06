@@ -22,6 +22,7 @@ import math
 from ..errors import PhysicsError
 from . import kepler
 from . import fast
+from .ias15 import IAS15
 from .forces import G
 
 try:                                        # pragma: no cover
@@ -637,5 +638,6 @@ SCHEMES = {
     "wh": WHFast,
     "hybrid": Hybrid,
     "mercurius": Hybrid,
+    "ias15": IAS15,
 }
-ADAPTIVE = {"dp54", "rk45", "bs", "bulirsch"}
+ADAPTIVE = {"dp54", "rk45", "bs", "bulirsch", "ias15"}

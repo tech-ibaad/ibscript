@@ -520,7 +520,7 @@ simulate system Pleiades 10 Myr step 1000 yr
 | `sample DT` | how often to store a snapshot. Default: about 4000 snapshots over the run |
 | `softening L` | Plummer softening, for clusters where close passes would otherwise blow up |
 | `system NAME` | simulate a named system rather than the most recent one |
-| `tolerance 1e-12` | for `bs` and `dp54`: the accuracy to hold, instead of a fixed step |
+| `tolerance 1e-12` | for `ias15`, `bs` and `dp54`: the accuracy to hold, instead of a fixed step |
 | `collisions` | merge bodies that touch, conserving mass and momentum |
 | `tree` + `theta 0.5` | Barnes–Hut gravity instead of direct summation |
 | `relativity` | 1PN correction for this run only |
@@ -654,7 +654,8 @@ An instantaneous burn changes the energy on purpose, so `drift()` and
 
 Which integrator? For planetary systems, `whfast`; if planets may come close
 to each other, `hybrid`; for close encounters or very high eccentricity where
-you want a guaranteed accuracy, `bs` with a `tolerance`. Away from planetary
+you want accuracy to the last digit, `ias15` (no step or tolerance needed), or
+`bs` with a `tolerance`. Away from planetary
 systems, `leapfrog` and `yoshida` are symplectic: their energy error
 oscillates but does not grow, which is what you want for long orbital runs.
 `rk4` is more accurate per step over short spans but drifts secularly.
@@ -1353,10 +1354,11 @@ alpha_centauri_b`.
 | `rk4` | | 4 | no | fixed | short, smooth problems |
 | `whfast` | `wh` | 2 | yes | fixed | **planetary systems**, million-year spans |
 | `hybrid` | `mercurius` | 2 | yes | fixed | planetary systems **with close encounters** |
+| `ias15` | | 15 | no | adaptive | **close encounters, high eccentricity**: machine precision, no settings |
 | `bs` | `bulirsch` | adaptive | no | adaptive | close encounters, high eccentricity, guaranteed accuracy |
 | `dp54` | `rk45` | 5(4) | no | adaptive | general-purpose tolerance control |
 
-The adaptive two take `tolerance` instead of `step`. `whfast` and `hybrid`
+The adaptive three take `tolerance` instead of `step` (`ias15` defaults to 1e-9, which already gives machine precision). `whfast` and `hybrid`
 split the motion into Kepler orbits about the dominant mass plus the small
 interactions between the others, which is why they need one body much more
 massive than the rest. `docs/PHYSICS.md` gives each one's measured error on a

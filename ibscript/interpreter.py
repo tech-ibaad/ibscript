@@ -2464,7 +2464,7 @@ class Interpreter(WorldsMixin):
         integ = node.integrator or before.get("integrator", "leapfrog")
         duration = self.q(node.duration, TIME, "simulation duration", node)
         start = cont.times[-1] if cont is not None else 0.0
-        adaptive = integ in ("bs", "bulirsch", "dp54", "rk45")
+        adaptive = integ in ("bs", "bulirsch", "dp54", "rk45", "ias15")
         if node.step is not None:
             dt = self.q(node.step, TIME, "time step", node)
         elif adaptive:

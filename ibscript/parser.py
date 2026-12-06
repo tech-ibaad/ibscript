@@ -51,7 +51,7 @@ OUTPUT_CLAUSES = {
 }
 
 INTEGRATORS = {"euler", "leapfrog", "verlet", "kdk", "yoshida", "yoshida4", "rk4",
-               "pefrl", "bs", "bulirsch", "dp54", "rk45", "whfast", "wh",
+               "pefrl", "bs", "bulirsch", "dp54", "rk45", "whfast", "wh", "ias15",
                "hybrid", "mercurius"}
 
 PLOT_KINDS = {

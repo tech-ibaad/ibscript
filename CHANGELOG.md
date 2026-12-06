@@ -8,6 +8,11 @@ running under every later 1.x.
 ## [Unreleased]
 
 ### Added
+- `using ias15`: the 15th-order adaptive IAS15 integrator (Rein & Spiegel
+  2015), accurate to machine precision through close encounters and at
+  eccentricities up to 0.999 with no step or tolerance to choose. Runs in the
+  compiled core for point-mass gravity. A collision between point masses ends
+  the run with an error instead of an endless loop.
 - A compiled core, built on first use when a C compiler is available:
   WHFast runs about 90 times faster, the fixed-step symplectic schemes 25-45
   times, and large-N force sums about 3 times. Without a compiler, or with

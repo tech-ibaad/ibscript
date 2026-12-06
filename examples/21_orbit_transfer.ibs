@@ -1,0 +1,73 @@
+# A Hohmann transfer to geostationary radius, then how engine errors spread it
+#
+# A satellite starts on a circular orbit 7000 km from the centre of the Earth.
+# Two prograde burns move it out to 42164 km: one at the start puts it on an
+# ellipse that just reaches the higher orbit, and one half an orbit later, at
+# the far end, makes that orbit circular. The burn sizes come from the vis-viva
+# equation and are printed before the run, which then checks that the
+# satellite really arrives where the formulas say.
+#
+# The second half asks what happens when each engine fires 1% off. A Monte
+# Carlo of 40 trials, each with its own random errors, writes where every
+# satellite ended up. With `seed`, every run of this script draws the same
+# numbers, whether the trials run in one process or several.
+
+let mearth = 1 Mearth
+let r1 = 7000 km
+let r2 = 42164 km
+
+# speeds and times from the two-body problem; the kinds after the colons are
+# checked at every call
+fn circular(r: length) -> velocity = sqrt(g_const * mearth / r)
+fn transfer_a(ra: length, rb: length) -> length = (ra + rb) / 2
+fn burn1(ra: length, rb: length) -> velocity = circular(ra) * (sqrt(rb / transfer_a(ra, rb)) - 1)
+fn burn2(ra: length, rb: length) -> velocity = circular(rb) * (1 - sqrt(ra / transfer_a(ra, rb)))
+fn half_orbit(a: length) -> time = pi * sqrt(a^3 / (g_const * mearth))
+
+let dv1 = burn1(r1, r2)
+let dv2 = burn2(r1, r2)
+let coast = half_orbit(transfer_a(r1, r2))
+print "burn 1: {dv1 in km/s:.3f}, burn 2: {dv2 in km/s:.3f}, coast {coast in hour:.2f}"
+
+# a satellite on a circular orbit of radius r
+system template LowOrbit(r: length) {
+  body Earth { mass mearth }
+  body Sat   { mass 1e-25 Msun; orbit Earth { a r } }
+}
+
+# --- the planned transfer ---------------------------------------------------
+system LowOrbit(r1)
+simulate 1 hour step 5 s using leapfrog sample 2 min
+burn Sat dv1 prograde
+continue 1.2 * coast
+  on time() > 1 hour + coast once {
+    print "apogee at {distance(Sat) in km:.0f}: second burn"
+    burn Sat dv2 prograde
+  }
+continue 1 day
+
+record time() in hour as "t", distance(Sat) in km as "r", speed(Sat) in km/s as "v"
+  every 10 min into "transfer.csv"
+plot orbits title "Hohmann transfer, 7000 km to 42164 km" into "transfer.svg"
+
+let r = series(distance(Sat), -1 day)
+print "final orbit: a = {semimajor(Sat) in km:.0f}, e = {eccentricity(Sat):.5f}"
+print "over the last day r stayed within {min(r) in km:.0f} .. {max(r) in km:.0f}"
+assert abs(semimajor(Sat) / r2 - 1) < 0.002, "the satellite should reach 42164 km"
+assert eccentricity(Sat) < 0.002, "the final orbit should be circular"
+
+# --- engines that fire 1% off -------------------------------------------------
+seed 2026
+repeat 40 parallel 4 {
+  let err1 = normal(1, 0.01)
+  let err2 = normal(1, 0.01)
+  system LowOrbit(r1)
+  simulate 1 hour step 5 s using leapfrog
+  burn Sat dv1 * err1 prograde
+  continue 1.2 * coast on time() > 1 hour + coast once {
+    burn Sat dv2 * err2 prograde
+  }
+  let a_km = semimajor(Sat) / 1 km
+  let ecc = eccentricity(Sat)
+  collect trial, err1, err2, a_km, ecc into "dispersion.csv"
+}

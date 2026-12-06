@@ -2667,6 +2667,22 @@ class TestRecordExpressionsAndSeries(unittest.TestCase):
             run(self.SRC + 'record Inner.position as "p.csv"', out_dir=d)
             self.assertTrue(os.path.exists(os.path.join(d, "p.csv")))
 
+    def test_label_at_the_end_of_a_line(self):
+        with tempfile.TemporaryDirectory() as d:
+            run(self.SRC + 'record time() as "t", distance(Inner) in km as "r"\n'
+                '  every 1 yr into "r.csv"', out_dir=d)
+            with open(os.path.join(d, "r.csv")) as fh:
+                self.assertEqual(next(csv_reader(fh)), ["time[yr]", "t[yr]", "r[km]"])
+
+    def test_example_21_runs_and_its_checks_pass(self):
+        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with tempfile.TemporaryDirectory() as d:
+            i = ibscript.run_file(os.path.join(here, "examples", "21_orbit_transfer.ibs"),
+                                  quiet=True, out_dir=d)
+            self.assertEqual(i.asserts_passed, 2)
+            with open(os.path.join(d, "dispersion.csv")) as fh:
+                self.assertEqual(len(list(csv_reader(fh))), 41)
+
     def test_series_matches_the_builtin_measurements(self):
         i = run(self.SRC + 'let es = series(eccentricity(Inner))\nlet n = len(times())')
         self.assertEqual(len(i.env["es"]), i.env["n"].value)

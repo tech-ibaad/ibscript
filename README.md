@@ -76,7 +76,9 @@ written as SVG by the built-in renderer, so figures work in a bare Python.
 | **Long runs** | `checkpoint "run.ckpt" every 1 Myr resume` — atomic saves, and re-running the script continues instead of starting over |
 | **Sweeps** | `for a = ..., e = ...` runs a grid of initial conditions and `collect` writes one row each; `plot heatmap` draws the map; add `parallel 8` and it uses your cores |
 | **Stopping early** | `simulate 1 Myr ... until separation(A, B) < 0.05 AU` checks every step and ends the run there, so `stop_time()` gives a time-to-instability map |
-| **Scripting** | `fn` for your own functions, `if`/`else`, `and`/`or`/`not`, and `include "common.ibs"` to share systems between scripts |
+| **Events and manoeuvres** | `on distance(Probe) > 42000 km { burn Probe 1.4 km/s }` runs a block mid-run without stopping it; `burn`, `set Body.velocity` and `continue 10 yr` change a run and carry it on |
+| **Monte Carlo** | `uniform`, `normal`, `loguniform` and friends, `repeat 500 parallel 8 { }`, and `seed` — each trial has its own random stream, so serial and parallel runs agree, and an unseeded script prints the seed it used |
+| **Scripting** | `fn hill(a: length, m: mass) -> length = ...` with checked units, `system template Pair(a, e) { }`, lists with statistics, `"{x in km:.1f}"` formatting, `assert`, `if`/`else`, and `include "lib.ibs" as lib` with its own namespace |
 | **Analysis** | MEGNO chaos indicator and Lyapunov times, resonance identification with libration amplitudes, Hill and AMD stability, transit timing variations, Lomb–Scargle periodograms, cluster virial and segregation statistics |
 | **Planets** | design a world by its layers, air and surface — `interior { core alloy 32 percent; mantle silicate rest }` — and get its radius, pressures and temperatures to the centre, C/MR², k2, J2, atmosphere structure and escape, ice caps, magnetosphere and habitability; fit a composition to a measured radius; the model feeds the N-body run and the renderer |
 | **Orbits** | full Keplerian elements in, osculating elements out, `period`/`a`/`q` interchangeable, parabolic and hyperbolic flybys with `since_periapsis`, `velocity circular around X` |
@@ -124,6 +126,7 @@ ibs repl                   # try statements interactively
 | `18_real_exoplanets.ibs` | TRAPPIST-1 pulled from the NASA archive, its resonant chain and its transit timing |
 | `19_planet_designer.ibs` | an ocean world designed layer by layer — interior, air, magnetosphere — placed in orbit, rendered, and compared with every known exoplanet |
 | `20_instability_map.ibs` | a 10 × 7 grid where every run stops the moment the planets meet; `fn`, `until`, `if` and a heatmap of the survival time |
+| `21_orbit_transfer.ibs` | a Hohmann transfer to geostationary radius with `burn`, `continue` and an `on` block, then a seeded Monte Carlo of engine errors with `repeat`; typed `fn`, a system template, `series` and `assert` |
 
 ## Three dimensions
 

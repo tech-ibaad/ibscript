@@ -2735,9 +2735,11 @@ class Interpreter(WorldsMixin):
         newv = tuple(vel[k][j] + change[j] for j in range(3))
         self._apply_state(mode, holder, k, node, velocity=newv)
         if mode != "live":
-            self.echo("burn: %s by %s%s" % (names[k], label,
-                                           "" if mode == "system" else
-                                           " at t = %s yr" % _fmt(holder.times[-1])))
+            when = ""
+            if mode == "run":
+                tu = holder.system.units.get("time", "yr")
+                when = " at t = %s %s" % (_fmt(Quantity(holder.times[-1], TIME).to(tu)), tu)
+            self.echo("burn: %s by %s%s" % (names[k], label, when))
 
     def do_set_body(self, node):
         mode, holder, names, pos, vel, masses = self._body_state(node)

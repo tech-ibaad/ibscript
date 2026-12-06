@@ -221,9 +221,9 @@ class Parser:
         if fn is None:
             self.error("unknown statement %r" % t.text,
                        hint="statements are: let, fn, include, system, planet, star, "
-                            "population, observer, simulate, record, observe, plot, "
-                            "animate, view, report, print, if, for, repeat, collect, "
-                            "assert, seed")
+                            "population, observer, simulate, continue, burn, record, "
+                            "observe, plot, animate, view, report, print, if, for, "
+                            "repeat, collect, assert, seed")
         return fn()
 
     # -- blocks --------------------------------------------------------
@@ -853,6 +853,14 @@ class Parser:
         node.path = self.expect_string("an output file name").value
         return node
 
+    def _record_clause_at(self, k):
+        """Does a record clause (every, into, ...) come k tokens ahead, perhaps
+        at the start of the next line? Then `as "x"` before it is a label."""
+        while self.peek(k).kind == NEWLINE:
+            k += 1
+        t = self.peek(k)
+        return t.kind == IDENT and t.text.lower() in ("every", "sampled", "into", "to")
+
     def target(self):
         t = self.peek()
         if (t.kind == IDENT and self.peek(1).is_op("(")) or t.kind in (NUMBER, STRING) \
@@ -860,8 +868,7 @@ class Parser:
             part = self.print_part()
             label = None
             if self.word() == "as" and self.peek(1).kind == STRING and (
-                    self.peek(2).is_op(",") or (self.peek(2).kind == IDENT and
-                    self.peek(2).text.lower() in ("every", "sampled", "into", "to"))):
+                    self.peek(2).is_op(",") or self._record_clause_at(2)):
                 self.next()
                 label = self.next().value
             return A.RecordExpr(line=t.line, col=t.col, expr=part, label=label)

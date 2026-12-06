@@ -61,7 +61,7 @@ running under every later 1.x.
   `system Pair(2 AU, 0.1) { extra bodies }`.
 - Function parameters and results may name their kind: `fn f(a: length, v: km/s) -> time`.
   Wrong arguments are reported at the call; unit mistakes in the body at the `fn`.
-- Example `20_instability_map.ibs`.
+- Examples `20_instability_map.ibs` and `21_orbit_transfer.ibs`.
 
 ### Changed
 - Errors that used to escape as Python tracebacks are now IBScript errors
@@ -81,6 +81,8 @@ running under every later 1.x.
 - User functions may recurse at most 100 deep.
 
 ### Fixed
+- In `record`, a column label `as "x"` at the end of a line, with `every` or
+  `into` on the next, was taken for the file name.
 - Parallel sweeps printed every `print` line twice.
 - A close encounter under `whfast` could crash with `OverflowError` instead
   of the usual advice to switch integrators.

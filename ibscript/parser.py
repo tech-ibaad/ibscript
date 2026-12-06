@@ -37,6 +37,7 @@ STATEMENT_WORDS = {
     "report", "show", "view", "observe", "print", "say", "for", "scan", "sweep",
     "collect", "row", "if", "else", "elif", "otherwise", "fn", "function", "def",
     "include", "import", "use", "assert", "require", "seed", "repeat",
+    "continue", "extend", "burn",
 }
 # (`stop` starts a statement inside an `on` block, but is left out of
 # STATEMENT_WORDS so that `simulate ...` may still wrap onto `stop when`)
@@ -209,6 +210,8 @@ class Parser:
             "assert": self.assert_stmt, "require": self.assert_stmt,
             "seed": self.seed_stmt, "repeat": self.repeat_stmt,
             "stop": self.stop_stmt,
+            "continue": self.continue_stmt, "extend": self.continue_stmt,
+            "burn": self.burn_stmt, "kick": self.burn_stmt,
             "fn": self.function_def, "function": self.function_def,
             "def": self.function_def,
             "include": self.include_stmt, "import": self.include_stmt,
@@ -240,6 +243,18 @@ class Parser:
     def let_stmt(self):
         t = self.next()
         name = self.expect_ident("a variable name")
+        if self.peek().is_op(".") and self.peek(1).kind == IDENT:
+            self.next()
+            field = self.next()
+            f = {"position": "position", "pos": "position", "r": "position",
+                 "velocity": "velocity", "vel": "velocity", "v": "velocity"
+                 }.get(field.text.lower())
+            if f is None:
+                self.error("only a body's position and velocity can be set, not %r"
+                           % field.text, field)
+            self.expect_op("=")
+            return A.SetBodyStmt(line=t.line, col=t.col, body=name.text, field=f,
+                                 value=self.expression())
         self.expect_op("=")
         value = self.expression()
         return A.LetStmt(line=t.line, col=t.col, name=name.text, value=value)
@@ -692,6 +707,44 @@ class Parser:
         elif self.word() == "for":
             self.next()
         node.duration = self.expression()
+        return self.sim_clauses(node)
+
+    def continue_stmt(self):
+        """`continue 10 yr [clauses]`: carry the last run on from where it ended."""
+        t = self.next()
+        if self.peek().kind in (NEWLINE, EOF) or self.peek().is_op("}", ";"):
+            self.error("`continue` carries the last run on: say for how long, e.g. "
+                       "`continue 10 yr`", t,
+                       hint="there is no loop `continue`; skip part of a loop body "
+                            "with `if`")
+        node = A.SimulateStmt(line=t.line, col=t.col, integrator=None)
+        node.options["continue_run"] = True
+        self.eat_word("for", "by")
+        node.duration = self.expression()
+        return self.sim_clauses(node)
+
+    BURN_DIRECTIONS = {
+        "prograde": "prograde", "forward": "prograde", "along": "prograde",
+        "retrograde": "retrograde", "backward": "retrograde",
+        "radial": "radial", "outward": "radial", "radially": "radial",
+        "inward": "inward", "normal": "normal", "antinormal": "antinormal",
+    }
+
+    def burn_stmt(self):
+        t = self.next()
+        body = self.expect_ident("the body to change, e.g. burn Probe 1 km/s prograde")
+        self.eat_word("by", "of")
+        node = A.BurnStmt(line=t.line, col=t.col, body=body.text, dv=self.expression())
+        w = self.word()
+        if w in self.BURN_DIRECTIONS:
+            self.next()
+            node.direction = self.BURN_DIRECTIONS[w]
+        if self.eat_word("relative", "about", "around", "from"):
+            self.eat_word("to", "of")
+            node.ref = self.expect_ident("the body to measure the direction from").text
+        return node
+
+    def sim_clauses(self, node):
         while True:
             if self.peek().kind == NEWLINE:
                 # a long simulate statement may wrap, as long as the next line
@@ -700,9 +753,13 @@ class Parser:
                 while self.peek(k).kind == NEWLINE:
                     k += 1
                 nxt = self.peek(k)
+                after = self.peek(k + 1)
                 if nxt.kind == IDENT and nxt.text.lower() in SIM_CLAUSES and not (
                         nxt.text.lower() == "stop" and
-                        self.peek(k + 1).text.lower() not in ("when", "if")):
+                        after.text.lower() not in ("when", "if")) and not (
+                        # `continue 10 yr` on its own line is a new statement
+                        nxt.text.lower() == "continue" and after.kind != NEWLINE
+                        and after.kind != EOF):
                     for _ in range(k):
                         self.next()
                 else:

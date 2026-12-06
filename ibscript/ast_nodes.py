@@ -158,6 +158,23 @@ class Event(Node):
 
 
 @dataclass
+class BurnStmt(Node):
+    """`burn Probe 2 km/s prograde [relative to Earth]`."""
+    body: str = ""
+    dv: Any = None
+    direction: str = ""          # prograde, retrograde, radial, inward, normal, antinormal
+    ref: Optional[str] = None
+
+
+@dataclass
+class SetBodyStmt(Node):
+    """`set Probe.velocity = (...)`."""
+    body: str = ""
+    field: str = ""              # position or velocity
+    value: Any = None
+
+
+@dataclass
 class StopStmt(Node):
     """`stop`, inside an `on` block: end the run here."""
 

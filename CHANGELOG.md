@@ -47,6 +47,11 @@ running under every later 1.x.
   `randint`, `choice`, `shuffle`; `seed N`; an unseeded script prints the seed
   it chose. `repeat N [parallel M] { }` for Monte Carlo runs, with a separate
   stream per trial so serial and parallel runs agree.
+- `continue DURATION [clauses]` carries the last run on, keeping its
+  settings unless new ones are given.
+- `burn Body DV [prograde|retrograde|radial|inward|normal|antinormal]
+  [relative to Body]`, and `set Body.velocity = ...` / `set Body.position =
+  ...`, before a run, after one, or inside an `on` block.
 - `simulate ... on COND { ... }` runs a block each time a condition becomes
   true during a run, without stopping it; `once`; `stop` inside the block
   ends the run.

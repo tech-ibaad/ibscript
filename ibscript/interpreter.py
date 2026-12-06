@@ -290,6 +290,8 @@ class Interpreter(WorldsMixin):
             A.SeedStmt: self.do_seed,
             A.SystemTemplate: self.do_template,
             A.StopStmt: self.do_stop,
+            A.BurnStmt: self.do_burn,
+            A.SetBodyStmt: self.do_set_body,
             A.FunctionDef: self.do_function,
             A.IncludeStmt: self.do_include,
         }.get(type(node))
@@ -2439,7 +2441,17 @@ class Interpreter(WorldsMixin):
 
     # -- simulate ------------------------------------------------------
     def do_simulate(self, node):
-        if node.system:
+        cont = None
+        opts = node.options
+        if opts.get("continue_run"):
+            cont = self.run
+            if cont is None:
+                self.fail("`continue` carries on the last run, and there is none yet",
+                          node, hint="run one first with `simulate`")
+            if getattr(self, "in_event", 0):
+                self.fail("continue cannot be used inside an `on` block", node)
+            sysdef = self._state_system(cont, node)
+        elif node.system:
             sysdef = self.systems.get(node.system.lower())
             if sysdef is None:
                 self.fail("no system named %r" % node.system, node)
@@ -2448,23 +2460,32 @@ class Interpreter(WorldsMixin):
         if sysdef is None:
             self.fail("there is no system to simulate", node,
                       hint="declare one first:  system \"name\" { body Sun { mass 1 Msun } }")
+        before = cont.run_options if cont is not None else {}
+        integ = node.integrator or before.get("integrator", "leapfrog")
         duration = self.q(node.duration, TIME, "simulation duration", node)
-        adaptive = node.integrator in ("bs", "bulirsch", "dp54", "rk45")
+        start = cont.times[-1] if cont is not None else 0.0
+        adaptive = integ in ("bs", "bulirsch", "dp54", "rk45")
         if node.step is not None:
             dt = self.q(node.step, TIME, "time step", node)
         elif adaptive:
             dt = None
+        elif before.get("dt") and before["dt"] <= duration:
+            dt = before["dt"]
         else:
             dt = duration / 20000.0
             self.echo("note: no `step` given, using %s yr (duration/20000)" % _fmt(dt))
-        sample = self.q(node.sample, TIME, "sample interval", node) if node.sample else None
-        soft = self.q(node.softening, LENGTH, "softening length", node) if node.softening else 0.0
-        opts = node.options
+        sample = self.q(node.sample, TIME, "sample interval", node) if node.sample \
+            else before.get("sample")
+        soft = self.q(node.softening, LENGTH, "softening length", node) if node.softening \
+            else before.get("softening", 0.0)
         tol = self.q(opts["tolerance"], DIMLESS, "tolerance", node) \
-            if "tolerance" in opts else None
+            if "tolerance" in opts else before.get("tolerance")
         theta = self.q(opts["theta"], DIMLESS, "opening angle", node) \
-            if "theta" in opts else 0.5
-        relativity = sysdef.relativity or bool(opts.get("relativity"))
+            if "theta" in opts else before.get("theta", 0.5)
+        relativity = sysdef.relativity or bool(opts.get("relativity")) \
+            or before.get("relativity", False)
+        collide = bool(opts.get("collisions")) or before.get("collisions", False)
+        tree = bool(opts.get("tree")) or before.get("tree", False)
         stop = None
         stopped_by = []
         if node.events:
@@ -2495,11 +2516,13 @@ class Interpreter(WorldsMixin):
             stop = stop_when
         try:
             traj = nbody.simulate(
-                sysdef, duration, dt, node.integrator, sample, soft,
+                sysdef, start + duration, dt, integ, sample, soft,
                 tolerance=tol, relativity=relativity,
                 potentials=sysdef.potentials,
-                collisions=bool(opts.get("collisions")),
-                use_tree=bool(opts.get("tree")), theta=theta,
+                collisions=collide,
+                use_tree=tree, theta=theta, start_time=start,
+                initial_spins=(cont.force.spins if cont is not None and cont.force
+                               else None),
                 checkpoint=(self.path_for(opts["checkpoint"])
                             if "checkpoint" in opts else None),
                 checkpoint_every=(self.q(opts["checkpoint_every"], TIME,
@@ -2510,16 +2533,27 @@ class Interpreter(WorldsMixin):
                              if "check_every" in opts else None))
         except PhysicsError as exc:
             self.fail(exc.message, node, hint=exc.hint, cls=PhysicsError)
-        self.run = traj
+        traj.run_options = {"integrator": integ, "dt": dt, "sample": sample,
+                            "softening": soft, "tolerance": tol, "theta": theta,
+                            "relativity": relativity, "collisions": collide, "tree": tree}
+        traj.source_system = cont.source_system if cont is not None else sysdef
         self.obs = {}
+        self._metric_cache = {}
         tu = sysdef.units.get("time", "yr")
         extra = ""
         if traj.tolerance:
             extra = ", tol %.0e, %d rejected" % (traj.tolerance, traj.rejected)
-        self.echo("simulated %s: %d bodies, %s %s in %d steps (%s%s), %d snapshots, %.2fs"
-                  % (sysdef.name, len(sysdef.bodies),
-                     _fmt(Quantity(duration, TIME).to(tu)), tu, traj.steps,
-                     node.integrator, extra, len(traj), traj.wall_seconds))
+        if cont is not None:
+            self.echo("continued %s: t = %s to %s %s in %d steps (%s%s), %d more "
+                      "snapshots, %.2fs"
+                      % (sysdef.name, _fmt(Quantity(start, TIME).to(tu)),
+                         _fmt(Quantity(traj.times[-1], TIME).to(tu)), tu, traj.steps,
+                         integ, extra, len(traj) - 1, traj.wall_seconds))
+        else:
+            self.echo("simulated %s: %d bodies, %s %s in %d steps (%s%s), %d snapshots, "
+                      "%.2fs" % (sysdef.name, len(sysdef.bodies),
+                                 _fmt(Quantity(duration, TIME).to(tu)), tu, traj.steps,
+                                 integ, extra, len(traj), traj.wall_seconds))
         desc = traj.force.describe() if traj.force else ""
         if desc and desc != "Newtonian point masses":
             self.echo("  forces: " + desc)
@@ -2546,7 +2580,24 @@ class Interpreter(WorldsMixin):
         if drift > 1e-3:
             self.echo("  warning: energy drifted by %.3g - try a smaller `step` or "
                       "`using yoshida`" % drift)
+        if cont is not None:
+            traj = _append_run(cont, traj)
+        self.run = traj
         return traj
+
+    def _state_system(self, traj, node):
+        """A copy of the run's system with every body where the run left it."""
+        import copy
+        if len(traj.system.bodies) != len(traj.pos[-1]):
+            self.fail("cannot continue: the run's bodies and its last snapshot "
+                      "disagree", node)
+        sysdef = copy.copy(traj.system)
+        sysdef.bodies = []
+        for b, p, v in zip(traj.system.bodies, traj.pos[-1], traj.vel[-1]):
+            nb = copy.copy(b)
+            nb.position, nb.velocity = tuple(p), tuple(v)
+            sysdef.bodies.append(nb)
+        return sysdef
 
     EVENT_STATEMENTS = (A.LetStmt, A.PrintStmt, A.AssertStmt, A.IfStmt, A.CollectStmt,
                         A.StopStmt)
@@ -2582,6 +2633,128 @@ class Interpreter(WorldsMixin):
             self.in_event -= 1
             self.live = live          # a statement may have read another state
         return self.event_stop
+
+    # -- changing a body's state: burn and set Body.velocity ---------------
+    def _body_state(self, node):
+        """Where a burn applies: the step being checked inside an `on` block,
+        else the end of the last run of the current system, else the system
+        as declared (before any run)."""
+        live = self.live if isinstance(self.live, nbody.LiveState) else None
+        if live is not None:
+            return "live", live, list(live.names), live.pos[0], live.vel[0], live.masses
+        run = self.run
+        if run is not None and getattr(run, "source_system", None) is self.system:
+            return "run", run, list(run.names), run.pos[-1], run.vel[-1], run.masses
+        if self.system is None:
+            self.fail("there is no system to change", node,
+                      hint="declare one first with `system`")
+        bodies = self.system.bodies
+        return ("system", self.system, [b.name for b in bodies],
+                [b.position for b in bodies], [b.velocity for b in bodies],
+                [b.mass for b in bodies])
+
+    def _body_index(self, names, who, node):
+        low = [n.lower() for n in names]
+        if who.lower() not in low:
+            self.fail("no body named %r (have: %s)" % (who, ", ".join(names)), node)
+        return low.index(who.lower())
+
+    def _apply_state(self, mode, holder, k, node, position=None, velocity=None):
+        if mode == "live":
+            holder.set_body(k, position, velocity)
+        elif mode == "run":
+            traj = holder
+            pos = [list(r) for r in traj.pos[-1]]
+            vel = [list(r) for r in traj.vel[-1]]
+            if position is not None:
+                pos[k] = list(position)
+            if velocity is not None:
+                vel[k] = list(velocity)
+            if position is not None:
+                for j in range(len(pos)):
+                    if j != k and pos[j] == pos[k]:
+                        self.fail("that puts %s on top of %s" % (traj.names[k],
+                                                                 traj.names[j]), node)
+            traj.pos[-1] = tuple(tuple(r) for r in pos)
+            traj.vel[-1] = tuple(tuple(r) for r in vel)
+            energy = traj.force.energy(traj.pos[-1], traj.vel[-1]) if traj.force \
+                else traj.energy[-1]
+            if not math.isfinite(energy):
+                self.fail("that leaves the system with an undefined energy", node)
+            traj.energy[-1] = energy
+            traj.energy_breaks.append(len(traj.energy) - 1)
+        else:
+            body = holder.bodies[k]
+            if position is not None:
+                body.position = tuple(position)
+            if velocity is not None:
+                body.velocity = tuple(velocity)
+        self._metric_cache = {}
+        self.obs = {}
+
+    def do_burn(self, node):
+        mode, holder, names, pos, vel, masses = self._body_state(node)
+        k = self._body_index(names, node.body, node)
+        dv = self.eval(node.dv)
+        if not isinstance(dv, Quantity) or tuple(dv.dims) != tuple(VELOCITY):
+            self.fail("burn needs a change of velocity, such as 1 km/s, got %s"
+                      % _describe(dv), node, cls=UnitError)
+        if dv.is_vector:
+            if node.direction:
+                self.fail("give either a velocity vector or a size and a direction, "
+                          "not both", node)
+            change = tuple(dv.value)
+            label = "(%s) km/s" % ", ".join(_fmt(c / _KMS) for c in change)
+        else:
+            if node.ref is not None:
+                ref = self._body_index(names, node.ref, node)
+            else:
+                others = [j for j in range(len(names)) if j != k]
+                if not others:
+                    self.fail("%s has nothing to burn relative to" % names[k], node)
+                ref = max(others, key=lambda j: masses[j])
+            r = [pos[k][j] - pos[ref][j] for j in range(3)]
+            v = [vel[k][j] - vel[ref][j] for j in range(3)]
+            direction = node.direction or "prograde"
+            if direction in ("prograde", "retrograde"):
+                u = v
+            elif direction in ("radial", "inward"):
+                u = r
+            else:
+                u = [r[1] * v[2] - r[2] * v[1], r[2] * v[0] - r[0] * v[2],
+                     r[0] * v[1] - r[1] * v[0]]
+            size = math.sqrt(sum(c * c for c in u))
+            if size == 0:
+                self.fail("%s has no %s direction relative to %s (its relative %s is "
+                          "zero)" % (names[k], direction, names[ref],
+                                     "position" if direction in ("radial", "inward")
+                                     else "velocity"), node)
+            sign = -1.0 if direction in ("retrograde", "inward", "antinormal") else 1.0
+            change = tuple(sign * dv.value * c / size for c in u)
+            label = "%s km/s %s" % (_fmt(dv.value / _KMS), direction)
+        newv = tuple(vel[k][j] + change[j] for j in range(3))
+        self._apply_state(mode, holder, k, node, velocity=newv)
+        if mode != "live":
+            self.echo("burn: %s by %s%s" % (names[k], label,
+                                           "" if mode == "system" else
+                                           " at t = %s yr" % _fmt(holder.times[-1])))
+
+    def do_set_body(self, node):
+        mode, holder, names, pos, vel, masses = self._body_state(node)
+        k = self._body_index(names, node.body, node)
+        value = self.eval(node.value)
+        dims = LENGTH if node.field == "position" else VELOCITY
+        zero = isinstance(value, Quantity) and value.is_vector and value.dimensionless \
+            and not any(value.value)
+        if not zero and (not isinstance(value, Quantity) or not value.is_vector
+                         or tuple(value.dims) != tuple(dims)):
+            self.fail("%s.%s must be a vector %s, such as %s, got %s"
+                      % (names[k], node.field, dims_label(dims),
+                         "(1 AU, 0, 0)" if node.field == "position" else "(0, 30 km/s, 0)",
+                         _describe(value)), node, cls=UnitError)
+        if not all(math.isfinite(c) for c in value.value):
+            self.fail("%s.%s must be finite" % (names[k], node.field), node)
+        self._apply_state(mode, holder, k, node, **{node.field: tuple(value.value)})
 
     def do_stop(self, node):
         if not getattr(self, "in_event", 0):
@@ -4105,6 +4278,39 @@ def _sweep_worker(item):
         error = str(exc)
     printed = [ln for ln in interp.lines[lines_before:]]
     return index, list(interp.collect_buffer), printed, error, interp.random_used
+
+
+_KMS = 1e3 * YR_S / AU_M          # 1 km/s in AU/yr
+
+
+def _append_run(traj, more):
+    """Fold the run `more`, which started where `traj` ended, into `traj`."""
+    off = len(traj.energy) - 1
+    # the joining snapshot is the same state; take its energy as the new run
+    # measured it, in case the forces changed, and measure drift from there
+    traj.energy[off] = more.energy[0]
+    traj.energy_breaks.append(off)
+    traj.times.extend(more.times[1:])
+    traj.pos.extend(more.pos[1:])
+    traj.vel.extend(more.vel[1:])
+    traj.energy.extend(more.energy[1:])
+    for c in more.collisions:
+        c = dict(c)
+        if c.get("snapshot") is not None:
+            c["snapshot"] += off
+        traj.collisions.append(c)
+    traj.energy_breaks.extend(b + off for b in more.energy_breaks if b > 0)
+    for attr in ("names", "index", "masses", "radii", "colors", "system", "force",
+                 "integrator", "dt", "tolerance", "stopped_at", "duration",
+                 "requested_duration", "run_options", "oblate"):
+        setattr(traj, attr, getattr(more, attr))
+    for attr in ("steps", "evaluations", "wall_seconds", "rejected", "encounter_steps",
+                 "encounters", "merger_energy_change", "checkpoints"):
+        setattr(traj, attr, getattr(traj, attr) + getattr(more, attr))
+    traj.closest_hill = min(traj.closest_hill, more.closest_hill)
+    traj.notes.extend(n for n in more.notes if n not in traj.notes)
+    traj.megno = traj.lyapunov = None
+    return traj
 
 
 def _statement_name(node):

@@ -3028,6 +3028,99 @@ class TestEvents(unittest.TestCase):
         self.assertAlmostEqual(i.run.stopped_at, 1.0, delta=0.01)
 
 
+class TestContinueAndBurn(unittest.TestCase):
+    ORBIT = ('system {\n  body Star { mass 1 Msun }\n'
+             '  body P { mass 1e-9 Msun; orbit Star { a 1 AU; e 0.1 } }\n}\n')
+    LEO = ('system {\n  body Earth { mass 3e-6 Msun }\n'
+           '  body Probe { mass 1e-20 Msun; orbit Earth { a 7000 km } }\n}\n')
+
+    def test_continue_matches_one_long_run(self):
+        one = run(self.ORBIT + 'simulate 5 yr step 0.005 yr using leapfrog sample 0.5 yr')
+        two = run(self.ORBIT + 'simulate 2 yr step 0.005 yr using leapfrog sample 0.5 yr\n'
+                  'continue 3 yr')
+        self.assertAlmostEqual(two.run.times[-1], 5.0, places=9)
+        self.assertEqual(len(one.run.times), len(two.run.times))
+        for a, b in zip(one.run.pos[-1][1], two.run.pos[-1][1]):
+            self.assertAlmostEqual(a, b, delta=1e-6)
+        self.assertFalse(any("checkpoint" in ln for ln in two.lines))
+
+    def test_continue_takes_new_clauses(self):
+        i = run(self.ORBIT + 'simulate 1 yr step 1 day using leapfrog\n'
+                'continue 4 yr using bs until time() > 2.5 yr\n'
+                'let t = stop_time()\nlet s = stopped()')
+        self.assertAlmostEqual(i.env["t"].value, 2.5, delta=0.02)
+        self.assertEqual(i.env["s"].value, 1)
+        self.assertEqual(i.run.integrator, "bs")
+
+    def test_continue_needs_a_run_and_a_duration(self):
+        with self.assertRaises(IBScriptError):
+            run(self.ORBIT + 'continue 1 yr')
+        with self.assertRaises(ParseError) as ctx:
+            run(self.ORBIT + 'simulate 1 yr step 1 day\nfor x in 1, 2 {\n  continue\n}')
+        self.assertIn("no loop `continue`", ctx.exception.hint)
+
+    def test_continue_line_is_not_a_resume_clause(self):
+        i = run(self.ORBIT + 'simulate 1 yr step 1 day\ncontinue 1 yr')
+        self.assertAlmostEqual(i.run.times[-1], 2.0, places=9)
+
+    def test_prograde_burn_raises_the_orbit(self):
+        i = run(self.LEO + 'simulate 0.05 day step 10 s using leapfrog\n'
+                'burn Probe 0.5 km/s prograde\nlet a = semimajor(Probe)\n'
+                'continue 0.5 day\nlet a2 = semimajor(Probe)\nlet d = drift()')
+        mu = units.G * 3e-6
+        r = 7000e3 / units.AU_M
+        v = math.sqrt(mu / r) + 0.5e3 * units.YR_S / units.AU_M
+        expected = 1 / (2 / r - v * v / mu)
+        self.assertAlmostEqual(i.env["a"].value / expected, 1, delta=1e-3)
+        self.assertAlmostEqual(i.env["a2"].value / expected, 1, delta=1e-3)
+        self.assertLess(i.env["d"].value, 1e-4)        # the burn is not counted as drift
+
+    def test_burn_directions(self):
+        base = self.LEO + 'simulate 0.01 day step 10 s using leapfrog\n'
+        a0 = run(base + 'let a = semimajor(Probe)').env["a"].value
+        retro = run(base + 'burn Probe 0.3 km/s retrograde\nlet a = semimajor(Probe)')
+        self.assertLess(retro.env["a"].value, a0)
+        normal = run(base + 'burn Probe 1 km/s normal\nlet i = inclination(Probe)')
+        self.assertAlmostEqual(math.degrees(normal.env["i"].value),
+                               math.degrees(math.atan2(1, 7.546)), delta=0.2)
+        radial = run(base + 'burn Probe 0.3 km/s radial relative to Earth\n'
+                     'let e = eccentricity(Probe)')
+        self.assertGreater(radial.env["e"].value, 0.03)
+
+    def test_burn_with_a_vector_and_before_any_run(self):
+        i = run(self.LEO + 'burn Probe (0, 0, 1 km/s)\nsimulate 0.05 day step 10 s\n'
+                'let i = inclination(Probe)')
+        self.assertGreater(i.env["i"].value, 0.1)
+
+    def test_burn_inside_an_event(self):
+        i = run(self.LEO + 'let n = 0\n'
+                'simulate 0.3 day step 10 s using leapfrog on time() > 0.1 day once {\n'
+                '  burn Probe 0.5 km/s\n  let n = n + 1\n}\n'
+                'let a = semimajor(Probe)\nlet d = drift()')
+        self.assertEqual(i.env["n"].value, 1)
+        self.assertGreater(i.env["a"].value * units.AU_M / 1e3, 8000)
+        self.assertLess(i.env["d"].value, 1e-4)
+
+    def test_set_position_and_velocity(self):
+        i = run(self.ORBIT + 'set P.position = (2 AU, 0, 0)\n'
+                'set P.velocity = (0, 0.5 * sqrt(g_const * 1 Msun / 2 AU), 0)\n'
+                'simulate 1 yr step 1 day\nlet a = semimajor(P)')
+        self.assertLess(i.env["a"].value, 2.0)
+        for src in ('set P.velocity = (1 AU, 0, 0)', 'set P.position = 3 AU',
+                    'set P.mass = 1 Msun', 'set Nobody.velocity = (0, 0, 0)',
+                    'burn P 1 AU', 'burn P (1 km/s, 0, 0) prograde'):
+            with self.assertRaises(IBScriptError, msg=src):
+                run(self.ORBIT + src)
+
+    def test_burn_changes_only_the_end_of_the_run(self):
+        i = run(self.ORBIT + 'simulate 1 yr step 1 day\nlet v0 = speed(P)\n'
+                'burn P 1 km/s\nlet v1 = speed(P)')
+        self.assertAlmostEqual((i.env["v1"].value - i.env["v0"].value) * units.AU_M
+                               / units.YR_S / 1e3, 1.0, delta=0.01)
+        self.assertNotEqual(i.run.vel[0], i.run.vel[-1])
+        self.assertEqual(i.system.bodies[1].velocity, i.run.vel[0][1])
+
+
 def run_value(interp, expr):
     from ibscript.parser import Parser
     return interp.eval(Parser(expr).expression()).value

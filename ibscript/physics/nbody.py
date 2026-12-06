@@ -95,6 +95,7 @@ class Trajectory:
         self.notes = []
         self.stopped_at = None       # set when an `until` condition ended the run
         self.requested_duration = duration
+        self.energy_breaks = []      # snapshots where a burn changed the energy
 
     def __len__(self):
         return len(self.times)
@@ -137,7 +138,7 @@ class Trajectory:
             return 0.0
         breaks = sorted({0} | {c["snapshot"] for c in self.collisions
                                if c.get("snapshot") is not None}
-                        | {len(self.energy)})
+                        | set(self.energy_breaks) | {len(self.energy)})
         worst = 0.0
         for a, b in zip(breaks, breaks[1:]):
             seg = self.energy[a:b]
@@ -192,6 +193,30 @@ class LiveState:
 
     def current_energy(self):
         return self._force.energy(self.pos[0], self.vel[0])
+
+    def set_body(self, k, position=None, velocity=None):
+        """Change one body's position or velocity mid-run (a burn from an `on`
+        block) and restart the integrator from there."""
+        p, v = self._stepper.state()
+        p = [list(row) for row in p]
+        v = [list(row) for row in v]
+        if position is not None:
+            p[k] = list(position)
+        if velocity is not None:
+            v[k] = list(velocity)
+        restart_stepper(self._stepper, self._force, p, v, self._stepper.t)
+        self._traj.energy_breaks.append(len(self._traj.energy))
+        self._state = None
+
+
+def restart_stepper(stepper, force, pos, vel, t):
+    """Start an integrator again from a new state, keeping its running totals."""
+    keep = {k: getattr(stepper, k) for k in ("rejected", "closest_hill", "encounter_steps",
+                                             "encounters") if hasattr(stepper, k)}
+    stepper.__init__(force, dt=stepper.dt, tolerance=stepper.tolerance)
+    for k, val in keep.items():
+        setattr(stepper, k, val)
+    stepper.begin(pos, vel, t)
 
 
 # --- the driver -----------------------------------------------------------
@@ -318,20 +343,24 @@ def simulate(system, duration, dt=None, integrator="leapfrog", sample_dt=None,
              relativity=False, potentials=(), collisions=False,
              collision_factor=1.0, use_tree=False, theta=0.5, megno=False,
              progress=None, checkpoint=None, checkpoint_every=None, resume=False,
-             stop=None, check_every=None):
+             stop=None, check_every=None, start_time=0.0, initial_spins=None):
     """Integrate `system` forward and return a :class:`Trajectory`.
 
     `stop`, if given, is called with a :class:`LiveState` after every step; when
     it returns true the run ends there, that moment is stored as a final
     snapshot, and `traj.stopped_at` records the time. `check_every` spaces the
     checks out in time, for conditions too costly to test every step.
+
+    `start_time` starts the clock somewhere other than zero, for continuing an
+    earlier run; `duration` is then the time to stop at, not the length.
     """
     bodies = system.bodies
     n = len(bodies)
     if n == 0:
         raise PhysicsError("cannot simulate a system with no bodies")
-    if duration <= 0:
+    if duration - start_time <= 0:
         raise PhysicsError("simulation duration must be positive")
+    span = duration - start_time
 
     key = integrator.lower()
     factory = _int.SCHEMES.get(key)
@@ -342,15 +371,15 @@ def simulate(system, duration, dt=None, integrator="leapfrog", sample_dt=None,
     if adaptive:
         tolerance = tolerance or 1e-11
         if dt is None:
-            dt = duration / 1000.0
+            dt = span / 1000.0
     else:
         if dt is None:
             raise PhysicsError("this integrator needs a `step`")
         if dt <= 0:
             raise PhysicsError("time step must be positive")
-        if dt > duration:
+        if dt > span * (1 + 1e-9):
             raise PhysicsError("time step (%g yr) is longer than the run (%g yr)"
-                               % (dt, duration))
+                               % (dt, span))
 
     for b in bodies:
         values = [b.mass] + list(b.position) + list(b.velocity)
@@ -369,9 +398,11 @@ def simulate(system, duration, dt=None, integrator="leapfrog", sample_dt=None,
                            hint="give at least one body a mass")
     if not softening:
         _check_distinct(bodies)
-    start_t = 0.0
-    saved_spins = []
+    start_t = start_time
+    saved_spins = list(initial_spins or [])
+    resumed = False
     if resume and checkpoint and os.path.exists(checkpoint):
+        resumed = True
         start_t, saved_spins = load_checkpoint(checkpoint, system)
         if start_t >= duration - 1e-12 * max(duration, 1.0):
             raise PhysicsError(
@@ -395,7 +426,7 @@ def simulate(system, duration, dt=None, integrator="leapfrog", sample_dt=None,
         traj.notes.append("velocity-dependent forces make %s only approximately "
                           "symplectic" % key)
 
-    traj.resumed_from = start_t if start_t else None
+    traj.resumed_from = start_t if resumed else None
     pos = [list(b.position) for b in bodies]
     vel = [list(b.velocity) for b in bodies]
     stepper.begin(pos, vel, start_t)
@@ -403,9 +434,9 @@ def simulate(system, duration, dt=None, integrator="leapfrog", sample_dt=None,
     if sample_dt and sample_dt > 0:
         sample = sample_dt
     elif adaptive:
-        sample = duration / min(max_snapshots, 2000)
+        sample = span / min(max_snapshots, 2000)
     else:
-        nsteps = max(1, int(round(duration / dt)))
+        nsteps = max(1, int(round(span / dt)))
         sample = dt * max(1, nsteps // max_snapshots)
 
     def snapshot():
@@ -633,8 +664,7 @@ def _resolve(traj, stepper, force, factor, dt=0.0):
                                   if s != j],
                    frozen=[f for k, f in enumerate(force.frozen) if k != j],
                    tree=force.tree)
-    stepper.__init__(force, dt=stepper.dt, tolerance=stepper.tolerance)
-    stepper.begin(newp, newv, traj.times[-1])
+    restart_stepper(stepper, force, newp, newv, traj.times[-1])
     lost = before - force.energy(newp, newv)
     traj.collisions[-1]["energy_change"] = -lost
     traj.merger_energy_change += -lost

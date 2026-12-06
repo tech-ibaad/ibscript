@@ -594,6 +594,64 @@ simulate 100 yr step 1 day using leapfrog
 - Output printed by a block appears before the `simulated ...` summary line,
   because the run has not finished when it is printed.
 
+### Changing a run
+
+`continue DURATION` carries the last run on from where it ended. The new
+snapshots are added to the same run, so `record`, `plot` and the measurement
+functions see one run from the start:
+
+```ibscript
+simulate 1000 yr step 1 day using whfast
+report summary
+continue 9000 yr                      # same integrator, step and sampling
+continue 100 yr using bs until separation(A, B) < 0.01 AU
+```
+
+Every clause `simulate` takes can be given again; anything left out keeps the
+value of the run being continued. `extend` is a synonym. (There is no loop
+`continue`: a bare `continue` inside a `for` is a syntax error that says so.)
+
+`burn` changes a body's velocity, like an engine firing for an instant:
+
+```ibscript
+burn Probe 0.5 km/s prograde                 # along its velocity
+burn Probe 0.2 km/s radial relative to Earth
+burn Probe (0, 0, 1 km/s)                    # a vector: no direction word
+```
+
+| direction | along |
+|---|---|
+| `prograde` (the default), `retrograde` | the velocity relative to the reference body |
+| `radial` (or `outward`), `inward` | the line from the reference body |
+| `normal`, `antinormal` | the orbit's angular momentum |
+
+The reference body is the most massive other body unless `relative to NAME`
+says otherwise.
+
+`set Body.velocity = VECTOR` and `set Body.position = VECTOR` replace the
+value outright. Masses cannot be changed this way.
+
+Where these apply depends on when they run:
+
+- Before any `simulate`, they change the system as declared, so every run
+  starts from the changed state.
+- After a run, they change the state the run ended in, which is what `continue`
+  starts from and what `eccentricity(Probe)` and the like now report. The
+  system itself is unchanged, so a fresh `simulate` starts from the original
+  state.
+- Inside an `on` block, they change the run there and then, and the
+  integration carries on from the new state:
+
+```ibscript
+simulate 2 day step 10 s
+  on distance(Probe) > 42000 km once {
+    burn Probe 1.4 km/s                     # circularise at apogee
+  }
+```
+
+An instantaneous burn changes the energy on purpose, so `drift()` and
+`energy_error()` measure from the last burn, not across it.
+
 Which integrator? For planetary systems, `whfast`; if planets may come close
 to each other, `hybrid`; for close encounters or very high eccentricity where
 you want a guaranteed accuracy, `bs` with a `tolerance`. Away from planetary

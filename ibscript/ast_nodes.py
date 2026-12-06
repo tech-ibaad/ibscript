@@ -84,6 +84,16 @@ class SystemDecl(Node):
     units: Dict[str, str] = field(default_factory=dict)
     bodies: List[BodyDecl] = field(default_factory=list)
     options: List[Prop] = field(default_factory=list)
+    template: str = ""           # `system Pair(1 AU, 0.1)`: build from a template
+    args: List[Any] = field(default_factory=list)
+
+
+@dataclass
+class SystemTemplate(Node):
+    name: str = ""
+    params: List[str] = field(default_factory=list)
+    types: List[Any] = field(default_factory=list)
+    decl: Any = None             # the SystemDecl it builds
 
 
 @dataclass

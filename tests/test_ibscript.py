@@ -2837,6 +2837,65 @@ class TestRandomness(unittest.TestCase):
         self.assertEqual(i.populations["c"].masses, j.populations["c"].masses)
 
 
+class TestSystemTemplates(unittest.TestCase):
+    TPL = ('system template Pair(a2: length, e2: number) {\n'
+           '  body Star  { mass 1 Msun }\n'
+           '  body Inner { mass 1 Mjup; orbit Star { a 1 AU; e 0.05 } }\n'
+           '  body Outer { mass 1 Mjup; orbit Star { a a2; e e2 } }\n'
+           '}\n')
+
+    def test_instantiate(self):
+        i = run(self.TPL + 'system Pair(2 AU, 0.1)\nsimulate 1 yr step 2 day using whfast\n'
+                'let e = eccentricity(Outer)\nlet a = semimajor(Outer)')
+        self.assertAlmostEqual(i.env["a"].value, 2.0, delta=0.05)
+        self.assertAlmostEqual(i.env["e"].value, 0.1, delta=0.03)
+        self.assertEqual(i.system.name, "Pair")
+        self.assertNotIn("a2", i.env)
+
+    def test_template_does_not_build_anything_by_itself(self):
+        i = run(self.TPL)
+        self.assertIsNone(i.system)
+
+    def test_extra_and_replaced_bodies(self):
+        i = run(self.TPL + 'system Pair(3 AU, 0) {\n'
+                '  body Moon { mass 1e-8 Msun; orbit Outer { a 0.01 AU } }\n'
+                '  body Inner { mass 2 Mjup; orbit Star { a 0.5 AU } }\n}')
+        names = [b.name for b in i.system.bodies]
+        self.assertEqual(names, ["Star", "Inner", "Outer", "Moon"])
+        self.assertAlmostEqual(i.system.bodies[1].mass, 2 * 9.547919e-4, delta=1e-6)
+
+    def test_in_a_sweep(self):
+        with tempfile.TemporaryDirectory() as d:
+            run(self.TPL + 'for a = 2 AU to 3 AU in 3 steps parallel 2 {\n'
+                '  system Pair(a, 0)\n  simulate 5 yr step 2 day using whfast\n'
+                '  collect a, final_a(Outer) into "t.csv"\n}', out_dir=d)
+            with open(os.path.join(d, "t.csv")) as fh:
+                rows = list(csv_reader(fh))[1:]
+        for a, fa in rows:
+            self.assertAlmostEqual(float(a), float(fa), delta=0.05)
+
+    def test_errors(self):
+        cases = {'system Nope(1 AU)': "unknown system template",
+                 'system Pair(1 AU)': "takes 2 arguments",
+                 'system Pair(1 yr, 0)': "expects a2 to be a length",
+                 'system Pair(1 AU, "x")': "expects e2 to be a number"}
+        for src, needle in cases.items():
+            with self.assertRaises(IBScriptError, msg=src) as ctx:
+                run(self.TPL + src)
+            self.assertIn(needle, ctx.exception.message)
+
+    def test_error_inside_the_template_points_there(self):
+        with self.assertRaises(IBScriptError) as ctx:
+            run(self.TPL + 'let x = 1\nsystem Pair(-1 AU, 0)')
+        self.assertEqual(ctx.exception.line, 4)
+        self.assertIn("line 7", ctx.exception.hint)
+
+    def test_parameter_hides_a_variable_only_inside(self):
+        i = run('let a2 = 9 AU\n' + self.TPL + 'system Pair(2 AU, 0)')
+        self.assertEqual(i.env["a2"].value, 9)
+        self.assertAlmostEqual(i.system.bodies[2].position[0], 2.0, delta=0.05)
+
+
 def run_value(interp, expr):
     from ibscript.parser import Parser
     return interp.eval(Parser(expr).expression()).value

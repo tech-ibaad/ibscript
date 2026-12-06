@@ -251,6 +251,44 @@ inclination while its node rotates about the pole at
 
 which IBScript reproduces to within 0.3% — see `examples/09_satellite_j2.ibs`.
 
+### Templates
+
+A template is a system with parameters. Define it once, then build it as often
+as you like, typically once per sweep trial:
+
+```ibscript
+system template Pair(a2: length, e2: number) {
+  body Star  { mass 1 Msun }
+  body Inner { mass 1 Mjup; orbit Star { a 1 AU; e 0.05 } }
+  body Outer { mass 1 Mjup; orbit Star { a a2; e e2 } }
+}
+
+for a = 2 AU to 4 AU in 20 steps {
+  system Pair(a, 0.1)
+  simulate 1e4 yr using hybrid
+  collect a, survived() into "pairs.csv"
+}
+```
+
+`system template` defines a template and builds nothing. `system Pair(...)` builds
+one; its name is the template's. Parameters may name their kind, as for
+[functions](#saying-what-a-function-takes), and are visible only inside the
+template.
+
+A block after the arguments adds to what the template builds. A body with the
+same name as one of the template's replaces it, and any other body is added
+after the template's own:
+
+```ibscript
+system Pair(3 AU, 0) {
+  body Moon  { mass 1e-8 Msun; orbit Outer { a 0.01 AU } }
+  body Inner { mass 2 Mjup; orbit Star { a 0.5 AU } }   # replaces Inner
+}
+```
+
+An error inside a template points at the template's line, and the hint names
+the line that built it.
+
 ---
 
 ## `planet` — designing a world from the inside out

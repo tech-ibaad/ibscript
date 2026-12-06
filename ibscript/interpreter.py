@@ -191,6 +191,7 @@ class Interpreter(WorldsMixin):
         self.filename = filename
         self.functions = {}
         self.asserts_passed = 0
+        self.templates = {}          # system templates, by lower-case name
         self.seed = None             # the script's seed, once known
         self._rng = None             # the random stream in use
         self.trial_key = None        # the sweep trial being run, if any
@@ -285,6 +286,7 @@ class Interpreter(WorldsMixin):
             A.IfStmt: self.do_if,
             A.AssertStmt: self.do_assert,
             A.SeedStmt: self.do_seed,
+            A.SystemTemplate: self.do_template,
             A.FunctionDef: self.do_function,
             A.IncludeStmt: self.do_include,
         }.get(type(node))
@@ -1730,7 +1732,50 @@ class Interpreter(WorldsMixin):
         return 1.0
 
     # -- systems -------------------------------------------------------
+    def do_template(self, node):
+        self.templates[node.name.lower()] = node
+
+    def instantiate(self, node):
+        """`system Pair(1 AU, 0.1) { extra bodies }`: build the template's
+        system with its parameters set, plus whatever the block adds. A body
+        in the block with the same name as one in the template replaces it."""
+        tpl = self.templates.get(node.template.lower())
+        if tpl is None:
+            known = ", ".join(sorted(t.name for t in self.templates.values()))
+            self.fail("unknown system template %r" % node.template, node,
+                      hint=("templates defined so far: " + known) if known else
+                      "define one first: system template %s(a, e) { ... }"
+                      % node.template)
+        if len(node.args) != len(tpl.params):
+            self.fail("template %s takes %d argument%s, got %d"
+                      % (tpl.name, len(tpl.params), "" if len(tpl.params) == 1 else "s",
+                         len(node.args)), node)
+        args = [self.eval(a) for a in node.args]
+        for pname, spec, value, a in zip(tpl.params, tpl.types, args, node.args):
+            if spec is not None:
+                self._check_type(spec, value, "template %s expects %s to be"
+                                 % (tpl.name, pname), a)
+        base = tpl.decl
+        extra = {b.name.lower(): b for b in node.bodies}
+        bodies = [extra.pop(b.name.lower(), b) for b in base.bodies]
+        bodies += [b for b in node.bodies if b.name.lower() in extra]
+        units = dict(base.units)
+        units.update(node.units)
+        merged = A.SystemDecl(line=node.line, col=node.col, name=tpl.name, units=units,
+                              bodies=bodies, options=list(base.options) + list(node.options))
+        self.scopes.append(dict(zip(tpl.params, args)))
+        try:
+            return self.do_system(merged)
+        except IBScriptError as exc:
+            if exc.hint is None and exc.line != node.line:
+                exc.hint = "while building %s(...) for line %d" % (tpl.name, node.line)
+            raise
+        finally:
+            self.scopes.pop()
+
     def do_system(self, node):
+        if node.template:
+            return self.instantiate(node)
         sysdef = SystemDef(node.name)
         for k, v in node.units.items():
             sysdef.units[k] = v

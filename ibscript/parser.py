@@ -243,12 +243,42 @@ class Parser:
 
     def system_decl(self):
         t = self.next()
+        if self.word() == "template" and self.peek(1).kind == IDENT \
+                and self.peek(2).is_op("("):
+            self.next()
+            name = self.next()
+            params, types = self.param_list(name)
+            self.skip_newlines()
+            if not self.peek().is_op("{"):
+                self.error("expected `{` and the bodies of template %s" % name.text)
+            decl = A.SystemDecl(line=t.line, col=t.col, name=name.text)
+            self.system_block(decl)
+            return A.SystemTemplate(line=t.line, col=t.col, name=name.text,
+                                    params=params, types=types, decl=decl)
         name = ""
         if self.peek().kind == STRING:
             name = self.next().value
         elif self.peek().kind == IDENT and not self.peek().is_op("{"):
             name = self.next().text
         node = A.SystemDecl(line=t.line, col=t.col, name=name or "system")
+        if name and self.peek().is_op("(") and self.toks[self.i - 1].kind == IDENT:
+            node.template = name
+            self.next()
+            self.skip_newlines()
+            if not self.peek().is_op(")"):
+                while True:
+                    node.args.append(self.expression())
+                    self.skip_newlines()
+                    if not self.peek().is_op(","):
+                        break
+                    self.next()
+                    self.skip_newlines()
+            self.expect_op(")")
+            if not self.peek().is_op("{"):
+                return node                        # nothing added
+        return self.system_block(node)
+
+    def system_block(self, node):
         self.expect_op("{")
         self.skip_seps()
         while not self.peek().is_op("}"):
@@ -1046,6 +1076,22 @@ class Parser:
     def function_def(self):
         t = self.next()
         name = self.expect_ident("a function name")
+        params, types = self.param_list(name)
+        returns = None
+        if self.peek().is_op("->"):
+            returns = self.type_spec()
+        if not (self.peek().is_op("=") or self.eat_word("is")):
+            self.error("expected `=` and an expression: fn %s(%s) = ..."
+                       % (name.text, ", ".join(params)))
+        if self.peek().is_op("="):
+            self.next()
+        self.skip_newlines()
+        body = self.expression()
+        return A.FunctionDef(line=t.line, col=t.col, name=name.text.lower(),
+                             params=params, body=body, types=types, returns=returns)
+
+    def param_list(self, name):
+        """`(a: length, e, M: mass)`, after a function or template name."""
         self.expect_op("(")
         params, types = [], []
         self.skip_newlines()
@@ -1061,18 +1107,7 @@ class Parser:
         self.expect_op(")")
         if len(set(params)) != len(params):
             self.error("a parameter name is repeated in %s()" % name.text, name)
-        returns = None
-        if self.peek().is_op("->"):
-            returns = self.type_spec()
-        if not (self.peek().is_op("=") or self.eat_word("is")):
-            self.error("expected `=` and an expression: fn %s(%s) = ..."
-                       % (name.text, ", ".join(params)))
-        if self.peek().is_op("="):
-            self.next()
-        self.skip_newlines()
-        body = self.expression()
-        return A.FunctionDef(line=t.line, col=t.col, name=name.text.lower(),
-                             params=params, body=body, types=types, returns=returns)
+        return params, types
 
     TYPE_NAMES = {
         "length": LENGTH, "distance": LENGTH, "mass": MASS, "time": TIME,

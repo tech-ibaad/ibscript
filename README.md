@@ -132,6 +132,7 @@ ibs validate               # check this install against classic problems
 | `23_satellites.ibs` | a satellite from a two-line element set on a real date: SGP4 to start, then the full gravity field, the air, the Sun and the Moon; its ground track, and how far the air lowers it in a day |
 | `24_gas_disc.ibs` | planets in a protoplanetary disc: two super-Earths migrate into a 3:2 resonance at the disc's inner edge, and the headwind that makes centimetre pebbles drift fastest |
 | `25_giant_impacts.ibs` | when planets collide: one impact merged, bounced and fragmented; how a faster blow turns accretion into erosion; and a grazing hit-and-run |
+| `26_small_bodies.ibs` | forces that are not gravity: a century of Bennu's Yarkovsky drift, and an outgassing comet, each against a gravity-only shadow |
 
 ## Three dimensions
 

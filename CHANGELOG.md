@@ -15,6 +15,11 @@ running under every later 1.x.
   `ias15`.
 
 ### Fixed
+- After a run, declaring another system and asking `semimajor(...)` (or any
+  state function) of its bodies said there was no such body: they read the
+  end of the earlier run. They now read the newest system until it runs.
+- Body names could be looked up in a previous run's list when a new run's
+  system happened to reuse a freed object's id, making a body "unknown".
 - A `for` loop over a list of text values crashed while announcing itself.
 - `hybrid` (and `bs`) at a tolerance near 1e-13 no longer stalls in a deep
   encounter: differences at rounding level no longer count as error, and a
@@ -24,6 +29,11 @@ running under every later 1.x.
   below the strongest no longer sets the step.
 
 ### Added
+- Non-gravitational forces on small bodies: a comet's `A1`, `A2`, `A3` with
+  Marsden's water-ice law, and an asteroid's `yarkovsky` drift (as da/dt, or as
+  A2 with the r^-2 law), as JPL's orbit solutions give them.
+  `examples/26_small_bodies.ibs`: a century of Bennu's Yarkovsky drift, and a
+  comet pulled off its gravity-only orbit.
 - Collision outcomes: `collisions bounce [restitution E]` for hard spheres,
   and `collisions fragment [min_fragment M]` for the impact scaling laws of
   Leinhardt & Stewart (2012): merger, graze-and-merge, hit-and-run, partial

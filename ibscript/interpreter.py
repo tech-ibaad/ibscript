@@ -22,7 +22,8 @@ from .physics import kepler, nbody, observe as obsmod, potentials as pots, stell
 from .worlds import WorldsMixin
 from .units import (ANGLE, DIMLESS, G, LENGTH, LSUN, LUMINOSITY, MASS, RSUN, TEMPERATURE,
                     TIME, VELOCITY, Quantity, as_quantity, cross, dot, is_unit, lookup_unit,
-                    quantity, AU_M, YR_S, dims_label, AREA, DENSITY, FORCE, MSUN_KG)
+                    quantity, AU_M, YR_S, dims_label, AREA, DENSITY, FORCE, MSUN_KG,
+                    ACCELERATION)
 from .physics.spacecraft import AirModel, KG_M3
 
 DEG = math.pi / 180.0
@@ -38,7 +39,7 @@ class Body:
                  "horizons", "xaxis", "phase0", "map", "cloudy", "preset_name",
                  "beta", "k2", "tidal_q", "tidal_lag", "inertia_factor", "world",
                  "area", "drag_coefficient", "reflectivity", "dry_mass", "air",
-                 "zonal", "c22", "s22", "flattening")
+                 "zonal", "c22", "s22", "flattening", "nongrav", "yarkovsky")
 
     def __init__(self, name):
         self.name = name
@@ -71,6 +72,8 @@ class Body:
         self.tidal_lag = 0.0
         self.inertia_factor = 0.33
         self.world = None
+        self.nongrav = None           # comet (A1, A2, A3), AU/yr^2 at 1 AU
+        self.yarkovsky = None         # ("drift", da/dt) or ("A2", accel at 1 AU)
         self.area = 0.0               # spacecraft: cross-section for drag and light
         self.drag_coefficient = 0.0   # 0 means the usual 2.2
         self.reflectivity = 0.0       # radiation pressure coefficient Cr, 1 to 2
@@ -582,16 +585,27 @@ class Interpreter(WorldsMixin):
                   "inclination", "inc", "bound", "unbound", "escaped",
                   "mass", "altitude", "air_density", "sunlit", "longitude", "latitude"}
 
+    def _finished_run(self):
+        """The run the state functions read: none while a newer system waits
+        to be simulated."""
+        if getattr(self, "fresh_system", False) and self.system is not None:
+            return None
+        return self.run
+
     def _body_names(self):
-        traj = self.live or self.run
+        traj = self.live or self._finished_run()
         if traj is not None:
-            key = (id(traj.system), len(traj.names), len(traj.system.bodies))
+            # keyed on the objects themselves (held here, so their ids cannot
+            # be reused by a later run's)
+            key = (len(traj.names), len(traj.system.bodies))
+            owner = getattr(traj, "_traj", traj)       # a live state's run
             cached = getattr(self, "_names_cache", None)
-            if cached and cached[0] == key:
-                return cached[1]
+            if cached and cached[0] is owner and cached[1] is traj.system \
+                    and cached[2] == key:
+                return cached[3]
             names = {n.lower() for n in traj.names} | \
                 {b.name.lower() for b in traj.system.bodies}
-            self._names_cache = (key, names)
+            self._names_cache = (owner, traj.system, key, names)
             return names
         if self.system is not None:
             return {b.name.lower() for b in self.system.bodies}
@@ -1235,7 +1249,7 @@ class Interpreter(WorldsMixin):
     def live_function(self, name, args, node):
         """Read the latest snapshot: the one a running `until` is checking, or
         the end of the last run."""
-        traj = self.live or self.run
+        traj = self.live or self._finished_run()
         if traj is None and self.system is not None and name not in (
                 "energy_error", "collisions", "fragments"):
             traj = _DeclaredState(self.system)
@@ -2086,6 +2100,9 @@ class Interpreter(WorldsMixin):
             self.recentre(sysdef)
         self.systems[sysdef.name.lower()] = sysdef
         self.system = sysdef
+        # until it is simulated, the state functions read this system as
+        # declared rather than the end of an earlier run of another
+        self.fresh_system = True
         return sysdef
 
     def date_value(self, text, node):
@@ -2533,6 +2550,24 @@ class Interpreter(WorldsMixin):
                               hint="fields: " + ", ".join(sorted(FIELDS)))
                 body.j2, body.zonal, body.c22, body.s22 = got[0], dict(got[1]), \
                     got[2], got[3]
+            elif key in ("a1", "a2", "a3"):
+                val = self.q(p.value, ACCELERATION, "%s of %s" % (key.upper(), body.name), p)
+                ng = list(body.nongrav or (0.0, 0.0, 0.0))
+                ng[int(key[1]) - 1] = val
+                body.nongrav = tuple(ng)
+            elif key in ("yarkovsky", "yarkovsky_drift"):
+                v = self.eval(p.value)
+                if not isinstance(v, Quantity):
+                    self.fail("yarkovsky takes a drift in semi-major axis, such as "
+                              "-284 m/yr, or an A2 acceleration", p)
+                if v.dims == VELOCITY:
+                    body.yarkovsky = ("drift", v.value)
+                elif v.dims == ACCELERATION:
+                    body.yarkovsky = ("A2", v.value)
+                else:
+                    self.fail("yarkovsky takes a drift in semi-major axis (a speed, "
+                              "e.g. -284 m/yr) or an A2 (an acceleration, e.g. "
+                              "-4.6e-14 AU/day^2), not %s" % dims_label(v.dims), p)
             elif key in ("area", "cross_section", "cross_section_area"):
                 body.area = self.q(p.value, AREA, "area of %s" % body.name, p)
                 if not body.area > 0:
@@ -3079,8 +3114,9 @@ class Interpreter(WorldsMixin):
         drift = traj.energy_drift()
         from .physics.spacecraft import Drag, Thrust
         from .physics.disc import GasDisc
+        from .physics.nongrav import NonGrav
         doers = [e for e in (traj.force.extras if traj.force else ())
-                 if isinstance(e, (Drag, Thrust, GasDisc))]
+                 if isinstance(e, (Drag, Thrust, GasDisc, NonGrav))]
         if doers:
             pass        # an engine or the air changes the energy on purpose
         elif drift > 1e-3:
@@ -3089,6 +3125,7 @@ class Interpreter(WorldsMixin):
         if cont is not None:
             traj = _append_run(cont, traj)
         self.run = traj
+        self.fresh_system = False
         return traj
 
     def _thrusters(self, specs, sysdef, node):

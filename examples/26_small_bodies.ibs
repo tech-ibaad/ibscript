@@ -1,0 +1,53 @@
+# The forces that are not gravity, on comets and asteroids.
+#
+# An asteroid warmed by the Sun radiates the heat away in the afternoon, a
+# little behind where it absorbed it; the recoil (the Yarkovsky effect) pushes
+# it along or against its orbit and makes its orbit drift by a few hundred
+# metres a year. A comet's subliming ice works like a rocket engine. Neither
+# is much, but both add up: predicting where an asteroid will be in a century
+# is impossible without them.
+#
+# Each body below flies beside a "shadow" on the same orbit (a few kilometres
+# behind) that feels only gravity, and we watch them part company. Both are
+# weightless here so that they do not pull on each other; the forces do not
+# depend on the mass anyway.
+
+# --- 1. Bennu, the asteroid OSIRIS-REx sampled --------------------------------
+# Its orbit shrinks by 284 m a year (Farnocchia et al. 2021). A smaller orbit
+# is a faster one, so the drift grows quadratically along the track: about
+# (3/4) n (da/dt) t^2 - ten thousand kilometres a century.
+system "Bennu" {
+  body Sun    { mass 1 Msun; luminosity 1 Lsun }
+  body Bennu  { mass 0 kg; yarkovsky -284 m/yr
+                orbit Sun { a 1.1264 AU; e 0.2037; i 6.03 deg } }
+  body Shadow { mass 0 kg
+                orbit Sun { a 1.1264 AU; e 0.2037; i 6.03 deg; anomaly -1e-6 deg } }
+}
+report forces
+let a0 = semimajor(Bennu)
+simulate 100 yr using ias15 sample 1 yr
+print "after a century: Bennu's orbit is {a0 - semimajor(Bennu) in km:.1f} smaller,"
+print "and Bennu is {separation(Bennu, Shadow) in km:.0f} from where gravity alone would have it"
+let n = 2 * pi / (1.1264 ^ 1.5 * 1 yr)
+print "(the circular-orbit estimate (3/4) n (da/dt) t^2 gives about {0.75 * n * 284 m/yr * (100 yr)^2 in km:.0f})"
+assert separation(Bennu, Shadow) > 5000 km, "a century of Yarkovsky drift moves Bennu by thousands of km"
+
+# --- 2. an active comet ---------------------------------------------------
+# A Jupiter-family comet on a 3.3-year orbit, with outgassing of a size
+# typical for one (JPL lists A1 and A2 like these). The push comes almost all
+# near perihelion, where the ice boils; by 4 AU it has all but stopped.
+# Comet Encke, on this orbit, returned a few hours early each time in the
+# nineteenth century - which is how these forces were discovered.
+system "Jupiter-family comet" {
+  body Sun    { mass 1 Msun; luminosity 1 Lsun }
+  body Comet  { mass 0 kg; A1 1e-8 AU/day^2; A2 -5e-10 AU/day^2
+                orbit Sun { a 2.215 AU; e 0.848; i 11.8 deg } }
+  body Shadow { mass 0 kg
+                orbit Sun { a 2.215 AU; e 0.848; i 11.8 deg; anomaly -1e-6 deg } }
+}
+let p0 = 2.215 ^ 1.5 * 1 yr
+let a1 = semimajor(Comet)
+simulate 10 * p0 using ias15 sample 0.05 yr
+print "after ten orbits the comet's period changed by {(semimajor(Comet) / a1) ^ 1.5 * p0 - p0 in hour:.1f}"
+print "and it is {separation(Comet, Shadow) in km:.0f} from the gravity-only prediction"
+plot separation of Comet, Shadow title "Comet against its gravity-only shadow" into "out/comet_shadow.svg"

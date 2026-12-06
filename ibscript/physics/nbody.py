@@ -342,6 +342,55 @@ def _gas_disc(spec, bodies, masses):
                    spec["migration"], spec["damping"], drag, bodies[s].name)
 
 
+def _nongrav(bodies, masses):
+    """Comet outgassing and Yarkovsky drift, about the luminous body (or the
+    heaviest, if none shines)."""
+    from .nongrav import NonGrav, a2_from_drift
+    lum = [(getattr(b, "luminosity", None) or 0.0) for b in bodies]
+    if max(lum) > 0:
+        s = max(range(len(bodies)), key=lambda i: lum[i])
+    else:
+        s = max(range(len(bodies)), key=lambda i: masses[i])
+    entries = {}
+    for i, b in enumerate(bodies):
+        ng, yk = getattr(b, "nongrav", None), getattr(b, "yarkovsky", None)
+        if not (ng or yk):
+            continue
+        if i == s:
+            raise PhysicsError("%s carries a non-gravitational force, but it is the "
+                               "body that drives it" % b.name)
+        if ng and yk:
+            raise PhysicsError("%s has both comet parameters (A1-A3) and a "
+                               "`yarkovsky` drift" % b.name,
+                               hint="for an active comet give A2 alone; `yarkovsky` "
+                                    "is the r^-2 law of asteroids")
+        if ng:
+            entries[i] = (ng[0], ng[1], ng[2], "comet")
+            continue
+        kind, value = yk
+        if kind == "A2":
+            entries[i] = (0.0, value, 0.0, "r2")
+            continue
+        rel = [b.position[k] - bodies[s].position[k] for k in range(3)]
+        vrel = [b.velocity[k] - bodies[s].velocity[k] for k in range(3)]
+        mu = G * (masses[s] + masses[i])
+        r = math.sqrt(sum(c * c for c in rel))
+        v2 = sum(c * c for c in vrel)
+        inv_a = 2.0 / r - v2 / mu if r > 0 else 0.0
+        if not inv_a > 0:
+            raise PhysicsError("%s's `yarkovsky` drift is a rate of change of the "
+                               "semi-major axis, but it is not on a bound orbit "
+                               "around %s" % (b.name, bodies[s].name),
+                               hint="give the drift as an A2 acceleration instead")
+        a = 1.0 / inv_a
+        hx = rel[1] * vrel[2] - rel[2] * vrel[1]
+        hy = rel[2] * vrel[0] - rel[0] * vrel[2]
+        hz = rel[0] * vrel[1] - rel[1] * vrel[0]
+        e2 = max(0.0, 1.0 - (hx * hx + hy * hy + hz * hz) / (mu * a))
+        entries[i] = (0.0, a2_from_drift(value, mu, a, math.sqrt(e2)), 0.0, "r2")
+    return NonGrav(s, entries, bodies[s].name)
+
+
 def build_force(system, softening=0.0, relativity=False, potentials=(),
                 use_tree=False, theta=0.5, thrusters=(), t0=0.0):
     """The force model for `system`. `thrusters` are dicts with body, force
@@ -414,6 +463,8 @@ def build_force(system, softening=0.0, relativity=False, potentials=(),
     disc = getattr(system, "gas_disc", None)
     if disc:
         extras.append(_gas_disc(disc, bodies, masses))
+    if any(getattr(b, "nongrav", None) or getattr(b, "yarkovsky", None) for b in bodies):
+        extras.append(_nongrav(bodies, masses))
     for i, b in enumerate(bodies):
         zonal = getattr(b, "zonal", None) or {}
         c22, s22 = getattr(b, "c22", 0.0), getattr(b, "s22", 0.0)

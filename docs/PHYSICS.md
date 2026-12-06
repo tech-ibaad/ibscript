@@ -320,6 +320,30 @@ migration is slowed by exactly the Kanagawa factor; a 0.5 m rock at 30 AU
 two super-Earths migrating onto the inner edge lock into 3:2 resonance and stay
 there (example 24).
 
+## Comets and asteroids
+
+Non-gravitational forces follow the model of JPL's orbit determination, in
+the body's radial, transverse and normal directions about the Sun (n̂ along the
+orbital angular momentum, t̂ = n̂ × r̂):
+
+    a = g(r) (A1 r̂ + A2 t̂ + A3 n̂)
+
+For comets, g is Marsden, Sekanina & Yeomans's (1973) water-ice law,
+g(r) = α (r/r₀)^-2.15 (1 + (r/r₀)^5.093)^-4.6142 with r₀ = 2.808 AU and α
+normalising g(1 AU) to 1. For asteroids' Yarkovsky effect (Farnocchia et al.
+2013) only A2 acts, with g = (1 AU/r)². Averaged over an orbit, that drifts
+the semi-major axis at
+
+    da/dt = 2 A2 (1 AU)² / (√(μa) (1 − e²))
+
+which is how a drift given as da/dt becomes an A2. The asymmetric-outgassing
+time offset (JPL's DT) is not modelled.
+
+Checks (tests): Bennu with JPL's A2 = −4.6 × 10⁻¹⁴ AU/day² drifts at −287 m/yr
+(JPL: −284.6, from the unrounded A2); a drift given as −284 m/yr comes out at
+−284.0; a comet's change in semi-major axis over three orbits matches the
+orbit-averaged Gauss equations, computed independently by quadrature, to 1%.
+
 ## Time and the Earth
 
 Dates are held as TDB Julian dates. UTC → TAI uses the IERS leap-second table

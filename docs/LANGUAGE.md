@@ -152,6 +152,8 @@ Properties may appear in any order, separated by `;`, `,` or newlines.
 | `fixed` | hold the body still (an anchored central mass) |
 | `j2 1.08263e-3` | oblateness coefficient (alias `oblateness`); needs `radius`, and drags other orbits' nodes around the pole |
 | `beta 0.05` | ratio of radiation force to gravity, which brings Poynting–Robertson drag with it (alias `radiation`) |
+| `A1`, `A2`, `A3` | a comet's non-gravitational parameters (radial, transverse, normal), as JPL publishes them, e.g. `A2 1.5e-10 AU/day^2`. See [Comets and asteroids](#comets-and-asteroids) |
+| `yarkovsky -284 m/yr` | an asteroid's Yarkovsky drift in semi-major axis; or its `A2` as an acceleration (`yarkovsky -4.6e-14 AU/day^2`) |
 | `k2 0.299` | tidal Love number; with a `q` or a `tidal_lag` it raises equilibrium tides (alias `love`) |
 | `q 12` | tidal quality factor (alias `quality`). Or give `tidal_lag 600 s` for a constant time lag |
 | `inertia 0.3307` | moment-of-inertia factor, I = α m R², which sets how fast the spin responds (alias `moment`) |
@@ -774,6 +776,33 @@ simulate 10 day step 10 s on sunlit(Sat) < 0.5 { print "eclipse at {time() in ho
 Drag and an engine both change the energy on purpose, so a run with either
 does not warn about energy drift. `examples/22_spacecraft.ibs` puts all three
 together.
+
+### Comets and asteroids
+
+Sunlight and outgassing push small bodies off the orbits gravity alone would
+give them, slowly but measurably: orbit determination needs them to predict a
+comet's return or an asteroid's close approach decades ahead. Both take the
+parameters that the JPL Small-Body Database publishes:
+
+```ibscript
+system {
+  body Sun   { mass 1 Msun; luminosity 1 Lsun }
+  # an active comet: the jet of subliming ice, radial (A1), along-track (A2)
+  # and out of the plane (A3), in units of acceleration at 1 AU
+  body Encke { mass 1e13 kg; A1 -1.4e-10 AU/day^2; A2 -1.5e-12 AU/day^2
+               orbit Sun { a 2.215 AU; e 0.848; i 11.8 deg } }
+  # an asteroid's Yarkovsky drift: the measured da/dt, or its A2
+  body Bennu { mass 7.3e10 kg; yarkovsky -284 m/yr
+               orbit Sun { a 1.1264 AU; e 0.2037; i 6.03 deg } }
+}
+```
+
+Comet forces fall off with distance as water ice stops subliming (Marsden's
+law, a hundredth of the 1 AU value by 5 AU); the Yarkovsky force as the
+sunlight, 1/r². A drift given as da/dt is turned into the A2 that produces it
+on the orbit the body starts each run on. The force is about the luminous
+body, or the heaviest if none shines. Values above are illustrative; take a
+body's real ones from its JPL record.
 
 ### Gas discs
 

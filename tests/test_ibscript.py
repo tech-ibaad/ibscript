@@ -4057,6 +4057,103 @@ simulate 0.0005 yr using ias15 collisions %s sample 0.00001 yr
         self.assertEqual(len(tr.names), 2)
 
 
+class TestNonGravitational(unittest.TestCase):
+    """Comet outgassing (A1, A2, A3) and the Yarkovsky drift."""
+
+    def test_marsden_law_is_one_at_1_au(self):
+        from ibscript.physics.nongrav import g_comet
+        self.assertAlmostEqual(g_comet(1.0), 1.0, places=4)
+        self.assertLess(g_comet(5.0), 0.01)       # water ice stops subliming
+
+    def test_yarkovsky_drift_of_bennu(self):
+        # JPL: A2 = -4.6e-14 AU/day^2, da/dt = -284.6 m/yr (Farnocchia 2021)
+        interp = run('''system "Bennu" {
+  body Sun   { mass 1 Msun; luminosity 1 Lsun }
+  body Bennu { mass 7.3e10 kg; yarkovsky -4.6e-14 AU/day^2
+               orbit Sun { a 1.1264 AU; e 0.2037; i 6.03 deg } }
+  body Twin  { mass 7.3e10 kg; yarkovsky -284 m/yr
+               orbit Sun { a 1.1264 AU; e 0.2037; i 6.03 deg; anomaly 90 deg } }
+}
+let a0 = semimajor(Bennu)
+let b0 = semimajor(Twin)
+simulate 11.955 yr using ias15 sample 1.1955 yr
+''')
+        m_per_yr = units.AU_M
+        bennu = (run_value(interp, "semimajor(Bennu) - a0") / 11.955) * m_per_yr
+        twin = (run_value(interp, "semimajor(Twin) - b0") / 11.955) * m_per_yr
+        self.assertAlmostEqual(bennu, -287.3, delta=1.5)
+        self.assertAlmostEqual(twin, -284.0, delta=1.0)
+
+    def test_comet_matches_orbit_averaged_gauss_equations(self):
+        from ibscript.physics.nongrav import g_comet
+        a, e, A1, A2 = 3.0, 0.7, 3e-8, 1e-9          # AU, AU/day^2 at 1 AU
+        day2 = 365.25 ** 2
+        mu = units.G
+        n = math.sqrt(mu / a ** 3)
+        h = math.sqrt(mu * a * (1 - e * e))
+        p = a * (1 - e * e)
+        # da/dt averaged over mean anomaly, by quadrature
+        N, total = 20000, 0.0
+        for k in range(N):
+            M = 2 * math.pi * (k + 0.5) / N
+            E = M
+            for _ in range(50):
+                E -= (E - e * math.sin(E) - M) / (1 - e * math.cos(E))
+            r = a * (1 - e * math.cos(E))
+            f = 2 * math.atan2(math.sqrt(1 + e) * math.sin(E / 2),
+                               math.sqrt(1 - e) * math.cos(E / 2))
+            g = g_comet(r)
+            total += 2 * a * a / h * (e * math.sin(f) * A1 * day2 * g
+                                      + p / r * A2 * day2 * g)
+        expected = total / N * (2 * math.pi / n) * 3      # three orbits
+        interp = run('''system "C" {
+  body Sun   { mass 1 Msun }
+  body Comet { mass 1e12 kg; A1 3e-8 AU/day^2; A2 1e-9 AU/day^2
+               orbit Sun { a 3 AU; e 0.7 } }
+  body Plain { mass 1e12 kg; orbit Sun { a 3 AU; e 0.7; anomaly 180 deg } }
+}
+let a0 = semimajor(Comet)
+simulate 3 * 3 ^ 1.5 * 1 yr using ias15 tolerance 1e-11 sample 0.1 yr
+''')
+        got = run_value(interp, "semimajor(Comet) - a0")
+        self.assertAlmostEqual(got / expected, 1.0, delta=0.01)
+        self.assertIn("comet outgassing", interp.run.force.describe())
+
+    def test_state_functions_read_a_newer_system(self):
+        # after a run, declaring another system makes the state functions
+        # read it as declared, not the end of the earlier run
+        interp = run('system "A" { body Sun { mass 1 Msun } '
+                     'body P { mass 0 kg; orbit Sun { a 1 AU } } }\n'
+                     "simulate 1 yr step 1 day\n"
+                     'system "B" { body Sun { mass 1 Msun } '
+                     'body Q { mass 0 kg; orbit Sun { a 2 AU } } }\n'
+                     "let aq = semimajor(Q)\n")
+        self.assertAlmostEqual(run_value(interp, "aq"), 2.0, places=9)
+        interp = run('system "A" { body Sun { mass 1 Msun } '
+                     'body P { mass 0 kg; orbit Sun { a 1 AU } } }\n'
+                     'system "B" { body Sun { mass 1 Msun } '
+                     'body Q { mass 0 kg; orbit Sun { a 2 AU } } }\n'
+                     "simulate system A 1 yr step 1 day\n"
+                     "let ap = semimajor(P)\n")
+        self.assertAlmostEqual(run_value(interp, "ap"), 1.0, places=6)
+
+    def test_errors(self):
+        with self.assertRaises(IBScriptError) as cm:
+            run('system "S" { body Sun { mass 1 Msun } body X { mass 1 kg; '
+                'yarkovsky 3 AU; orbit Sun { a 1 AU } } }\n')
+        self.assertIn("yarkovsky takes", str(cm.exception))
+        with self.assertRaises(IBScriptError) as cm:
+            run('system "S" { body Sun { mass 1 Msun } body X { mass 1 kg; '
+                'yarkovsky -100 m/yr; at (1 AU, 0 AU, 0 AU); '
+                'velocity (0 AU/yr, 10 AU/yr, 0 AU/yr) } }\n'
+                "simulate 1 yr\n")
+        self.assertIn("not on a bound orbit", str(cm.exception))
+        with self.assertRaises(IBScriptError) as cm:
+            run('system "S" { body Sun { mass 1 Msun } body X { mass 1 kg; A2 1 km/s; '
+                'orbit Sun { a 1 AU } } }\n')
+        self.assertIn("acceleration", str(cm.exception).lower())
+
+
 def run_value(interp, expr):
     from ibscript.parser import Parser
     return interp.eval(Parser(expr).expression()).value

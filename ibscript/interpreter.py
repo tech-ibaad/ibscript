@@ -108,6 +108,7 @@ class SystemDef:
         self.epoch_label = None
         self.epoch_jd = 2451545.0      # TDB Julian date at t = 0: J2000 unless set
         self.epoch_explicit = False    # set by `epoch`, an ephemeris, or a TLE
+        self.gas_disc = None           # settings of a `gas_disc { }`, resolved
 
     def by_name(self, name):
         for b in self.bodies:
@@ -1736,9 +1737,11 @@ class Interpreter(WorldsMixin):
             if node.repeat:
                 self.echo("repeat: %d trials" % len(values), force=True)
             elif len(axes) == 1:
+                def shown(v):
+                    return v.display() if isinstance(v, Quantity) else repr(v)
                 self.echo("sweep %s: %d runs from %s to %s"
-                          % (node.name, len(values), values[0].display(),
-                             values[-1].display()), force=True)
+                          % (node.name, len(values), shown(values[0]),
+                             shown(values[-1])), force=True)
             else:
                 self.echo("sweep %s: a %s grid, %d runs"
                           % (" x ".join(names), " x ".join(str(len(a)) for a in axes),
@@ -2015,6 +2018,10 @@ class Interpreter(WorldsMixin):
                 sysdef.relativity = True
             elif opt.key == "potential":
                 sysdef.potentials.append(self.build_potential(opt))
+            elif opt.key == "gas_disc":
+                if sysdef.gas_disc is not None:
+                    self.fail("a system has one gas disc", opt)
+                sysdef.gas_disc = self.build_gas_disc(opt)
             elif opt.key == "epoch":
                 if sysdef.epoch_explicit:
                     self.fail("the system's date is given twice", opt)
@@ -2036,7 +2043,7 @@ class Interpreter(WorldsMixin):
                           hint="system settings are: units { }, frame, relativity, "
                                "potential NAME { }, tides via a body's k2, "
                                "ephemeris horizons at \"YYYY-MM-DD\", "
-                               "epoch \"YYYY-MM-DD hh:mm UTC\", "
+                               "epoch \"YYYY-MM-DD hh:mm UTC\", gas_disc { }, "
                                "from population NAME, from archive \"HOST\"")
         if sysdef.ephemeris and sysdef.epoch_explicit:
             self.fail("give the date once: `ephemeris horizons at DATE` sets the epoch "
@@ -2249,6 +2256,75 @@ class Interpreter(WorldsMixin):
     }
     POTENTIAL_ALIAS = {"disk": "disc", "miyamoto_nagai": "disc", "log": "logarithmic",
                        "point_mass": "point", "halo": "nfw", "field": "point"}
+
+    DISC_FIELDS = {
+        "surface_density": ("sigma0", (-2.0, 1.0, 0.0, 0.0, 0.0)),
+        "sigma": ("sigma0", (-2.0, 1.0, 0.0, 0.0, 0.0)),
+        "density": ("sigma0", (-2.0, 1.0, 0.0, 0.0, 0.0)),
+        "at": ("r0", LENGTH), "reference_radius": ("r0", LENGTH), "r0": ("r0", LENGTH),
+        "slope": ("p", DIMLESS), "power": ("p", DIMLESS),
+        "aspect_ratio": ("h0", DIMLESS), "h": ("h0", DIMLESS),
+        "flaring": ("f", DIMLESS), "flaring_index": ("f", DIMLESS),
+        "alpha": ("alpha", DIMLESS), "viscosity": ("alpha", DIMLESS),
+        "lifetime": ("tau", TIME), "dissipates": ("tau", TIME),
+        "dispersal": ("tau", TIME),
+        "inner_edge": ("r_in", LENGTH), "inner": ("r_in", LENGTH),
+        "outer_edge": ("r_out", LENGTH), "outer": ("r_out", LENGTH),
+        "migration": ("migration", DIMLESS), "damping": ("damping", DIMLESS),
+    }
+
+    def build_gas_disc(self, opt):
+        """The settings of a `gas_disc { }` block, in base units. Left out, the
+        disc is Hayashi's (1981) minimum-mass solar nebula."""
+        spec = {"sigma0": 1700.0 * lookup_unit("g/cm^2")[0], "r0": 1.0, "p": 1.5,
+                "h0": 0.05, "f": 0.25, "alpha": 1e-3, "tau": float("inf"),
+                "r_in": 0.0, "r_out": float("inf"), "migration": 1.0, "damping": 1.0,
+                "drag": True, "pole": (0.0, 0.0, 1.0), "star": None}
+        given = set()
+        for p in opt.extra["props"]:
+            key = p.key
+            if key == "around":
+                spec["star"] = p.extra["name"]
+                continue
+            if key == "pole":
+                v = self.qv(p.value, None, "the disc's pole", p)
+                if not any(v):
+                    self.fail("the disc's pole cannot be the zero vector", p)
+                spec["pole"] = tuple(v)
+                continue
+            if key in ("drag", "gas_drag"):
+                if "flag" not in p.extra:
+                    self.fail("`drag on` or `drag off`", p)
+                spec["drag"] = p.extra["flag"]
+                continue
+            field = self.DISC_FIELDS.get(key)
+            if field is None:
+                self.fail("a gas disc has no setting %r" % key, p,
+                          hint="gas_disc settings: surface_density, at, slope, "
+                               "aspect_ratio, flaring, alpha, lifetime, inner_edge, "
+                               "outer_edge, around, pole, migration, damping, drag")
+            name, dims = field
+            if "flag" in p.extra:
+                if name not in ("migration", "damping"):
+                    self.fail("%s takes a value, not on/off" % key, p)
+                spec[name] = 1.0 if p.extra["flag"] else 0.0
+            else:
+                spec[name] = self.q(p.value, dims, "the disc's %s" % key, p)
+            given.add(name)
+        if "sigma0" in given and "p" not in given:
+            spec["p"] = 1.0
+        for name, low, what in (("sigma0", 0.0, "surface density"),
+                                ("h0", 0.0, "aspect ratio"), ("tau", 0.0, "lifetime"),
+                                ("r0", 0.0, "reference radius")):
+            if not spec[name] > low:
+                self.fail("the disc's %s must be positive" % what, opt)
+        if spec["h0"] >= 1.0:
+            self.fail("an aspect ratio H/r of 1 or more is not a thin disc", opt)
+        if spec["alpha"] < 0 or spec["migration"] < 0 or spec["damping"] < 0:
+            self.fail("alpha, migration and damping cannot be negative", opt)
+        if spec["r_in"] >= spec["r_out"]:
+            self.fail("the disc's inner edge must lie inside its outer edge", opt)
+        return spec
 
     def build_potential(self, opt):
         name = self.POTENTIAL_ALIAS.get(opt.extra["name"], opt.extra["name"])
@@ -2963,8 +3039,9 @@ class Interpreter(WorldsMixin):
                          _fmt(c["mass"], 5), _fmt(c["speed"], 4)))
         drift = traj.energy_drift()
         from .physics.spacecraft import Drag, Thrust
+        from .physics.disc import GasDisc
         doers = [e for e in (traj.force.extras if traj.force else ())
-                 if isinstance(e, (Drag, Thrust))]
+                 if isinstance(e, (Drag, Thrust, GasDisc))]
         if doers:
             pass        # an engine or the air changes the energy on purpose
         elif drift > 1e-3:

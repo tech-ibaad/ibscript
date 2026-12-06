@@ -371,6 +371,10 @@ class Parser:
             return A.Prop(line=t.line, col=t.col, key="potential", value=None,
                           extra={"name": which.text.lower(), "props": props})
 
+        if key in ("gas_disc", "gas_disk", "disc", "disk", "nebula") and self.peek().is_op("{"):
+            return A.Prop(line=t.line, col=t.col, key="gas_disc", value=None,
+                          extra={"props": self.block(self.disc_prop)})
+
         if key in ("epoch", "date", "start_date"):
             tok = self.peek()
             if tok.kind == STRING:
@@ -404,6 +408,22 @@ class Parser:
             return A.Prop(line=t.line, col=t.col, key=key, value=None, extra={"name": v.text.lower()})
         if self.peek().kind in (NEWLINE, EOF) or self.peek().is_op(";", "}"):
             return A.Prop(line=t.line, col=t.col, key=key, value=None, extra={"flag": True})
+        return A.Prop(line=t.line, col=t.col, key=key, value=self.expression())
+
+    def disc_prop(self):
+        """One line of a `gas_disc { }` block."""
+        t = self.expect_ident("a disc setting")
+        key = t.text.lower()
+        if self.peek().is_op("=") or self.peek().is_op(":"):
+            self.next()
+        if key in ("around", "star", "host", "central"):
+            name = self.expect_ident("the name of the star the disc surrounds")
+            return A.Prop(line=t.line, col=t.col, key="around", value=None,
+                          extra={"name": name.text})
+        if self.word() in ("on", "off", "yes", "no", "none"):
+            flag = self.next().text.lower() in ("on", "yes")
+            return A.Prop(line=t.line, col=t.col, key=key, value=None,
+                          extra={"flag": flag})
         return A.Prop(line=t.line, col=t.col, key=key, value=self.expression())
 
     def orbit_free_prop(self):

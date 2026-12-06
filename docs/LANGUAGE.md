@@ -129,6 +129,7 @@ The name is optional. Declaring a new `system` makes it the current one.
 | `potential NAME { ... }` | add a smooth external field; see below. Declaring one moves the default frame to `origin` |
 | `ephemeris horizons at "2026-01-01"` | fetch real state vectors from JPL Horizons for that instant and use them as the initial conditions (`now` for today). Cached in `~/.cache/ibscript`; falls back to the mean elements, with a warning, if JPL is unreachable and nothing is cached |
 | `epoch "2026-12-06 14:30 UTC"` | the date at t = 0 (or `epoch now`). Catalogue planets and the Moon are put where they were then, and the Earth is turned to that day's sidereal time; see [Dates and satellites](#dates-and-satellites). Without one, the epoch is J2000 |
+| `gas_disc { ... }` | a protoplanetary gas disc: migration, damping and gas drag; see [Gas discs](#gas-discs) |
 | `from population NAME` | fill the system with the stars of a `population` (see below) |
 | `from archive "TRAPPIST-1"` | build the host star and every confirmed planet from the NASA Exoplanet Archive; cached, and it tells you which values it had to fill in |
 
@@ -733,6 +734,55 @@ simulate 10 day step 10 s on sunlit(Sat) < 0.5 { print "eclipse at {time() in ho
 Drag and an engine both change the energy on purpose, so a run with either
 does not warn about energy drift. `examples/22_spacecraft.ibs` puts all three
 together.
+
+### Gas discs
+
+A young system still has the gas it formed from. `gas_disc { }` in a system
+adds a smooth disc around its star (the most massive body, or `around NAME`):
+
+```ibscript
+system {
+  gas_disc { surface_density 1700 g/cm^2 at 1 AU; slope 1.5
+             aspect_ratio 0.05; flaring 0.25; alpha 1e-3
+             inner_edge 0.1 AU; lifetime 3 Myr }
+  body Star { mass 1 Msun }
+  body b    { mass 10 Mearth; orbit Star { a 0.3 AU } }
+}
+```
+
+| setting | default | meaning |
+|---|---|---|
+| `surface_density S at R` | 1700 g/cm² at 1 AU | gas surface density Σ at radius R |
+| `slope p` | 1.5 (1 if a density is given) | Σ ∝ r^−p |
+| `aspect_ratio h` | 0.05 | scale height over radius, H/r, at R |
+| `flaring f` | 0.25 | h ∝ r^f |
+| `alpha` | 1e-3 | viscosity; sets how deep a giant planet's gap is (0: no gaps) |
+| `inner_edge`, `outer_edge` | none | the gas ends here, over a width H; migration stalls at the inner edge |
+| `lifetime T` | forever | Σ falls as e^(−t/T) |
+| `around NAME`, `pole (x, y, z)` | heaviest body, +z | the star, and the disc's axis |
+| `migration`, `damping` | on | `off`, or a factor that scales the rate |
+| `drag` | on | `off` to leave solid bodies alone |
+
+Left empty, `gas_disc { }` is Hayashi's minimum-mass solar nebula.
+
+**Planets** migrate inward and have their eccentricities and inclinations
+damped, at the rates fitted to hydrodynamical simulations by Cresswell &
+Nelson (2008). Two planets migrating at different speeds end up in a mean-motion
+resonance, as in `examples/24_gas_disc.ibs`. A planet massive enough to open a
+gap migrates more slowly (Kanagawa et al. 2018).
+
+**Solid bodies** with a `radius` (and a mass, which sets their density) feel a
+headwind from gas that orbits slightly slower than Kepler, and spiral inward;
+the drift is fastest where the stopping time equals the orbital period
+(Stokes number 1). Their osculating `semimajor` is then smaller than their
+actual distance, because the gas holds them on a sub-Keplerian orbit, so measure
+drift with `distance()`.
+
+Migration takes 10⁴–10⁵ years for an Earth-mass planet in the minimum-mass
+nebula, which is a long run. A denser disc makes everything faster in
+proportion; what happens depends on how the timescales compare, not on their
+size. Neither force acts back on the star, and energy is not conserved, so the
+drift warning stays quiet.
 
 ### Dates and satellites
 
@@ -1453,7 +1503,7 @@ takes one from the script's seed, if there is one.
 
 | dimension | units |
 |---|---|
-| length | `m cm km AU Rsun Rearth Rjup pc kpc Mpc ly` |
+| length | `nm um mm cm m km AU Rsun Rearth Rjup pc kpc Mpc ly` (`um` = `micron`) |
 | mass | `kg g tonne Msun Mearth Mjup Mmoon` |
 | time | `s min h day yr kyr Myr Gyr` |
 | angle | `rad deg arcmin arcsec mas turn` |

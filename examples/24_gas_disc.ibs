@@ -1,0 +1,53 @@
+# Planets in the gas they formed in.
+#
+# While the protoplanetary disc lasts, its tides drag planets inward (Type I
+# migration), damp their eccentricities and inclinations, and slow a giant
+# that opens a gap. Pebbles and planetesimals feel the gas as a headwind and
+# drift toward the star. A `gas_disc { }` with nothing in it is Hayashi's
+# minimum-mass solar nebula: 1700 g/cm^2 at 1 AU, falling as r^-1.5.
+#
+# Migration is slow - tens of thousands of years for an Earth-mass planet in
+# the minimum-mass nebula - so this example uses a disc a few times denser
+# and runs a few hundred years, which is how such runs are usually sped up:
+# the outcome depends on how the timescales compare, not on their size.
+
+# --- 1. two super-Earths migrate into a resonant chain ---------------------
+# The disc ends at 0.1 AU (the star's magnetosphere clears the gas inside),
+# so the inner planet stops there; the outer one catches up and locks into
+# the 3:2 resonance, as the Kepler multi-planet systems so often are.
+system "Chain" {
+  gas_disc { surface_density 15000 g/cm^2 at 1 AU; slope 1.5
+             aspect_ratio 0.04; flaring 0.25; inner_edge 0.1 AU }
+  body Star { mass 1 Msun }
+  body b    { mass 10 Mearth; orbit Star { a 0.12 AU } }
+  body c    { mass 10 Mearth; orbit Star { a 0.25 AU; anomaly 120 deg } }
+}
+report forces
+simulate 600 yr step 0.3 day using hybrid sample 5 yr
+let ratio = (semimajor(c) / semimajor(b)) ^ 1.5
+print "after {time() in yr:.0f}: b at {semimajor(b) in AU:.4f}, c at {semimajor(c) in AU:.4f}, period ratio {ratio:.4f}"
+assert abs(ratio - 1.5) < 0.01, "convergent migration should end in the 3:2 resonance"
+plot semimajor of b, c title "Migration into the 3:2 resonance" into "out/chain.svg"
+
+# --- 2. the headwind on solids --------------------------------------------
+# Gas orbits a little slower than Kepler, held up by its own pressure, so a
+# solid body feels a headwind and spirals in. Dust rides with the gas and big
+# rocks plough on; in between, where the drag's stopping time matches the
+# orbit (Stokes number 1), bodies drift fastest. At 30 AU in the minimum-mass
+# nebula that is at a few centimetres; near 1 AU it is the famous "metre-size
+# barrier".
+system "Drift" {
+  gas_disc { }
+  body Sun    { mass 1 Msun }
+  body Grain  { mass 4.19e-6 kg; radius 1 mm;  orbit Sun { a 30 AU } }
+  body Pebble { mass 1.44 kg;    radius 7 cm;  orbit Sun { a 30 AU; anomaly 90 deg } }
+  body Rock   { mass 4190 kg;    radius 1 m;   orbit Sun { a 30 AU; anomaly 180 deg } }
+  body Hill   { mass 4.19e9 kg;  radius 100 m; orbit Sun { a 30 AU; anomaly 270 deg } }
+}
+simulate 1000 yr using ias15 sample 10 yr
+# (distance, not semimajor: a body carried by the gas orbits slower than
+# Kepler, so its osculating semi-major axis is smaller than where it is)
+for who in ["Grain", "Pebble", "Rock", "Hill"] {
+  print "{who}: from 30 AU to {distance(who) in AU:.2f} in a thousand years"
+}
+assert distance(Pebble) < distance(Grain) and distance(Pebble) < distance(Rock), "bodies near Stokes number 1 drift fastest"

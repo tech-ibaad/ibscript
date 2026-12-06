@@ -3839,6 +3839,106 @@ class TestTimeAndSatellites(unittest.TestCase):
             self.assertAlmostEqual(lon, math.atan2(0.8, 0.6), places=12)
 
 
+class TestGasDisc(unittest.TestCase):
+    DISC = ('system {\n  gas_disc { surface_density 1700 g/cm^2 at 1 AU; slope 1; '
+            'aspect_ratio 0.05; flaring 0; alpha 0%s }\n'
+            '  body Sun { mass 1 Msun }\n  body P { mass 10 Mearth%s; orbit Sun { a %s%s } }\n}\n')
+
+    def _t_wave(self, a=1.0, m=10 * 3.00348959632e-6, sigma_g_cm2=1700.0, h=0.05):
+        sig = sigma_g_cm2 * run_value(run(""), "1 g/cm^2")
+        return (1 / m) * (1 / (sig * a * a)) * h ** 4 / math.sqrt(units.G / a ** 3)
+
+    def test_type_one_migration_rate(self):
+        i = run(self.DISC % ("", "", "1 AU", "") + "simulate 50 yr using ias15 sample 50 yr")
+        rate = (i.system.by_name("P") and run_value(i, "semimajor(P)") - 1.0) / 50.0
+        # Tanaka, Takeuchi & Ward (2002): da/dt = -2a / t_m
+        t_m = 2 * self._t_wave() / (2.7 + 1.1) / 0.05 ** 2
+        self.assertAlmostEqual(rate / (-2.0 / t_m), 1.0, delta=0.01)
+
+    def test_eccentricity_and_inclination_damping(self):
+        i = run(self.DISC % ("; migration off", "", "1 AU", "; e 0.02; i 2 deg")
+                + "simulate 20 yr using ias15 sample 20 yr")
+        tw = self._t_wave()
+        eh, ih = 0.4, math.radians(2) / 0.05
+        t_e = tw / 0.780 * (1 - 0.14 * eh ** 2 + 0.06 * eh ** 3 + 0.18 * eh * ih ** 2)
+        e = run_value(i, "eccentricity(P)")
+        self.assertAlmostEqual(e / (0.02 * math.exp(-20 / t_e)), 1.0, delta=0.02)
+        t_i = tw / 0.544 * (1 - 0.30 * ih ** 2 + 0.24 * ih ** 3 + 0.14 * eh ** 2 * ih)
+        inc = run_value(i, "inclination(P)")
+        # e and i shrink together, so the timescales drift a little; the
+        # values at the start predict the end to a couple of per cent
+        self.assertAlmostEqual(inc / (math.radians(2) * math.exp(-20 / t_i)), 1.0, delta=0.03)
+        self.assertAlmostEqual(run_value(i, "semimajor(P)"), 1.0, delta=5e-4)
+
+    def test_a_gap_slows_a_giant(self):
+        src = self.DISC.replace("mass 10 Mearth", "mass 1 Mjup")
+        rates = []
+        for alpha in ("0", "1e-3"):
+            i = run(src.replace("alpha 0", "alpha " + alpha) % ("", "", "1 AU", "")
+                    + "simulate 5 yr using ias15 sample 5 yr")
+            rates.append(run_value(i, "semimajor(P)") - 1.0)
+        q = units.lookup_unit("Mjup")[0]
+        kk = q * q * 0.05 ** -5 / 1e-3
+        self.assertAlmostEqual(rates[1] / rates[0], 1 / (1 + 0.04 * kk), delta=0.02)
+
+    def test_pebbles_drift_as_nakagawa_says(self):
+        # Epstein drag at 30 AU, where the mean free path is ~20 m: a 0.5 m
+        # rock has St ~ 1.4 and drifts at -2 eta v_K St / (1 + St^2)
+        src = ('system {\n  gas_disc { surface_density 1700 g/cm^2 at 1 AU; slope 1; '
+               'aspect_ratio 0.05; flaring 0 }\n  body Sun { mass 1 Msun }\n'
+               '  body Rock { mass 523.5988 kg; radius 0.5 m; orbit Sun { a 30 AU } }\n}\n'
+               'simulate 700 yr using ias15 sample 700 yr\n')
+        i = run(src)
+        k = i.run.body_index("Rock")
+        p, v = i.run.pos[-1][k], i.run.vel[-1][k]
+        r = math.sqrt(sum(c * c for c in p))
+        vr = sum(p[c] * v[c] for c in range(3)) / r
+        sig = 1700 * run_value(i, "1 g/cm^2") / r
+        om = math.sqrt(units.G / r ** 3)
+        rho_g = sig / (math.sqrt(2 * math.pi) * 0.05 * r)
+        vth = math.sqrt(8 / math.pi) * 0.05 * r * om
+        rho_s = 1000 * run_value(i, "1 kg/m^3")
+        st = rho_s * 0.5 / units.AU_M / (rho_g * vth) * om
+        self.assertTrue(0.5 < st < 3, st)
+        eta = 0.5 * 0.05 ** 2 * 3
+        self.assertAlmostEqual(vr / (-2 * eta * om * r * st / (1 + st * st)), 1.0, delta=0.01)
+
+    def test_the_inner_edge_and_dispersal_stop_migration(self):
+        i = run(self.DISC.replace("1700 g", "300000 g") % ("; inner_edge 0.9 AU", "",
+                                                           "1 AU", "")
+                + "simulate 30 yr using ias15 sample 1 yr")
+        a = run_value(i, "semimajor(P)")
+        self.assertTrue(0.85 < a < 0.95, a)                 # parked at the edge
+        i = run(self.DISC % ("; lifetime 2 yr", "", "1 AU", "")
+                + "simulate 40 yr using ias15 sample 40 yr")
+        moved = 1.0 - run_value(i, "semimajor(P)")
+        # the gas lasts ~2 yr: it moves the planet as far as 2 yr of full gas
+        t_m = 2 * self._t_wave() / (2.7 + 1.1) / 0.05 ** 2
+        self.assertAlmostEqual(moved / (2.0 * 2.0 / t_m), 1.0, delta=0.03)
+
+    def test_small_length_units_and_loops_over_names(self):
+        self.assertAlmostEqual(run_value(run(""), "1000 mm / 1 m"), 1.0, places=12)
+        self.assertAlmostEqual(run_value(run(""), "1e6 um / 1 m"), 1.0, places=12)
+        self.assertAlmostEqual(run_value(run(""), "1 micron / 1000 nm"), 1.0, places=12)
+        i = run('system { body Sun { mass 1 Msun } body A { mass 1e-6 Msun; orbit Sun { a 1 AU } }\n'
+                ' body B { mass 1e-6 Msun; orbit Sun { a 2 AU } } }\n'
+                'let total = 0 AU\nfor who in ["A", "B"] { let total = total + distance(who) }')
+        self.assertTrue(any("sweep who" in line for line in i.lines))
+
+    def test_minimum_mass_nebula_by_default_and_errors(self):
+        i = run("system { gas_disc { }\n body Sun { preset sun } body Earth { preset earth } }")
+        spec = i.system.gas_disc
+        self.assertEqual(spec["p"], 1.5)
+        self.assertAlmostEqual(spec["sigma0"], 1700 * run_value(i, "1 g/cm^2"))
+        for bad in ("gas_disc { wobble 3 }", "gas_disc { slope 1 kg }",
+                    "gas_disc { aspect_ratio 1.5 }", "gas_disc { inner_edge 5 AU; outer_edge 1 AU }",
+                    "gas_disc { }\n gas_disc { }", "gas_disc { around Vega }",
+                    "gas_disc { lifetime -1 yr }"):
+            with self.assertRaises(IBScriptError, msg=bad):
+                run("system { %s\n body Sun { preset sun } body E { preset earth } }\n"
+                    "simulate 1 yr" % bad)
+
+
 def run_value(interp, expr):
     from ibscript.parser import Parser
     return interp.eval(Parser(expr).expression()).value

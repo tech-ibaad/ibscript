@@ -292,6 +292,26 @@ def _check_distinct(bodies):
         seen[key] = b.name
 
 
+def _gas_disc(spec, bodies, masses):
+    from .disc import GasDisc
+    names = [b.name.lower() for b in bodies]
+    if spec.get("star"):
+        if spec["star"].lower() not in names:
+            raise PhysicsError("the gas disc is around %r, which is not in the system"
+                               % spec["star"])
+        s = names.index(spec["star"].lower())
+    else:
+        s = max(range(len(bodies)), key=lambda i: masses[i])
+    drag = {}
+    if spec.get("drag", True):
+        for i, b in enumerate(bodies):
+            if i != s and b.radius and masses[i] > 0:
+                drag[i] = (b.radius, masses[i] / (4.0 / 3.0 * math.pi * b.radius ** 3))
+    return GasDisc(s, spec["sigma0"], spec["r0"], spec["p"], spec["h0"], spec["f"],
+                   spec["alpha"], spec["tau"], spec["r_in"], spec["r_out"], spec["pole"],
+                   spec["migration"], spec["damping"], drag, bodies[s].name)
+
+
 def build_force(system, softening=0.0, relativity=False, potentials=(),
                 use_tree=False, theta=0.5, thrusters=(), t0=0.0):
     """The force model for `system`. `thrusters` are dicts with body, force
@@ -361,6 +381,9 @@ def build_force(system, softening=0.0, relativity=False, potentials=(),
         airs.append((i, model, b.radius, tuple(rate * c / norm for c in pole)))
     if craft and airs:
         extras.append(Drag(craft, airs))
+    disc = getattr(system, "gas_disc", None)
+    if disc:
+        extras.append(_gas_disc(disc, bodies, masses))
     for i, b in enumerate(bodies):
         zonal = getattr(b, "zonal", None) or {}
         c22, s22 = getattr(b, "c22", 0.0), getattr(b, "s22", 0.0)

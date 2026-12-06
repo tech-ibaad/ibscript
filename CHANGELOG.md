@@ -15,11 +15,19 @@ running under every later 1.x.
   `ias15`.
 
 ### Fixed
+- A `for` loop over a list of text values crashed while announcing itself.
 - `hybrid` (and `bs`) at a tolerance near 1e-13 no longer stalls in a deep
   encounter: differences at rounding level no longer count as error, and a
   step at the rounding floor is accepted.
 
 ### Added
+- Gas discs: `gas_disc { }` in a system gives Type I migration with
+  eccentricity and inclination damping (Cresswell & Nelson 2008), slower
+  migration for gap-opening planets (Kanagawa et al. 2018), an inner edge,
+  dispersal, and Epstein/Stokes gas drag on solids. Empty, it is the
+  minimum-mass solar nebula. `examples/24_gas_disc.ibs`: migration into a
+  3:2 resonance, and the drift of pebbles.
+- Length units `mm`, `um` (`micron`) and `nm`.
 - Dates: `epoch "2026-12-06 14:30 UTC"` in a system (UTC, TT, TAI, TDB or GPS;
   leap seconds counted). Catalogue planets, the Moon and the Earth's rotation
   are set to that date. `date()` and `jd()` read the clock.

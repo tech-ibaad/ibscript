@@ -163,6 +163,7 @@ and no `until`, `on` or `collisions`, IAS15 runs in the compiled core.
 | Newtonian point masses | always on | direct summation, or `tree` |
 | Softening | `softening 100 AU` | Plummer softening |
 | Oblateness | `j2 1.08e-3` on a body | zonal J2 with an arbitrary spin pole, reaction included |
+| Gas disc | `gas_disc { }` in the system | Type I migration and damping (Cresswell & Nelson 2008), gap depth (Kanagawa et al. 2018), Epstein/Stokes drag |
 | Planets on a date | `epoch "2026-12-06"` | JPL mean elements with rates; Meeus' lunar terms for the Moon |
 | Satellites | `tle "..." "..."` on a body | SGP4/SDP4 at the epoch, then integrated |
 | Higher harmonics | `j3`…`j6`, `c22`, `s22`, or `gravity earth` | zonal terms by Legendre recurrence; C22/S22 in the body-fixed frame turning with the body |
@@ -290,6 +291,34 @@ only if the craft is massive enough to pull on something.
 | Density at 400 km | 3.73 × 10⁻¹² kg/m³ | 3.725 × 10⁻¹² (Vallado) |
 | Time in shadow, 400 km circular orbit, Sun in plane | 0.3900 | asin(R/r)/π = 0.3900 |
 | Radiation pressure at 1 AU, 1 m²/kg, C_R = 1 | 4.54 × 10⁻⁶ m/s² | L/(4π AU² c) |
+
+## Gas discs
+
+The disc is a fixed background: Σ(r, t) = Σ₀ (r/r₀)^−p e^(−t/τ) between its edges
+(tanh tapers of width H), h = H/r = h₀ (r/r₀)^f. It is not evolved and has no
+self-gravity.
+
+**Planets** feel the accelerations of Cresswell & Nelson (2008):
+a = −v/t_m − 2(v·r)r/(r² t_e) − 2(v·n)n/t_i, with t_wave = (M/m)(M/Σa²) h⁴/Ω
+(Tanaka & Ward 2004) and their fitted dependence on e/h and i/h. The vertical
+term is twice theirs: −v_z/t_i damps the vertical velocity at 1/t_i, so the
+inclination only at 1/(2t_i), while Tanaka & Ward's t_i is the inclination's
+own timescale (REBOUNDx makes the same choice). A planet that opens a gap sees
+Σ/(1 + 0.04K), K = q²h⁻⁵/α (Kanagawa et al. 2018). This is the locally
+isothermal torque: there are no corotation or thermal torques, so migration is
+always inward and there are no planet traps other than the inner edge.
+
+**Solids** feel drag against gas at v_K(1 − η), η = ½h²(p + 2 − f), in the
+Epstein regime below 9/4 of the mean free path and with Weidenschilling's (1977)
+drag coefficient above it. The gas does not feel the solids back (no streaming
+instability, no dust-to-gas feedback).
+
+Checked: a 10 M⊕ planet migrates at Tanaka, Takeuchi & Ward's (2002) rate to
+1%; eccentricity and inclination decay at t_e and t_i to 2–3%; a Jupiter's
+migration is slowed by exactly the Kanagawa factor; a 0.5 m rock at 30 AU
+(St ≈ 1.4) drifts at Nakagawa et al.'s (1986) −2ηv_K St/(1 + St²) to 1%; and
+two super-Earths migrating onto the inner edge lock into 3:2 resonance and stay
+there (example 24).
 
 ## Time and the Earth
 

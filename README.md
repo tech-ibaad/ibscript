@@ -72,7 +72,7 @@ written as SVG by the built-in renderer, so figures work in a bare Python.
 | | |
 |---|---|
 | **Gravity** | direct N-body in full 3D or Barnes–Hut; nine integrators including Wisdom–Holman, a close-encounter hybrid, and two adaptive schemes; softening, collisions and merging |
-| **Forces** | J2 oblateness with an arbitrary spin pole, 1PN relativity, equilibrium tides with spin evolution, radiation pressure with Poynting–Robertson drag, and smooth external potentials up to a full Milky Way |
+| **Forces** | J2 oblateness with an arbitrary spin pole, 1PN relativity, gravitational-wave inspirals and Lense–Thirring frame dragging, equilibrium tides with spin evolution, radiation pressure with Poynting–Robertson drag, and smooth external potentials up to a full Milky Way |
 | **Long runs** | `checkpoint "run.ckpt" every 1 Myr resume` — atomic saves, and re-running the script continues instead of starting over |
 | **Sweeps** | `for a = ..., e = ...` runs a grid of initial conditions and `collect` writes one row each; `plot heatmap` draws the map; add `parallel 8` and it uses your cores |
 | **Stopping early** | `simulate 1 Myr ... until separation(A, B) < 0.05 AU` checks every step and ends the run there, so `stop_time()` gives a time-to-instability map |
@@ -135,6 +135,7 @@ ibs validate               # check this install against classic problems
 | `26_small_bodies.ibs` | forces that are not gravity: a century of Bennu's Yarkovsky drift, and an outgassing comet, each against a gravity-only shadow |
 | `27_dying_star.ibs` | planets around a star turning into a white dwarf: inner orbits widen as the star loses mass, outer ones turn eccentric |
 | `28_oort_cloud.ibs` | the Galaxy's tide and passing stars stir the Oort cloud over 30 Myr; Gliese 710's coming flyby |
+| `29_black_holes.ibs` | strong gravity: two black holes inspiral and merge on time, the Hulse–Taylor pulsar's 3.5 m/yr decay, and Lense–Thirring precession round a spinning hole |
 
 ## Three dimensions
 

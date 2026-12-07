@@ -158,46 +158,60 @@ def j2_potential(pos, masses, oblate):
 
 # --- first-order post-Newtonian ------------------------------------------
 def gr_accel(pos, vel, masses, sources, acc):
-    """1PN correction from each `source`, with the back-reaction applied.
+    """1PN correction between each `source` and every other body.
 
-        a = GM/(c^2 r^3) [ (4GM/r - v^2) r + 4 (r.v) v ]
+    Each pair is the two-body problem at first post-Newtonian order, in
+    harmonic gauge (Kidder 1995, PRD 52, 821, eq. 2.2b): with M the pair's
+    total mass, eta = m_s m_k / M^2, n = r/|r| and rdot = n.v,
 
-    which reproduces the standard apsidal advance 6 pi GM / (c^2 a (1-e^2))
-    per orbit.  This is the dominant-mass term, not the full EIH problem.
+        a = GM/(c^2 r^2) [ (2(2 + eta) GM/r - (1 + 3 eta) v^2 + 1.5 eta rdot^2) n
+                           + 2 (2 - eta) rdot v ]
+
+    shared between the two in inverse proportion to their masses. It gives
+    the apsidal advance 6 pi GM / (c^2 a (1-e^2)) per orbit for any mass
+    ratio (4.23 deg/yr for the Hulse-Taylor pulsar), and for a light body it
+    is the familiar GM/(c^2 r^3) [(4GM/r - v^2) r + 4 (r.v) v]. Pairs that
+    do not include a source get no correction: this is not the full EIH
+    problem.
     """
     n = len(masses)
     for s in sources:
-        gm = G * masses[s]
-        back = [0.0, 0.0, 0.0]
+        ms = masses[s]
         for k in range(n):
             if k == s:
+                continue
+            mk = masses[k]
+            m = ms + mk
+            if not m > 0.0:
                 continue
             rx = pos[k][0] - pos[s][0]
             ry = pos[k][1] - pos[s][1]
             rz = pos[k][2] - pos[s][2]
-            vx = vel[k][0] - vel[s][0]
-            vy = vel[k][1] - vel[s][1]
-            vz = vel[k][2] - vel[s][2]
             r2 = rx * rx + ry * ry + rz * rz
             if r2 == 0.0:
                 continue
+            vx = vel[k][0] - vel[s][0]
+            vy = vel[k][1] - vel[s][1]
+            vz = vel[k][2] - vel[s][2]
             r = math.sqrt(r2)
+            gm = G * m
+            eta = ms * mk / (m * m)
             v2 = vx * vx + vy * vy + vz * vz
-            rv = rx * vx + ry * vy + rz * vz
-            pref = gm / (C2 * r2 * r)
-            c1 = 4.0 * gm / r - v2
-            ax = pref * (c1 * rx + 4.0 * rv * vx)
-            ay = pref * (c1 * ry + 4.0 * rv * vy)
-            az = pref * (c1 * rz + 4.0 * rv * vz)
-            acc[k][0] += ax
-            acc[k][1] += ay
-            acc[k][2] += az
-            back[0] += masses[k] * ax
-            back[1] += masses[k] * ay
-            back[2] += masses[k] * az
-        acc[s][0] -= back[0] / masses[s]
-        acc[s][1] -= back[1] / masses[s]
-        acc[s][2] -= back[2] / masses[s]
+            rdot = (rx * vx + ry * vy + rz * vz) / r
+            pref = gm / (C2 * r2)
+            cn = (2.0 * (2.0 + eta) * gm / r - (1.0 + 3.0 * eta) * v2
+                  + 1.5 * eta * rdot * rdot) / r
+            cv = 2.0 * (2.0 - eta) * rdot
+            ax = pref * (cn * rx + cv * vx)
+            ay = pref * (cn * ry + cv * vy)
+            az = pref * (cn * rz + cv * vz)
+            fk, fs = ms / m, mk / m
+            acc[k][0] += fk * ax
+            acc[k][1] += fk * ay
+            acc[k][2] += fk * az
+            acc[s][0] -= fs * ax
+            acc[s][1] -= fs * ay
+            acc[s][2] -= fs * az
     return acc
 
 

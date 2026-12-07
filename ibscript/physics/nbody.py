@@ -504,6 +504,38 @@ def build_force(system, softening=0.0, relativity=False, potentials=(),
         for s, (reach, stars) in groups.items():
             extras.append(PassingStars(s, stars, reach, bodies[s].position,
                                        bodies[s].name))
+    if getattr(system, "gravitational_waves", False):
+        from .pn import RadiationReaction
+        heavy = [i for i, m in enumerate(masses) if m > 0.0]
+        pairs = [(i, j) for a, i in enumerate(heavy) for j in heavy[a + 1:]]
+        if not pairs:
+            raise PhysicsError("`gravitational_waves` needs two bodies with mass")
+        extras.append(RadiationReaction(
+            pairs, "%s and %s" % (bodies[pairs[0][0]].name, bodies[pairs[0][1]].name)))
+    spinners, spin_names = [], []
+    want_lt = getattr(system, "frame_dragging", False)
+    for i, b in enumerate(bodies):
+        from .pn import kerr_spin, solid_spin
+        pole = getattr(b, "pole", None) or (0.0, 0.0, 1.0)
+        norm = math.sqrt(sum(c * c for c in pole)) or 1.0
+        pole = tuple(c / norm for c in pole)
+        if getattr(b, "kerr", None):
+            if not masses[i] > 0.0:
+                raise PhysicsError("%s has a `kerr` spin but no mass" % b.name)
+            spinners.append((i, kerr_spin(masses[i], b.kerr, pole)))
+        elif want_lt and getattr(b, "rotation", 0.0) and b.radius and masses[i] > 0.0:
+            spinners.append((i, solid_spin(masses[i], b.radius, b.rotation,
+                                           getattr(b, "inertia_factor", 0.33), pole)))
+        else:
+            continue
+        spin_names.append(b.name)
+    if want_lt and not spinners:
+        raise PhysicsError("`frame_dragging` needs a spinning body",
+                           hint="give a black hole a `kerr` spin (0 to 1), or a body "
+                                "a rotation period and a radius")
+    if spinners:
+        from .pn import FrameDragging
+        extras.append(FrameDragging(spinners, spin_names))
     if any(getattr(b, "nongrav", None) or getattr(b, "yarkovsky", None) for b in bodies):
         extras.append(_nongrav(bodies, masses))
     for i, b in enumerate(bodies):

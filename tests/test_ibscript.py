@@ -4336,6 +4336,155 @@ simulate 1 Myr using ias15 sample 100 kyr
         self.assertIn("no setting", str(cm.exception))
 
 
+class TestStrongGravity(unittest.TestCase):
+    """Gravitational-wave inspiral and Lense-Thirring frame dragging."""
+
+    def _binary(self, a, e, extra="", m1=10, m2=9):
+        return ('system "B" {\n  gravitational_waves\n%s'
+                '  body A { mass %s Msun }\n'
+                '  body B { mass %s Msun; orbit A { a %r AU; e %r } }\n}\n'
+                % (extra, m1, m2, a, e))
+
+    def test_orbit_decays_at_peters_rate(self):
+        from ibscript.physics.pn import peters_rates
+        from ibscript.units import G
+        a, e = 1e-4, 0.5
+        period = 2 * math.pi * math.sqrt(a ** 3 / (G * 19.0))
+        span = 30 * period
+        interp = run(self._binary(a, e) +
+                     "let a0 = semimajor(B)\nlet e0 = eccentricity(B)\n"
+                     "simulate %r yr using ias15 sample %r yr\n" % (span, span / 10))
+        dadt, dedt = peters_rates(10.0, 9.0, a, e)
+        da = run_value(interp, "semimajor(B) - a0")
+        de = run_value(interp, "eccentricity(B) - e0")
+        self.assertAlmostEqual(da / (dadt * span), 1.0, delta=0.02)
+        self.assertAlmostEqual(de / (dedt * span), 1.0, delta=0.02)
+        self.assertAlmostEqual(run_value(interp, "merger_time(B)"),
+                               run_value(interp, "merger_time(B, A)"), places=12)
+
+    def test_periastron_advance_of_equal_masses(self):
+        # the Hulse-Taylor pulsar turns 4.2266 deg/yr (Weisberg & Huang 2016);
+        # 1PN from the pulsar alone, treating its twin as a test mass, gave 5.6
+        from ibscript.physics import kepler
+        from ibscript.units import G
+        interp = run('system "HT" {\n  relativity\n'
+                     '  body Pulsar { mass 1.438 Msun }\n'
+                     '  body Companion { mass 1.390 Msun; orbit Pulsar '
+                     '{ period 7.751938773864 hr; e 0.6171334 } }\n}\n'
+                     'simulate 0.05 yr using ias15 sample 0.05 yr\n')
+        tr = interp.run
+        mu = G * sum(tr.masses)
+
+        def peri(k):
+            p, v = tr.pos[k], tr.vel[k]
+            el = kepler.state_to_elements(mu, [p[1][j] - p[0][j] for j in range(3)],
+                                          [v[1][j] - v[0][j] for j in range(3)])
+            return el["node"] + el["peri"]
+        rate = math.degrees(peri(-1) - peri(0)) / (tr.times[-1] - tr.times[0])
+        self.assertAlmostEqual(rate, 4.2266, delta=0.01)
+
+    def test_merger_time(self):
+        from ibscript.physics.pn import merger_time, peters_rates
+        # circular: exactly Peters' (5/256) c^5 a^4 / (G^3 m1 m2 M)
+        from ibscript.units import C, G
+        self.assertAlmostEqual(merger_time(1.4, 1.3, 0.01) /
+                               (5 / 256 * C ** 5 * 1e-8 / (G ** 3 * 1.4 * 1.3 * 2.7)), 1.0,
+                               places=12)
+        # eccentric: the fit against Peters' equations integrated directly
+        for e0 in (0.3, 0.6171, 0.9):
+            a, e, t = 1.0, e0, 0.0
+            while a > 1e-3:
+                dadt, dedt = peters_rates(1.0, 1.0, a, e)
+                dt = -0.002 * a / dadt
+                a2, e2 = a + 0.5 * dt * dadt, max(0.0, e + 0.5 * dt * dedt)
+                dadt, dedt = peters_rates(1.0, 1.0, a2, e2)
+                a, e, t = a + dt * dadt, max(0.0, e + dt * dedt), t + dt
+            self.assertAlmostEqual(merger_time(1.0, 1.0, 1.0, e0) / t, 1.0, delta=0.05)
+
+    def test_black_holes_merge_on_time(self):
+        # two 30 Msun black holes 4500 km apart, as GW150914 was a few minutes out
+        from ibscript.physics.pn import merger_time
+        from ibscript.units import C, G
+        a = 3e-5
+        rs = 2 * G * 30.0 / C ** 2
+        src = ('system "BH" {\n  gravitational_waves\n'
+               '  body A { mass 30 Msun; radius %r AU }\n'
+               '  body B { mass 30 Msun; radius %r AU; orbit A { a %r AU } }\n}\n'
+               % (rs, rs, a))
+        t_gw = merger_time(30.0, 30.0, a)
+        interp = run(src + "simulate %r yr using ias15 collisions merge\n" % (1.5 * t_gw))
+        self.assertEqual(run_value(interp, "collisions()"), 1.0)
+        t_hit = interp.run.collisions[0]["time"]
+        self.assertAlmostEqual(t_hit / t_gw, 1.0, delta=0.02)
+
+    def test_node_advances_at_lense_thirring_rate(self):
+        from ibscript.units import C, G
+        m, chi, e, inc = 1e6, 0.9, 0.3, 30.0
+        a = 100 * G * m / C ** 2            # 100 gravitational radii
+        period = 2 * math.pi * math.sqrt(a ** 3 / (G * m))
+        span = 10 * period
+        src = ('system "S" {\n  body BH { mass %r Msun; kerr %r }\n'
+               '  body Star { mass 0 kg; orbit BH { a %r AU; e %r; i %r deg; node 40 deg } }\n}\n'
+               % (m, chi, a, e, inc))
+        interp = run(src + "let n0 = node(Star)\nlet i0 = inclination(Star)\n"
+                     "simulate %r yr using ias15\n" % span)
+        j = chi * G * m * m / C
+        rate = 2 * G * j / (C ** 2 * a ** 3 * (1 - e * e) ** 1.5)
+        dn = run_value(interp, "node(Star) - n0")
+        self.assertAlmostEqual(dn / (rate * span), 1.0, delta=0.01)
+        # the inclination to the spin only wobbles (by about the size of one
+        # orbit's precession), it does not drift
+        self.assertLess(abs(run_value(interp, "inclination(Star) - i0")), 0.03 * abs(dn))
+        # with no spin, the node stays put
+        still = run(src.replace("kerr %r" % chi, "kerr 0") +
+                    "let n0 = node(Star)\nsimulate %r yr using ias15\n" % span)
+        self.assertAlmostEqual(run_value(still, "node(Star) - n0"), 0.0, delta=1e-9)
+
+    def test_momentum_is_kept(self):
+        from ibscript.physics.pn import FrameDragging, RadiationReaction
+        pos = [[0.0, 0.0, 0.0], [1e-4, 2e-5, -1e-5], [-3e-4, 1e-4, 2e-5]]
+        vel = [[1.0, 0.0, 0.5], [-30.0, 400.0, 20.0], [100.0, -200.0, 5.0]]
+        masses = [10.0, 3.0, 1e-3]
+        for force in (RadiationReaction([(0, 1), (0, 2), (1, 2)]),
+                      FrameDragging([(0, (0.1, -0.2, 3.0))])):
+            acc = [[0.0] * 3 for _ in masses]
+            force.apply(pos, vel, 0.0, masses, acc)
+            for k in range(3):
+                total = sum(m * a[k] for m, a in zip(masses, acc))
+                scale = max(abs(m * a[k]) for m, a in zip(masses, acc))
+                self.assertLess(abs(total), 1e-12 * scale)
+            self.assertIsNone(force.remap({}))
+
+    def test_solid_spin(self):
+        # the Earth: J = 0.3307 M R^2 omega = 5.86e33 kg m^2 / s
+        from ibscript.physics.pn import solid_spin
+        from ibscript.units import AU_M, MSUN_KG, YR_S
+        jz = solid_spin(3.0035e-6, 6371e3 / AU_M, 0.99727 / 365.25, 0.3307, (0, 0, 1))[2]
+        self.assertAlmostEqual(jz * MSUN_KG * AU_M ** 2 / YR_S / 5.86e33, 1.0, delta=0.01)
+        interp = run('system "E" {\n  frame_dragging\n'
+                     '  body Earth { preset earth }\n'
+                     '  body Probe { mass 0 kg; orbit Earth { a 12270 km; i 109.8 deg } }\n}\n'
+                     'simulate 1 day using ias15\n')
+        self.assertIn("Lense-Thirring frame dragging by Earth",
+                      interp.run.force.describe())
+
+    def test_errors(self):
+        for src, msg in (
+                ('system "S" { body A { mass 1 Msun; kerr 1.2 } }\n', "between 0 and 1"),
+                ('system "S" { frame_dragging\n body A { mass 1 Msun }\n'
+                 ' body B { mass 0 kg; orbit A { a 1 AU } } }\nsimulate 1 yr\n',
+                 "needs a spinning body"),
+                ('system "S" { gravitational_waves\n body A { mass 1 Msun }\n'
+                 ' body B { mass 0 kg; orbit A { a 1 AU } } }\nsimulate 1 yr\n',
+                 "two bodies with mass"),
+                ('system "S" { body B { mass 1 Msun }\n'
+                 ' body A { mass 0 kg; kerr 0.5; orbit B { a 1 AU } } }\nsimulate 1 yr\n',
+                 "no mass")):
+            with self.assertRaises(IBScriptError) as cm:
+                run(src)
+            self.assertIn(msg, str(cm.exception))
+
+
 def run_value(interp, expr):
     from ibscript.parser import Parser
     return interp.eval(Parser(expr).expression()).value

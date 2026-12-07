@@ -40,7 +40,7 @@ class Body:
                  "beta", "k2", "tidal_q", "tidal_lag", "inertia_factor", "world",
                  "area", "drag_coefficient", "reflectivity", "dry_mass", "air",
                  "zonal", "c22", "s22", "flattening", "nongrav", "yarkovsky",
-                 "age", "initial_mass")
+                 "age", "initial_mass", "kerr")
 
     def __init__(self, name):
         self.name = name
@@ -73,6 +73,7 @@ class Body:
         self.tidal_lag = 0.0
         self.inertia_factor = 0.33
         self.world = None
+        self.kerr = None              # a black hole's dimensionless spin, 0 to 1
         self.age = None               # a star that evolves: its age at t = 0
         self.initial_mass = None      # ... and the mass it was born with
         self.nongrav = None           # comet (A1, A2, A3), AU/yr^2 at 1 AU
@@ -107,6 +108,8 @@ class SystemDef:
         self.units = {"length": "AU", "time": "yr", "mass": "Msun", "angle": "deg"}
         self.frame = "barycentre"
         self.relativity = False
+        self.gravitational_waves = False   # 2.5PN radiation reaction between pairs
+        self.frame_dragging = False        # Lense-Thirring about spinning bodies
         self.frame_explicit = False
         self.potentials = []
         self.archive = None
@@ -590,7 +593,7 @@ class Interpreter(WorldsMixin):
                   "distance", "speed", "eccentricity", "ecc", "semimajor", "sma",
                   "inclination", "inc", "bound", "unbound", "escaped",
                   "mass", "altitude", "air_density", "sunlit", "longitude", "latitude",
-                  "radius", "luminosity"}
+                  "radius", "luminosity", "node", "merger_time"}
 
     def _finished_run(self):
         """The run the state functions read: none while a newer system waits
@@ -1251,7 +1254,7 @@ class Interpreter(WorldsMixin):
                   "semimajor", "sma", "inclination", "inc", "bound", "unbound",
                   "escaped", "energy_error", "collisions", "mass", "altitude",
                   "air_density", "sunlit", "longitude", "latitude", "date", "jd",
-                  "fragments", "radius", "luminosity"}
+                  "fragments", "radius", "luminosity", "node", "merger_time"}
 
     def live_function(self, name, args, node):
         """Read the latest snapshot: the one a running `until` is checking, or
@@ -1270,7 +1273,8 @@ class Interpreter(WorldsMixin):
                  "altitude": (1, 2), "eccentricity": (1, 2), "ecc": (1, 2),
                  "semimajor": (1, 2), "sma": (1, 2), "inclination": (1, 2),
                  "inc": (1, 2), "bound": (1, 2), "unbound": (1, 2),
-                 "escaped": (1, 2)}.get(name, (1, 1))
+                 "escaped": (1, 2), "node": (1, 2),
+                 "merger_time": (1, 2)}.get(name, (1, 1))
         if not nargs[0] <= len(args) <= nargs[1]:
             self.fail("%s() takes %s" % (name, {
                 (0, 0): "no arguments", (1, 1): "one body name",
@@ -1338,6 +1342,14 @@ class Interpreter(WorldsMixin):
             return Quantity(el["e"])
         if name in ("semimajor", "sma"):
             return Quantity(el["a"], LENGTH)
+        if name == "node":
+            return Quantity(el["node"], ANGLE)
+        if name == "merger_time":
+            from .physics.pn import merger_time
+            if not is_bound:
+                return Quantity(float("inf"), TIME)
+            return Quantity(merger_time(traj.masses[k], traj.masses[ref], el["a"],
+                                        el["e"]), TIME)
         return Quantity(el["i"], ANGLE)
 
     def _craft_function(self, name, traj, k, args, index, node):
@@ -2048,6 +2060,10 @@ class Interpreter(WorldsMixin):
                 sysdef.frame_explicit = True
             elif opt.key == "relativity":
                 sysdef.relativity = True
+            elif opt.key == "gravitational_waves":
+                sysdef.gravitational_waves = True
+            elif opt.key == "frame_dragging":
+                sysdef.frame_dragging = True
             elif opt.key == "potential":
                 sysdef.potentials.append(self.build_potential(opt))
             elif opt.key == "gas_disc":
@@ -2083,6 +2099,7 @@ class Interpreter(WorldsMixin):
             else:
                 self.fail("unknown system setting %r" % opt.key, opt,
                           hint="system settings are: units { }, frame, relativity, "
+                               "gravitational_waves, frame_dragging, "
                                "potential NAME { }, tides via a body's k2, "
                                "ephemeris horizons at \"YYYY-MM-DD\", "
                                "epoch \"YYYY-MM-DD hh:mm UTC\", gas_disc { }, "
@@ -2618,6 +2635,14 @@ class Interpreter(WorldsMixin):
             elif key in ("tidal_lag", "lag", "time_lag"):
                 body.tidal_lag = self.q(p.value, TIME,
                                         "tidal lag of %s" % body.name, p)
+            elif key in ("kerr", "chi", "spin_parameter", "kerr_spin"):
+                chi = self.q(p.value, DIMLESS, "spin parameter of %s" % body.name, p)
+                if not 0.0 <= chi <= 1.0:
+                    self.fail("%s's spin parameter must be between 0 and 1, not %g"
+                              % (body.name, chi), p,
+                              hint="`kerr` is a black hole's J c / (G M^2); "
+                                   "1 is the fastest a black hole can spin")
+                body.kerr = chi
             elif key in ("inertia", "moment", "inertia_factor"):
                 body.inertia_factor = self.q(p.value, DIMLESS,
                                              "moment factor of %s" % body.name, p)
@@ -2767,7 +2792,7 @@ class Interpreter(WorldsMixin):
                                "appearance, surface, surface2, atmosphere, rings, "
                                "rotation, tilt, horizons, map, beta, k2, q, "
                                "tidal_lag, inertia, area, drag_coefficient, "
-                               "reflectivity, dry_mass, air_density, j3..j6, c22, "
+                               "reflectivity, dry_mass, air_density, j3..j6, c22, kerr, "
                                "s22, gravity, flattening, tle, model, interior {}, "
                                "atmosphere {}, surface {}")
 
@@ -3230,10 +3255,12 @@ class Interpreter(WorldsMixin):
         from .physics.disc import GasDisc
         from .physics.nongrav import NonGrav
         from .physics.galactic import GalacticTide, PassingStars
+        from .physics.pn import RadiationReaction
         doers = [e for e in (traj.force.extras if traj.force else ())
                  if isinstance(e, (Drag, Thrust, GasDisc, NonGrav, GalacticTide,
-                                   PassingStars))]
-        if doers or getattr(traj, "evolving", None):
+                                   PassingStars, RadiationReaction))]
+        if doers or getattr(traj, "evolving", None) \
+                or getattr(traj.system, "gravitational_waves", False):
             pass        # an engine or the air changes the energy on purpose
         elif drift > 1e-3:
             self.echo("  warning: energy drifted by %.3g - try a smaller `step` or "

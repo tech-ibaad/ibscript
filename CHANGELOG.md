@@ -15,6 +15,11 @@ running under every later 1.x.
   `ias15`.
 
 ### Fixed
+- `relativity` treated every body as a test mass of the heaviest one, which
+  is right for planets but overstated the periastron advance of two
+  comparable masses (5.6 instead of 4.23 deg/yr for the Hulse–Taylor
+  pulsar). It is now the two-body 1PN acceleration for any mass ratio;
+  planetary results move by about their mass ratio to the star.
 - WHFast ignored what an outside force (a galactic `potential`, passing
   stars) does to the centre of mass: every body felt the whole outside pull
   rather than its difference from the star's, and the system's centre of mass
@@ -35,6 +40,13 @@ running under every later 1.x.
   below the strongest no longer sets the step.
 
 ### Added
+- Strong gravity: `gravitational_waves` in a system adds 2.5PN radiation
+  reaction between every massive pair, so binaries shrink and merge at
+  Peters' rate; `kerr` on a body (a black hole's spin) and `frame_dragging`
+  (any spinning body) add Lense–Thirring precession. New state functions
+  `merger_time(A [, B])` and `node(A [, B])`. `examples/29_black_holes.ibs`:
+  a black-hole merger, the Hulse–Taylor pulsar's 3.5 m/yr decay, and a node
+  turned by a spinning hole.
 - The Galaxy: `galactic_tide`, `passing_stars { }` (field stars drawn from the
   local density, velocities and mass function) and `flyby { }` (one star by
   design) in a system. WHFast gives passing stars as instant kicks (impulse

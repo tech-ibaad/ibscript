@@ -125,7 +125,9 @@ The name is optional. Declaring a new `system` makes it the current one.
 | `units { length: X, time: X, mass: X, angle: X, velocity: X }` | units used in CSV headers and plot axes. Purely cosmetic — the physics is always done in AU, Msun, yr. |
 | `frame barycentre` | *(default)* shift everything so the centre of mass is at rest at the origin |
 | `frame origin` | leave the coordinates exactly as written |
-| `relativity` | switch on the 1PN correction from the dominant mass |
+| `relativity` | switch on the 1PN correction between the dominant mass and each body |
+| `gravitational_waves` | 2.5PN radiation reaction between every pair of bodies with mass: binaries shrink and circularise as gravitational waves carry energy off. See [Strong gravity](#strong-gravity-inspirals-and-frame-dragging) |
+| `frame_dragging` | Lense–Thirring dragging about every spinning body with a `rotation` and `radius` (a body with `kerr` drags without it) |
 | `potential NAME { ... }` | add a smooth external field; see below. Declaring one moves the default frame to `origin` |
 | `ephemeris horizons at "2026-01-01"` | fetch real state vectors from JPL Horizons for that instant and use them as the initial conditions (`now` for today). Cached in `~/.cache/ibscript`; falls back to the mean elements, with a warning, if JPL is unreachable and nothing is cached |
 | `epoch "2026-12-06 14:30 UTC"` | the date at t = 0 (or `epoch now`). Catalogue planets and the Moon are put where they were then, and the Earth is turned to that day's sidereal time; see [Dates and satellites](#dates-and-satellites). Without one, the epoch is J2000 |
@@ -161,6 +163,7 @@ Properties may appear in any order, separated by `;`, `,` or newlines.
 | `j3` … `j6` | higher zonal harmonics, unnormalised and referred to the body's `radius`; `j3` makes a field pear-shaped, north against south |
 | `c22`, `s22` | the sectoral harmonic: the equator is an ellipse, not a circle. It turns with the body's `rotation` from its prime meridian |
 | `gravity earth` | load a published field — `earth` (EGM2008, J2–J6, C22, S22), `moon` (GRAIL), `mars` (GMM-3), `jupiter` (Juno), `saturn` (Cassini) — rescaled to the body's `radius`, which must come first. Explicit `j2`… after it still win |
+| `kerr 0.9` | a black hole's dimensionless spin χ = Jc / (GM²), 0 to 1, about its `pole`; it drags the frames round it (aliases `chi`, `spin_parameter`) |
 | `pole (0, 0, 1)` | spin axis for `j2` (aliases `spin_axis`, `axis`); normalised for you, defaults to +z |
 | `appearance rocky` | how the 3D renderer should draw it: `star`, `rocky`, `gas`, `ice`, `moon` (aliases `look`, `type`). Inferred from mass and luminosity when omitted |
 | `surface "#4e7a3a"` | primary surface colour — land on a rocky world, the light bands on a gas giant, the photosphere on a star |
@@ -813,6 +816,38 @@ approach - the impulse approximation, exact for passages much shorter than the
 orbits they disturb, and independent of the step; adaptive integrators follow
 the passage as a force. `report forces` lists the stars of the last run.
 
+### Strong gravity: inspirals and frame dragging
+
+Three relativistic effects, each switched on in the system:
+
+```
+system "Hulse-Taylor" {
+  relativity                 # 1PN: periastron advance (4.2 deg/yr here)
+  gravitational_waves        # 2.5PN: the orbit shrinks by 3.5 m a year
+  body Pulsar    { mass 1.438 Msun }
+  body Companion { mass 1.390 Msun; orbit Pulsar { period 7.752 hr; e 0.617 } }
+}
+print "merges in {merger_time(Companion) in Myr:.0f}"
+```
+
+`gravitational_waves` adds the radiation reaction of every pair of bodies
+with mass. Give compact objects their real radii (a black hole's
+Schwarzschild radius 2GM/c², 3 km per solar mass) and `collisions merge`, and
+an inspiral ends in a merger; `until collisions() > 0` stops there. The
+waves take energy away on purpose, so such a run does not warn about energy
+drift.
+
+A spinning body drags the orbits round it: their nodes advance about its
+spin axis. A black hole's spin is `kerr` (χ, up to 1) about its `pole`; any
+other body drags with `frame_dragging` in the system, from its `rotation`,
+`radius` and `inertia` (J = α M R² 2π / P). Around the Earth this is the
+31 mas/yr that LAGEOS measured; it is meant mostly for stars and pulsars
+near black holes.
+
+The post-Newtonian expansion assumes v ≪ c: it is excellent for Hulse-Taylor
+(v/c ≈ 10⁻³) and fails in the last orbit or two before black holes touch, as
+the impact speeds it reports show. `examples/29_black_holes.ibs` has all three.
+
 ### Evolving stars
 
 A star with an `age` lives through the run. Its `mass` is the mass it was
@@ -1337,6 +1372,8 @@ declared:
 | `collisions()` | how many collisions (mergers, bounces, impacts) have happened |
 | `fragments()` | how many bodies collisions have made |
 | `radius(A)`, `luminosity(A)` | a body's radius and luminosity now (they change for an evolving star) |
+| `node(A [, B])` | the longitude of A's ascending node about B |
+| `merger_time(A [, B])` | how long gravitational waves take to bring A and B together from their orbit now (Peters 1964); infinite if unbound |
 
 Body names may be written bare, `max_e(Inner)`, or quoted, `max_e("Inner")`. A
 variable of the same name wins over the bare body name.

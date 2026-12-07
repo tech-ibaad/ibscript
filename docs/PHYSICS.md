@@ -167,7 +167,9 @@ and no `until`, `on` or `collisions`, IAS15 runs in the compiled core.
 | Planets on a date | `epoch "2026-12-06"` | JPL mean elements with rates; Meeus' lunar terms for the Moon |
 | Satellites | `tle "..." "..."` on a body | SGP4/SDP4 at the epoch, then integrated |
 | Higher harmonics | `j3`…`j6`, `c22`, `s22`, or `gravity earth` | zonal terms by Legendre recurrence; C22/S22 in the body-fixed frame turning with the body |
-| Relativity | `relativity` in the system | 1PN from the dominant mass, with back-reaction |
+| Relativity | `relativity` in the system | two-body 1PN between the dominant mass and each body (Kidder 1995), any mass ratio |
+| Gravitational waves | `gravitational_waves` in the system | 2.5PN radiation reaction for every massive pair (Kidder 1995) |
+| Frame dragging | `kerr 0.9` on a body, or `frame_dragging` | Lense–Thirring about each spinning body, with back-reaction |
 | Radiation + PR drag | `beta 0.05` on a body | Burns, Lamy & Soter (1979) |
 | External potential | `potential milkyway` | see below |
 | Equilibrium tides | `k2` + `q` on a body | Mignard/Hut constant-lag, with spin evolution |
@@ -359,6 +361,48 @@ star pulled a comet with its full force, and a system in a galactic
 `potential` kept its centre of mass on a straight line); and a restart at
 t > 0 now leaves a moving system where it is (it used to jump back by its
 velocity times t).
+
+## Strong gravity
+
+**Radiation reaction** is the 2.5PN term of the relative acceleration in
+harmonic gauge (Kidder 1995, PRD 52, 821, eq. 2.2c), with M = m₁ + m₂,
+η = m₁m₂/M², n = r/r and ṙ = n·v:
+
+    a = (8/5) η (GM)² / (c⁵ r³) [ (18v² + ⅔ GM/r − 25ṙ²) ṙ n − (6v² − 2GM/r − 15ṙ²) v ]
+
+applied to each pair and shared between the two in inverse proportion to
+their masses, so momentum is kept exactly. Averaged over an orbit it is
+Peters' (1964) decay,
+
+    da/dt = −(64/5) G³ m₁m₂M / (c⁵ a³ (1−e²)^{7/2}) (1 + 73/24 e² + 37/96 e⁴)
+    de/dt = −(304/15) e G³ m₁m₂M / (c⁵ a⁴ (1−e²)^{5/2}) (1 + 121/304 e²)
+
+`merger_time` is (5/256) c⁵a⁴ / (G³m₁m₂M) for a circular orbit, times
+Mandel's (2021) fit for an eccentric one (within 2% of Peters' equations
+integrated directly, for e up to 0.9).
+
+**Frame dragging** (Lense & Thirring 1918) about a body with spin angular
+momentum J, on a body at r moving at v relative to it:
+
+    a = 2G / (c² r³) [ 3 (J·r)(r × v) / r² + v × J ]
+
+which turns an orbit's node at 2GJ / (c² a³ (1−e²)^{3/2}). A black hole's
+J is χGM²/c; a solid body's is αMR²·2π/P.
+
+| check | IBScript | expected |
+|---|---|---|
+| da/dt and de/dt, 10 + 9 M☉ at a = 10⁻⁴ AU, e = 0.5, over 30 orbits | within 2% | Peters (1964) |
+| Two 30 M☉ black holes from 4500 km, e = 0.2: time to contact | 132.5 s | 133 s (Peters, to the 89 km radii) |
+| Hulse–Taylor periastron advance (`relativity`) | 4.224 °/yr | 4.2266 °/yr (Weisberg & Huang 2016) |
+| Hulse–Taylor (PSR B1913+16) orbital decay | 3.53 m/yr | 3.5 m/yr (Peters; observed Ṗ agrees to 0.2%) |
+| Node of a star at 100 GM/c² round a χ = 0.9 hole, 10 orbits | within 1% | 2GJ / (c² a³ (1−e²)^{3/2}) |
+| Momentum, both forces, three bodies | kept to 10⁻¹² | exact |
+
+Only radiation reaction is added at 2.5PN; the conservative part is the 1PN
+`relativity` term, and there is no 2PN or spin–orbit
+coupling beyond Lense–Thirring, and no spin precession. That is right for a
+pulsar or a star round a black hole; for two black holes of similar mass in
+their final orbits (v/c above about 0.2) only numerical relativity will do.
 
 ## Evolving stars
 
@@ -601,8 +645,9 @@ al. (2013).
 
 ## What is approximate
 
-- Relativity is the 1PN term from the dominant mass, not the full
-  Einstein–Infeld–Hoffmann problem.
+- Relativity is the two-body 1PN term between the dominant mass and each
+  other body, not the full Einstein–Infeld–Hoffmann problem; radiation reaction is 2.5PN, with no
+  2PN terms or spin precession (see Strong gravity).
 - The IAU rotation model drops the small secular and periodic terms.
 - Stellar structure and evolution are analytic fits (see `docs/LANGUAGE.md`).
 - The logarithmic halo has no outer truncation, so escape speeds far from the

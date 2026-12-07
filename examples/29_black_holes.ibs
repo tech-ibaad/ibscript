@@ -1,0 +1,50 @@
+# Strong gravity: binaries that radiate their orbits away, and a spinning
+# black hole that drags space round with it.
+#
+# Two compact masses in orbit send out gravitational waves, and the energy
+# they carry comes out of the orbit: it shrinks and circularises until the two
+# merge. A spinning mass drags inertial frames with it (Lense-Thirring), which
+# turns the plane of anything orbiting it about the spin axis.
+
+# --- the last minutes of two black holes --------------------------------
+# About GW150914's masses: two 30 Msun black holes, 4500 km apart. Each is
+# given its Schwarzschild radius, 2GM/c^2 = 89 km, so they merge on contact.
+system "GW150914" {
+  gravitational_waves                   # 2.5PN radiation reaction
+  body A { mass 30 Msun; radius 89 km }
+  body B { mass 30 Msun; radius 89 km; orbit A { a 4500 km; e 0.2 } }
+}
+let t_gw = merger_time(B)
+print "Peters (1964) says they merge in {t_gw in s:.0f}"
+simulate 2 * t_gw using ias15 collisions merge sample 0.5 s until collisions() > 0
+print "they touched after {time() in s:.1f}"
+plot separation of A, B title "An inspiral: two 30 Msun black holes" into "out/bh_inspiral.svg"
+
+# --- the Hulse-Taylor pulsar ---------------------------------------------
+# PSR B1913+16: two neutron stars in a 7.75 hour orbit that the waves shrink
+# by 3.5 m a year, the first evidence that gravitational waves exist
+# (Weisberg & Huang 2016 for the masses and orbit).
+system "PSR B1913+16" {
+  gravitational_waves
+  body Pulsar    { mass 1.438 Msun }
+  body Companion { mass 1.390 Msun; orbit Pulsar { period 0.322997448918 day; e 0.6171334 } }
+}
+print "Hulse-Taylor: merges in {merger_time(Companion) in Myr:.0f}"
+let a0 = semimajor(Companion)
+let span = 100 * 0.322997448918 day
+simulate span using ias15
+let shrink = a0 - semimajor(Companion)
+print "over 100 orbits the orbit shrank {shrink in m:.2f}, {shrink / span in m/yr:.2f} (Peters: 3.5 m/yr)"
+
+# --- frame dragging round a spinning black hole --------------------------
+# A star 100 gravitational radii from a 4 million solar-mass black hole
+# spinning near its limit (kerr 0.9): its orbit's node turns by
+# 4 pi chi (GM / c^2 a)^1.5 (1 - e^2)^-1.5 radians an orbit.
+system "Spinning hole" {
+  body Hole { mass 4e6 Msun; kerr 0.9 }     # spin along +z, the default pole
+  body Star { mass 0 kg; orbit Hole { a 3.95 AU; e 0.3; i 30 deg; node 0 deg } }
+}
+let n0 = node(Star)
+simulate 30 day using ias15 sample 2 hr
+print "frame dragging turned the node {(node(Star) - n0) in deg:.2f} in 30 days (theory: 15.6 deg)"
+plot node of Star title "Lense-Thirring precession" into "out/lense_thirring.svg"

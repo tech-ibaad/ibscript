@@ -363,6 +363,13 @@ class Parser:
         if key in ("relativity", "relativistic", "gr", "post_newtonian"):
             return A.Prop(line=t.line, col=t.col, key="relativity", value=None,
                           extra={"flag": True})
+        if key in ("gravitational_waves", "gravitational_radiation", "radiation_reaction",
+                   "inspiral"):
+            return A.Prop(line=t.line, col=t.col, key="gravitational_waves", value=None,
+                          extra={"flag": True})
+        if key in ("frame_dragging", "lense_thirring", "gravitomagnetism"):
+            return A.Prop(line=t.line, col=t.col, key="frame_dragging", value=None,
+                          extra={"flag": True})
 
         if key in ("potential", "field", "background"):
             which = self.expect_ident("a potential name (milkyway, plummer, "

@@ -248,6 +248,9 @@ class Interpreter(WorldsMixin):
         self.seed = None             # the script's seed, once known
         self._rng = None             # the random stream in use
         self.trial_key = None        # the sweep trial being run, if any
+        self.repeat_depth = 0        # inside a `repeat`: `x +- s` is drawn
+        self.clone_depth = 0         # making a body's clones: likewise
+        self.draw_floor = None       # the least a drawn value may be, if any
         self.random_used = False
         self.seed_announced = False
         self._interp_cache = {}
@@ -490,9 +493,67 @@ class Interpreter(WorldsMixin):
         left = self.eval(node.left)
         right = self.eval(node.right)
         op = node.op
+        if op == "+-":
+            return self.uncertain_value(left, right, node)
         if isinstance(left, list) or isinstance(right, list):
             return self._broadcast(op, left, right, node)
         return self._binary_values(op, left, right, node)
+
+    def clones_function(self, args, node):
+        if len(args) != 1 or not isinstance(args[0], str):
+            self.fail("clones() takes one body name: clones(Apophis)", node)
+        sysdef = self.run.system if self._finished_run() is not None else self.system
+        table = getattr(sysdef, "clones", None) or {}
+        names = table.get(args[0].lower())
+        if names is None:
+            self.fail("%s has no clones" % args[0], node,
+                      hint="give the body `clones N` and an uncertain value, "
+                           "`x +- sigma`")
+        if self._finished_run() is not None:
+            alive = {n.lower() for n in self.run.names}
+            names = [n for n in names if n.lower() in alive]
+        return list(names)
+
+    def q_nonneg(self, node_value, dims, what, node=None):
+        """`q` for a value that cannot be negative (a mass, an eccentricity):
+        a `+- sigma` in it is drawn from the normal distribution cut off at
+        zero, so a wide error bar cannot make an impossible body."""
+        saved, self.draw_floor = self.draw_floor, 0.0
+        try:
+            return self.q(node_value, dims, what, node)
+        finally:
+            self.draw_floor = saved
+
+    def drawing(self):
+        """Whether `x +- sigma` is drawn now: inside a `repeat` trial, or while
+        a body's clones are made."""
+        return bool(self.repeat_depth or self.clone_depth)
+
+    def uncertain_value(self, mean, sigma, node):
+        for v, what in ((mean, "value"), (sigma, "uncertainty")):
+            if not isinstance(v, Quantity) or v.is_vector:
+                self.fail("`x +- sigma` takes two numbers; the %s is %s"
+                          % (what, _kind(v)), node)
+        if mean.dims != sigma.dims:
+            if sigma.dimensionless and sigma.value == 0.0:
+                sigma = Quantity(0.0, mean.dims)
+            else:
+                self.fail("the uncertainty is in different units from the value: "
+                          "%s +- %s" % (mean.display(), sigma.display()), node,
+                          hint="write both with units, e.g. `2.77 AU +- 0.01 AU`")
+        if not sigma.value >= 0.0 or math.isinf(sigma.value):
+            self.fail("an uncertainty must be zero or more, not %s" % sigma.display(), node)
+        if not self.drawing() or sigma.value == 0.0:
+            return mean
+        r = self.rng()
+        floor = self.draw_floor
+        if floor is None or mean.value < floor:
+            return Quantity(r.gauss(mean.value, sigma.value), mean.dims)
+        for _ in range(1000):
+            x = r.gauss(mean.value, sigma.value)
+            if x >= floor:
+                return Quantity(x, mean.dims)
+        return Quantity(max(mean.value, floor), mean.dims)
 
     def _broadcast(self, op, left, right, node):
         """Lists combine element by element, with each other or with one value."""
@@ -593,7 +654,7 @@ class Interpreter(WorldsMixin):
                   "distance", "speed", "eccentricity", "ecc", "semimajor", "sma",
                   "inclination", "inc", "bound", "unbound", "escaped",
                   "mass", "altitude", "air_density", "sunlit", "longitude", "latitude",
-                  "radius", "luminosity", "node", "merger_time"}
+                  "radius", "luminosity", "node", "merger_time", "clones"}
 
     def _finished_run(self):
         """The run the state functions read: none while a newer system waits
@@ -686,6 +747,8 @@ class Interpreter(WorldsMixin):
         else:
             args = [self.eval(a) for a in node.args]
         self._call_args = args
+        if name == "clones" and not self.find_function(name, node):
+            return self.clones_function(args, node)
         if name in self.LIST_FUNCS:
             return self.list_function(name, args, node)
         if name in self.RANDOM_FUNCS:
@@ -803,9 +866,8 @@ class Interpreter(WorldsMixin):
             if traj is None:
                 self.fail("`%s()` needs a simulation first" % name, node)
             ka, kb = traj.body_index(args[0]), traj.body_index(args[1])
-            seps = [math.sqrt(sum((p[ka][k] - p[kb][k]) ** 2 for k in range(3)))
-                    for p in traj.pos]
-            return Quantity(min(seps) if name.startswith("min") else max(seps), LENGTH)
+            return Quantity(_extreme_separation(traj, ka, kb, name.startswith("min")),
+                            LENGTH)
         if name in self.LIVE_FUNCS:
             return self.live_function(name, args, node)
         if name in ("angular", "angular_size", "subtends"):
@@ -1749,6 +1811,15 @@ class Interpreter(WorldsMixin):
 
     def do_for(self, node):
         if node.repeat:
+            self.repeat_depth += 1
+            try:
+                return self._do_for(node)
+            finally:
+                self.repeat_depth -= 1
+        return self._do_for(node)
+
+    def _do_for(self, node):
+        if node.repeat:
             n = self.eval(node.stop)
             if not isinstance(n, Quantity) or n.is_vector or not n.dimensionless \
                     or n.value != int(n.value) or n.value < 1:
@@ -2119,7 +2190,18 @@ class Interpreter(WorldsMixin):
                     sysdef.epoch_label = timescales.format_utc(sysdef.epoch_jd, 3)
                     break
         for decl in node.bodies:
-            sysdef.bodies.append(self.build_body(decl, sysdef))
+            body = self.build_body(decl, sysdef)
+            sysdef.bodies.append(body)
+            prop = next((p for p in decl.props if p.key in ("clones", "clone")), None)
+            if prop is not None:
+                sysdef.bodies.extend(self.make_clones(decl, sysdef, body, prop))
+        for parent, names in (getattr(sysdef, "clones", None) or {}).items():
+            cloned = {n.lower() for n in names}
+            for decl in node.bodies:
+                if decl.name.lower() in cloned:
+                    self.fail("a clone of %s is called %s, which is taken by another "
+                              "body" % (parent, decl.name), decl,
+                              hint="clones are named NAME_1, NAME_2, ...: rename the body")
         if sysdef.epoch_explicit:
             self.orient_at_epoch(sysdef)
         if not sysdef.bodies:
@@ -2523,6 +2605,59 @@ class Interpreter(WorldsMixin):
             b.position = tuple(b.position[k] - cx[k] for k in range(3))
             b.velocity = tuple(b.velocity[k] - cv[k] for k in range(3))
 
+    def make_clones(self, decl, sysdef, body, prop):
+        """`clones N`: N massless copies of a body, each with its `+- sigma`
+        values drawn afresh, named Body_1 ... Body_N."""
+        n = self.q(prop.value, DIMLESS, "number of clones of %s" % body.name, prop)
+        if n != int(n) or n < 1:
+            self.fail("`clones` needs a whole number, at least 1, not %g" % n, prop)
+        if n > 10000:
+            self.fail("%d clones is more than the limit of 10000" % n, prop)
+        if not self._has_uncertain(decl):
+            self.fail("%s has `clones` but no uncertain value: every clone would be "
+                      "the same" % body.name, prop,
+                      hint="give the values you are unsure of as `x +- sigma`, "
+                           "e.g. `a 1.1264 AU +- 2e-8 AU`")
+        taken = {b.name.lower() for b in sysdef.bodies}
+        out = []
+        self.clone_depth += 1
+        try:
+            for k in range(1, int(n) + 1):
+                c = self.build_body(decl, sysdef)
+                c.name = "%s_%d" % (body.name, k)
+                if c.name.lower() in taken:
+                    self.fail("a clone of %s would be called %s, which is taken"
+                              % (body.name, c.name), prop)
+                c.mass = 0.0
+                c.initial_mass = None
+                c.color = body.color
+                out.append(c)
+        finally:
+            self.clone_depth -= 1
+        sysdef.clones = getattr(sysdef, "clones", {})
+        sysdef.clones[body.name.lower()] = [c.name for c in out]
+        return out
+
+    @staticmethod
+    def _has_uncertain(node):
+        """Whether an AST subtree has a `+-` in it."""
+        seen = set()
+
+        def walk(x):
+            if id(x) in seen:
+                return False
+            seen.add(id(x))
+            if isinstance(x, A.Binary) and x.op == "+-":
+                return True
+            if isinstance(x, list):
+                return any(walk(y) for y in x)
+            if isinstance(x, dict):
+                return any(walk(y) for y in x.values())
+            if isinstance(x, A.Node):
+                return any(walk(v) for v in vars(x).values())
+            return False
+        return walk(node)
+
     def build_body(self, decl, sysdef):
         body = Body(decl.name)
         orbit_spec = None
@@ -2602,9 +2737,9 @@ class Interpreter(WorldsMixin):
             elif key == "model":
                 world_model = p.extra["name"]
             elif key == "mass":
-                body.mass = self.q(p.value, MASS, "mass of %s" % body.name, p)
+                body.mass = self.q_nonneg(p.value, MASS, "mass of %s" % body.name, p)
             elif key == "radius":
-                body.radius = self.q(p.value, LENGTH, "radius of %s" % body.name, p)
+                body.radius = self.q_nonneg(p.value, LENGTH, "radius of %s" % body.name, p)
             elif key == "at":
                 body.position = self.qv(p.value, LENGTH, "position of %s" % body.name, p)
                 has_pos = True
@@ -2643,6 +2778,8 @@ class Interpreter(WorldsMixin):
                               hint="`kerr` is a black hole's J c / (G M^2); "
                                    "1 is the fastest a black hole can spin")
                 body.kerr = chi
+            elif key in ("clones", "clone"):
+                pass                      # made by do_system, after the body
             elif key in ("inertia", "moment", "inertia_factor"):
                 body.inertia_factor = self.q(p.value, DIMLESS,
                                              "moment factor of %s" % body.name, p)
@@ -2851,13 +2988,13 @@ class Interpreter(WorldsMixin):
             if key in ("i", "node", "peri", "anomaly", "true_anomaly"):
                 kw[key] = self.angle(expr, "orbital element %r" % key, node)
             elif key in ("a", "q", "apo"):
-                kw[key] = self.q(expr, LENGTH, "orbital element %r" % key, node)
+                kw[key] = self.q_nonneg(expr, LENGTH, "orbital element %r" % key, node)
             elif key == "period":
-                kw["period"] = self.q(expr, TIME, "orbital period", node)
+                kw["period"] = self.q_nonneg(expr, TIME, "orbital period", node)
             elif key == "since_periapsis":
                 kw["since_periapsis"] = self.q(expr, TIME, "time since periapsis", node)
             elif key == "e":
-                kw["e"] = self.q(expr, DIMLESS, "eccentricity", node)
+                kw["e"] = self.q_nonneg(expr, DIMLESS, "eccentricity", node)
             elif key == "phase":
                 kw["_phase"] = self.q(expr, DIMLESS, "orbital phase", node)
             elif key == "epoch":
@@ -2908,7 +3045,9 @@ class Interpreter(WorldsMixin):
         host = opt.extra["name"]
         try:
             rows, cached = _archive.fetch(host)
-            star_row, planets, notes = _archive.build(host, rows)
+            draw = opt.extra.get("uncertain") and self.drawing()
+            star_row, planets, notes = _archive.build(host, rows,
+                                                      self.rng() if draw else None)
         except IBScriptError as exc:
             self.fail(exc.message, opt, hint=exc.hint)
 
@@ -5369,6 +5508,138 @@ def _expr_label(node):
     if isinstance(node, A.Binary):
         return "%s%s%s" % (_expr_label(node.left), node.op, _expr_label(node.right))
     return "value"
+
+
+def _hermite_extreme(r0, v0, r1, v1, h, sign):
+    """The least (sign 1) or greatest (sign -1) |r| over one interval of
+    length h, from the cubic Hermite curve through (r0, v0) and (r1, v1)."""
+    def dist(u):
+        u2, u3 = u * u, u * u * u
+        h00, h10 = 2 * u3 - 3 * u2 + 1, u3 - 2 * u2 + u
+        h01, h11 = -2 * u3 + 3 * u2, u3 - u2
+        return math.sqrt(sum((h00 * r0[k] + h10 * h * v0[k] + h01 * r1[k]
+                              + h11 * h * v1[k]) ** 2 for k in range(3)))
+    us = [j / 32.0 for j in range(33)]
+    ds = [sign * dist(u) for u in us]
+    j = min(range(33), key=lambda q: ds[q])
+    lo, hi = us[max(j - 1, 0)], us[min(j + 1, 32)]
+    g = (math.sqrt(5.0) - 1.0) / 2.0
+    a, b = hi - g * (hi - lo), lo + g * (hi - lo)
+    fa, fb = sign * dist(a), sign * dist(b)
+    for _ in range(40):
+        if fa < fb:
+            hi, b, fb = b, a, fa
+            a = hi - g * (hi - lo)
+            fa = sign * dist(a)
+        else:
+            lo, a, fa = a, b, fb
+            b = lo + g * (hi - lo)
+            fb = sign * dist(b)
+    return sign * min(ds[j], fa, fb)
+
+
+def _replayable(traj):
+    """Whether the run can be integrated again between two snapshots with
+    its own force model: nothing changed the bodies along the way."""
+    force = getattr(traj, "force", None)
+    if force is None or traj.collisions or getattr(traj, "evolving", None) \
+            or getattr(traj, "born", None):
+        return False
+    from .physics.spacecraft import Thrust
+    if any(isinstance(e, Thrust) for e in getattr(force, "extras", ())):
+        return False
+    n = getattr(force, "n", None)
+    return all(len(p) == n for p in (traj.pos[0], traj.pos[-1]))
+
+
+def _replay_extreme(traj, i, ka, kb, sign):
+    """Integrate the whole system again from snapshot i to i + 1 with IAS15,
+    and find the extreme separation of ka and kb along the way."""
+    from .physics.ias15 import IAS15
+    from .physics.nbody import subset_force
+    t0, t1 = traj.times[i], traj.times[i + 1]
+    force = traj.force
+    # massless bodies pull on nothing: leave out all but the two measured
+    keep = [k for k in range(force.n)
+            if force.masses[k] > 0.0 or k in (ka, kb) or k in force.light_sources]
+    if len(keep) < force.n:
+        sub = subset_force(force, keep)
+        if sub is not None:
+            force = sub
+            ka, kb = keep.index(ka), keep.index(kb)
+        else:
+            keep = list(range(force.n))
+    stepper = IAS15(force)
+    stepper.begin([list(traj.pos[i][k]) for k in keep],
+                  [list(traj.vel[i][k]) for k in keep], t0)
+
+    def rel(pos, vel):
+        return ([pos[ka][k] - pos[kb][k] for k in range(3)],
+                [vel[ka][k] - vel[kb][k] for k in range(3)])
+    r_prev, v_prev = rel(*stepper.state())
+    best = sign * math.sqrt(sum(c * c for c in r_prev))
+    t, nxt = t0, None
+    for _ in range(100000):
+        if t >= t1:
+            break
+        want = nxt or (t1 - t)
+        used, nxt = stepper.step(min(want, t1 - t))
+        t += used
+        r_now, v_now = rel(*stepper.state())
+        best = min(best, _hermite_extreme(r_prev, v_prev, r_now, v_now, used, sign))
+        r_prev, v_prev = r_now, v_now
+    return sign * best
+
+
+def _extreme_separation(traj, ka, kb, closest=True):
+    """The least (or greatest) distance between two bodies over a run.
+
+    Snapshots alone miss what happens between them, by far more than a close
+    approach is worth: two bodies passing at 10 km/s move 900,000 km in a
+    day. Around every sampled extreme the relative motion is filled in by
+    cubic Hermite interpolation from the snapshots either side; then the most
+    promising of those intervals are integrated again, every body included,
+    with IAS15, which follows the bend of a close encounter exactly.
+    """
+    pos, vel, times = traj.pos, traj.vel, traj.times
+    n = len(pos)
+    seps = [math.sqrt(sum((p[ka][k] - p[kb][k]) ** 2 for k in range(3))) for p in pos]
+    best = min(seps) if closest else max(seps)
+    if n < 2 or len(vel) != n or len(times) != n:
+        return best
+    sign = 1.0 if closest else -1.0
+
+    def rel(i):
+        return ([pos[i][ka][k] - pos[i][kb][k] for k in range(3)],
+                [vel[i][ka][k] - vel[i][kb][k] for k in range(3)])
+    candidates = {}
+    for i in range(n):
+        left = seps[i - 1] if i > 0 else None
+        right = seps[i + 1] if i + 1 < n else None
+        if any(x is not None and sign * x < sign * seps[i] for x in (left, right)):
+            continue                  # not a sampled extreme
+        for k in (i - 1, i):
+            if 0 <= k < n - 1 and k not in candidates and times[k + 1] > times[k]:
+                (r0, v0), (r1, v1) = rel(k), rel(k + 1)
+                candidates[k] = _hermite_extreme(r0, v0, r1, v1, times[k + 1] - times[k],
+                                                 sign)
+    for d in candidates.values():
+        if sign * d < sign * best:
+            best = d
+    if not closest or not candidates or not _replayable(traj):
+        return best
+    # the interpolation can be out by a few per cent in a strong encounter:
+    # integrate again every interval that might hold the true minimum
+    exact = None
+    for k in sorted(candidates, key=lambda q: candidates[q]):
+        if exact is not None and candidates[k] > 1.5 * exact:
+            break
+        try:
+            d = _replay_extreme(traj, k, ka, kb, sign)
+        except Exception:
+            return best
+        exact = d if exact is None else min(exact, d)
+    return min(exact, min(seps)) if exact is not None else best
 
 
 def _teff_color(teff):

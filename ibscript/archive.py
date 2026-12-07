@@ -27,7 +27,18 @@ TAP = "https://exoplanetarchive.ipac.caltech.edu/TAP/sync"
 TABLE = "pscomppars"
 COLUMNS = ("pl_name,hostname,pl_letter,pl_orbper,pl_orbsmax,pl_orbeccen,"
            "pl_orbincl,pl_orblper,pl_tranmid,pl_orbtper,pl_bmasse,pl_rade,"
-           "st_mass,st_rad,st_teff,st_lum,sy_dist,discoverymethod")
+           "st_mass,st_rad,st_teff,st_lum,sy_dist,discoverymethod,"
+           "pl_orbpererr1,pl_orbpererr2,pl_orbsmaxerr1,pl_orbsmaxerr2,"
+           "pl_orbeccenerr1,pl_orbeccenerr2,pl_orbinclerr1,pl_orbinclerr2,"
+           "pl_orblpererr1,pl_orblpererr2,pl_tranmiderr1,pl_tranmiderr2,"
+           "pl_bmasseerr1,pl_bmasseerr2,pl_radeerr1,pl_radeerr2,"
+           "st_masserr1,st_masserr2")
+
+# what `from archive "X" with uncertainties` draws, within (low, high)
+UNCERTAIN = (("pl_orbper", 0.0, None), ("pl_orbsmax", 0.0, None),
+             ("pl_orbeccen", 0.0, 0.99), ("pl_orbincl", 0.0, 180.0),
+             ("pl_orblper", None, None), ("pl_tranmid", None, None),
+             ("pl_bmasse", 0.0, None), ("pl_rade", 0.0, None))
 
 MEARTH_IN_MSUN = 5.97217e24 / 1.98847e30
 REARTH_IN_AU = 6.371e6 / 1.495978707e11
@@ -65,18 +76,35 @@ def mass_from_radius(r_earth):
 
 def fetch(host, timeout=60, offline=False):
     """Every confirmed planet around `host`, as a list of dicts."""
-    path = os.path.join(cache_dir(), _safe(host.lower()) + ".json")
-    if os.path.exists(path):
+    stem = os.path.join(cache_dir(), _safe(host.lower()))
+    path = stem + ".v2.json"                  # with error bars
+    older = stem + ".json"                    # cached before they were fetched
+
+    def cached(p):
         try:
-            with open(path, encoding="utf-8") as fh:
-                return json.load(fh), True
+            with open(p, encoding="utf-8") as fh:
+                return json.load(fh)
         except Exception:
-            pass
+            return None
+    for p in (path,) + ((older,) if offline or os.environ.get("IBSCRIPT_OFFLINE")
+                        else ()):
+        rows = cached(p) if os.path.exists(p) else None
+        if rows:
+            return rows, True
     if offline or os.environ.get("IBSCRIPT_OFFLINE"):
         raise RuntimeError_("no cached archive data for %r" % host,
                             hint="unset IBSCRIPT_OFFLINE to fetch it once; it is "
                                  "cached after that")
+    try:
+        return _download(host, timeout, path)
+    except RuntimeError_ as exc:
+        rows = cached(older) if os.path.exists(older) else None
+        if rows and "could not reach" in exc.message:
+            return rows, True
+        raise
 
+
+def _download(host, timeout, path):
     query = ("select %s from %s where hostname='%s' order by pl_orbper"
              % (COLUMNS, TABLE, host.replace("'", "''")))
     url = TAP + "?" + urllib.parse.urlencode({"query": query, "format": "csv"})
@@ -132,13 +160,67 @@ def search(text, limit=20, timeout=60):
             for r in csv.DictReader(io.StringIO(body))][:limit]
 
 
-def build(host, rows):
+def _sigma(row, col):
+    hi, lo = row.get(col + "err1"), row.get(col + "err2")
+    errs = [abs(x) for x in (hi, lo) if isinstance(x, (int, float))]
+    return sum(errs) / len(errs) if errs else 0.0
+
+
+def draw(rows, rng):
+    """A copy of the archive rows with every value drawn from a normal
+    distribution of its published (symmetrised) error bar; the star's mass is
+    drawn once for all its planets. Returns (rows, how many values had errors)."""
+    out = [dict(r) for r in rows]
+    count = 0
+
+    def one(value, sigma, low, high):
+        for _ in range(100):
+            x = rng.gauss(value, sigma)
+            if (low is None or x > low) and (high is None or x <= high):
+                return x
+        return min(max(value, low if low is not None else value),
+                   high if high is not None else value)
+    first = rows[0]
+    if first.get("st_mass") and _sigma(first, "st_mass"):
+        m = one(first["st_mass"], _sigma(first, "st_mass"), 0.0, None)
+        count += 1
+        for r in out:
+            r["st_mass"] = m
+    for r, src in zip(out, rows):
+        for col, low, high in UNCERTAIN:
+            s = _sigma(src, col)
+            if col == "pl_orbsmax" and src.get("pl_orbper") and src.get("st_mass"):
+                continue          # follows from the period, below
+            if src.get(col) is not None and s > 0.0:
+                r[col] = one(src[col], s, low, high)
+                count += 1
+        if src.get("pl_orbper") and src.get("st_mass") and src.get("pl_orbsmax"):
+            # the period is what is measured, to a part in a million; the
+            # semi-major axis is inferred from it and the star's mass, so its
+            # error bar is mostly the star's. Drawing the two independently
+            # would scramble the periods, and every resonance with them.
+            m = r["st_mass"] + (r.get("pl_bmasse") or 0.0) * MEARTH_IN_MSUN
+            m0 = src["st_mass"] + (src.get("pl_bmasse") or 0.0) * MEARTH_IN_MSUN
+            # Kepler's third law, scaled from the archive's own nominal a
+            r["pl_orbsmax"] = src["pl_orbsmax"] * (
+                m / m0 * (r["pl_orbper"] / src["pl_orbper"]) ** 2) ** (1.0 / 3.0)
+    return out, count
+
+
+def build(host, rows, rng=None):
     """Turn archive rows into star and planet descriptions in IBScript units.
 
     Returns (star, planets, notes) where notes lists every value that had to be
-    filled in because the archive did not have one.
+    filled in because the archive did not have one. With `rng`, every value
+    with a published error bar is drawn from it first.
     """
     notes = []
+    if rng is not None:
+        rows, count = draw(rows, rng)
+        if not count:
+            notes.append("no error bars in the archive data, so nothing was drawn "
+                         "(data cached by an older IBScript lacks them: delete %s to "
+                         "fetch them)" % cache_dir())
     first = rows[0]
     st_mass = first.get("st_mass")
     if not st_mass:

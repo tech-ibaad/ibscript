@@ -133,7 +133,7 @@ The name is optional. Declaring a new `system` makes it the current one.
 | `epoch "2026-12-06 14:30 UTC"` | the date at t = 0 (or `epoch now`). Catalogue planets and the Moon are put where they were then, and the Earth is turned to that day's sidereal time; see [Dates and satellites](#dates-and-satellites). Without one, the epoch is J2000 |
 | `gas_disc { ... }` | a protoplanetary gas disc: migration, damping and gas drag; see [Gas discs](#gas-discs) |
 | `from population NAME` | fill the system with the stars of a `population` (see below) |
-| `from archive "TRAPPIST-1"` | build the host star and every confirmed planet from the NASA Exoplanet Archive; cached, and it tells you which values it had to fill in |
+| `from archive "TRAPPIST-1"` | build the host star and every confirmed planet from the NASA Exoplanet Archive; cached, and it tells you which values it had to fill in. Add `with uncertainties` to draw them from their error bars in each `repeat` trial |
 
 If any body is `fixed`, the frame becomes `origin` automatically.
 
@@ -163,6 +163,7 @@ Properties may appear in any order, separated by `;`, `,` or newlines.
 | `j3` … `j6` | higher zonal harmonics, unnormalised and referred to the body's `radius`; `j3` makes a field pear-shaped, north against south |
 | `c22`, `s22` | the sectoral harmonic: the equator is an ellipse, not a circle. It turns with the body's `rotation` from its prime meridian |
 | `gravity earth` | load a published field — `earth` (EGM2008, J2–J6, C22, S22), `moon` (GRAIL), `mars` (GMM-3), `jupiter` (Juno), `saturn` (Cassini) — rescaled to the body's `radius`, which must come first. Explicit `j2`… after it still win |
+| `clones 100` | add 100 massless copies, `Name_1`…, each with its own draw of every `x +- sigma` in the body. See [Measured values](#measured-values-x---sigma) |
 | `kerr 0.9` | a black hole's dimensionless spin χ = Jc / (GM²), 0 to 1, about its `pole`; it drags the frames round it (aliases `chi`, `spin_parameter`) |
 | `pole (0, 0, 1)` | spin axis for `j2` (aliases `spin_axis`, `axis`); normalised for you, defaults to +z |
 | `appearance rocky` | how the 3D renderer should draw it: `star`, `rocky`, `gas`, `ice`, `moon` (aliases `look`, `type`). Inferred from mass and luminosity when omitted |
@@ -1344,7 +1345,7 @@ a `collect` row worth having:
 | `max_e(N)`, `min_e(N)`, `final_e(N)` | eccentricity extremes of body N over the run |
 | `max_a(N)`, `min_a(N)`, `final_a(N)` | semi-major axis extremes |
 | `max_i(N)`, `final_i(N)` | inclination extremes |
-| `min_separation(A, B)`, `max_separation(A, B)` | closest and furthest approach |
+| `min_separation(A, B)`, `max_separation(A, B)` | closest and furthest approach over the run, between snapshots too: the closest is found by integrating again around each candidate, so it does not depend on `sample` |
 | `megno()`, `lyapunov_time()` | after a `report chaos` |
 | `steps()`, `evaluations()`, `wall()` | how much work the integrator did |
 | `stopped()` | 1 if an `until` condition ended the run early |
@@ -1373,6 +1374,7 @@ declared:
 | `fragments()` | how many bodies collisions have made |
 | `radius(A)`, `luminosity(A)` | a body's radius and luminosity now (they change for an evolving star) |
 | `node(A [, B])` | the longitude of A's ascending node about B |
+| `clones(A)` | the names of A's clones still in the system, as a list |
 | `merger_time(A [, B])` | how long gravitational waves take to bring A and B together from their orbit now (Peters 1964); infinite if unbound |
 
 Body names may be written bare, `max_e(Inner)`, or quoted, `max_e("Inner")`. A
@@ -1662,6 +1664,52 @@ one process or in many, whatever order the trials finish in, and however many
 random numbers the trials before it used. Randomness inside a sweep does not
 disturb the numbers drawn after it. A `population` with no `seed` of its own
 takes one from the script's seed, if there is one.
+
+### Measured values: `x +- sigma`
+
+A value with an error bar is written `x +- sigma` (or `x ± sigma`):
+
+```ibscript
+body b { mass 1.27 Mjup +- 0.09 Mjup; orbit Star { period 4.2308 day +- 4e-5 day; e 0.013 +- 0.012 } }
+```
+
+Outside a trial it is just `x`, so the script runs on the measured values as
+before. In a `repeat` trial, or while a body's `clones` are being made, every
+`x +- sigma` is drawn afresh from a normal distribution of that width: the
+spread of what the trials find is the uncertainty that the error bars put on
+the answer. The two sides must have the same units. `+-` binds more loosely
+than `+` and `-`, so `1 + 2 +- 0.5` is 3 ± 0.5 (write `a + -b`, with a space,
+for a plus followed by a minus).
+
+Masses, radii, eccentricities, semi-major axes and periods cannot be negative:
+for those, the draw is cut off at zero, so `e 0.01 +- 0.05` never gives an
+impossible orbit. A mass or eccentricity drawn this way is no longer centred
+exactly on `x`; if that matters, the error bar is too wide for a Gaussian.
+
+**Clones.** `clones N` on a body adds N massless copies of it, `Name_1` to
+`Name_N`, each with its own draw of every `x +- sigma` in the body. They feel
+everything and pull on nothing, as impact monitoring follows the "virtual
+asteroids" spread over an orbit's uncertainty. `clones(Name)` is the list of
+their names (without any that have since merged), to loop over:
+
+```ibscript
+body Rock { mass 0 kg; clones 100
+            orbit Sun { a 1.12 AU +- 2e-5 AU; e 0.11 +- 1e-5; anomaly 135 deg } }
+...
+for c in clones(Rock) {
+  collect c, min_separation(c, Earth) into "virtual.csv"
+}
+```
+
+**Real error bars.** `from archive "TRAPPIST-1" with uncertainties` draws the
+star's mass and each planet's period, eccentricity, inclination, argument of
+periastron, transit time, mass and radius from the archive's own error bars
+in each trial (and is the published system outside one). A semi-major axis is
+not drawn by itself: it follows the drawn period and star mass by Kepler's
+third law, since that is how it was measured, and drawing the two separately
+would scramble the periods and every resonance between them.
+`examples/30_uncertainty.ibs` has virtual asteroids and a Monte Carlo over
+masses.
 
 ---
 

@@ -354,8 +354,14 @@ class Parser:
                 self.next()
                 self.eat_word("archive", "catalogue", "catalog")
                 tok = self.expect_string("a host star name, e.g. \"TRAPPIST-1\"")
+                uncertain = False
+                if self.eat_word("with"):
+                    if not self.eat_word("uncertainties", "errors", "error_bars"):
+                        self.error("expected `with uncertainties` after the host name",
+                                   self.peek())
+                    uncertain = True
                 return A.Prop(line=t.line, col=t.col, key="from_archive", value=None,
-                              extra={"name": tok.value})
+                              extra={"name": tok.value, "uncertain": uncertain})
             self.eat_word("population", "cluster")
             name = self.expect_ident("a population name")
             return A.Prop(line=t.line, col=t.col, key="from_population", value=None,
@@ -1484,11 +1490,24 @@ class Parser:
         return self.comparison()
 
     def comparison(self):
-        left = self.additive()
+        left = self.uncertain()
         while self.peek().is_op("<", ">", "<=", ">=", "==", "!="):
             op = self.next()
-            right = self.additive()
+            right = self.uncertain()
             left = A.Binary(line=op.line, col=op.col, op=op.text, left=left, right=right)
+        return left
+
+    def uncertain(self):
+        """`value +- sigma` (or `value \u00b1 sigma`): a measured value. It is the
+        value itself, except in a `repeat` trial or a body's clones, where it is
+        drawn from a normal distribution."""
+        left = self.additive()
+        if self.peek().is_op("+-", "\u00b1"):
+            op = self.next()
+            right = self.additive()
+            left = A.Binary(line=op.line, col=op.col, op="+-", left=left, right=right)
+            if self.peek().is_op("+-", "\u00b1"):
+                self.error("a value has one uncertainty: `x +- sigma`", self.peek())
         return left
 
     def additive(self):

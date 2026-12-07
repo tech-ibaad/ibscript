@@ -15,6 +15,11 @@ running under every later 1.x.
   `ias15`.
 
 ### Fixed
+- `min_separation` took the closest snapshot, which could miss a close
+  approach by far more than its size (a day's sampling at 10 km/s is
+  900,000 km). It now interpolates between snapshots and integrates the
+  system again around each candidate: the result no longer depends on
+  `sample`.
 - `relativity` treated every body as a test mass of the heaviest one, which
   is right for planets but overstated the periastron advance of two
   comparable masses (5.6 instead of 4.23 deg/yr for the Hulse–Taylor
@@ -40,6 +45,13 @@ running under every later 1.x.
   below the strongest no longer sets the step.
 
 ### Added
+- Measured values: `x +- sigma` (or `x ± sigma`) is `x`, except in a
+  `repeat` trial or a body's clones, where it is drawn from a normal
+  distribution (cut off at zero for masses, radii, eccentricities, semi-major
+  axes and periods). `clones N` on a body adds N massless "virtual" copies
+  with their own draws, listed by `clones(Body)`. `from archive "X" with
+  uncertainties` draws from the archive's published error bars, keeping each
+  semi-major axis consistent with its period. `examples/30_uncertainty.ibs`.
 - Strong gravity: `gravitational_waves` in a system adds 2.5PN radiation
   reaction between every massive pair, so binaries shrink and merge at
   Peters' rate; `kerr` on a body (a black hole's spin) and `frame_dragging`

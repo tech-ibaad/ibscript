@@ -4485,6 +4485,186 @@ class TestStrongGravity(unittest.TestCase):
             self.assertIn(msg, str(cm.exception))
 
 
+class TestUncertainties(unittest.TestCase):
+    """`x +- sigma`, drawn in `repeat` trials and in a body's clones."""
+
+    def test_nominal_outside_a_trial(self):
+        i = run('let a = 2.5 AU +- 0.1 AU\nlet b = 3 ± 0.5\nlet c = 1 + 2 +- 0.5 * 2')
+        self.assertAlmostEqual(run_value(i, "a / 1 AU"), 2.5)
+        self.assertEqual(run_value(i, "b"), 3.0)
+        self.assertEqual(run_value(i, "c"), 3.0)          # +- binds loosest
+        # comparisons still work around it
+        self.assertEqual(run_value(i, "a > 2 AU +- 1 AU"), 1.0)
+
+    def test_drawn_in_each_trial(self):
+        with tempfile.TemporaryDirectory() as d:
+            run('seed 3\nrepeat 2000 {\n  collect 10 +- 2 into "x.csv"\n}\n', out_dir=d)
+            with open(os.path.join(d, "x.csv")) as fh:
+                xs = [float(r[0]) for r in list(csv_reader(fh))[1:]]
+        mean = sum(xs) / len(xs)
+        sd = math.sqrt(sum((x - mean) ** 2 for x in xs) / (len(xs) - 1))
+        self.assertAlmostEqual(mean / 10, 1.0, delta=0.01)
+        self.assertAlmostEqual(sd / 2, 1.0, delta=0.05)
+
+    def test_masses_and_eccentricities_stay_positive(self):
+        # 2 +- 3: a third of a plain normal draw would be negative
+        src = ('seed 1\nrepeat 60 {\n  system "S" {\n    body Star { mass 1 Msun }\n'
+               '    body P { mass 2 Mearth +- 3 Mearth; radius 1 Rearth +- 2 Rearth\n'
+               '             orbit Star { a 1 AU +- 2 AU; e 0.05 +- 0.2 } }\n  }\n'
+               '  collect mass(P) / 1 Mearth, eccentricity(P) into "m.csv"\n}\n'
+               'let x = -1 +- 5\n')
+        with tempfile.TemporaryDirectory() as d:
+            run(src, out_dir=d)
+            with open(os.path.join(d, "m.csv")) as fh:
+                rows = [[float(x) for x in r] for r in list(csv_reader(fh))[1:]]
+        self.assertEqual(len(rows), 60)
+        self.assertTrue(all(m >= 0 and e >= 0 for m, e in rows))
+        # elsewhere a draw may be negative
+        with tempfile.TemporaryDirectory() as d:
+            run('seed 1\nrepeat 200 {\n  collect 0.5 +- 1 into "x.csv"\n}\n', out_dir=d)
+            with open(os.path.join(d, "x.csv")) as fh:
+                xs = [float(r[0]) for r in list(csv_reader(fh))[1:]]
+        self.assertTrue(any(x < 0 for x in xs))
+
+    def test_trials_reproducible_across_processes(self):
+        body = ' {\n  collect trial, 5 +- 1 into "%s"\n}\n'
+        with tempfile.TemporaryDirectory() as d:
+            run('seed 9\nrepeat 8 parallel 3' + body % "p.csv" + 'repeat 8' + body % "s.csv",
+                out_dir=d)
+            with open(os.path.join(d, "p.csv")) as a, open(os.path.join(d, "s.csv")) as b:
+                self.assertEqual(a.read(), b.read())
+
+    def test_errors(self):
+        for src, msg in (('let x = 1 AU +- 1 s', "different units"),
+                         ('let x = 1 +- -1', "zero or more"),
+                         ('let x = 1 +- 1 +- 1', "one uncertainty"),
+                         ('let x = "a" +- 1', "two numbers")):
+            with self.assertRaises(IBScriptError, msg=src) as cm:
+                run(src)
+            self.assertIn(msg, str(cm.exception))
+
+    def _clones(self, n, extra=""):
+        return ('seed 11\nsystem "S" {\n  body Sun { mass 1 Msun }\n'
+                '  body Rock { mass 1e-12 Msun; clones %d; orbit Sun { a 1.5 AU +- 0.001 AU; '
+                'e 0.2 +- 0.01%s } }\n}\n' % (n, extra))
+
+    def test_clones(self):
+        i = run(self._clones(50))
+        names = [b.name for b in i.system.bodies]
+        self.assertEqual(names[:4], ["Sun", "Rock", "Rock_1", "Rock_2"])
+        self.assertEqual(len(names), 52)
+        rock = i.system.by_name("Rock")
+        self.assertGreater(rock.mass, 0)
+        self.assertTrue(all(i.system.by_name("Rock_%d" % k).mass == 0 for k in range(1, 51)))
+        self.assertEqual(run_value(i, "len(clones(Rock))"), 50.0)
+        # the nominal body sits at the nominal values; the clones spread around them
+        a = [run_value(i, 'semimajor("%s")' % n) for n in names[2:]]
+        self.assertAlmostEqual(run_value(i, "semimajor(Rock)"), 1.5, places=9)
+        mean = sum(a) / len(a)
+        sd = math.sqrt(sum((x - mean) ** 2 for x in a) / (len(a) - 1))
+        self.assertAlmostEqual(mean, 1.5, delta=0.0006)
+        self.assertAlmostEqual(sd / 0.001, 1.0, delta=0.3)
+        # the same seed makes the same clones
+        j = run(self._clones(50))
+        self.assertEqual([b.position for b in i.system.bodies],
+                         [b.position for b in j.system.bodies])
+
+    def test_clones_spread_along_the_orbit(self):
+        # an error in a puts each clone on a slightly different period, so the
+        # cloud stretches along the orbit in proportion to time
+        i = run(self._clones(30) + 'simulate 50 yr using ias15 sample 10 yr\n'
+                'let far = 0 AU\nfor c in clones(Rock) {\n'
+                '  let far = max(far, separation(c, Rock))\n}\n')
+        # da = 1e-3 AU -> dn/n = 1e-3; 27 orbits -> about 0.17 rad * a for 1 sigma
+        self.assertGreater(run_value(i, "far / 1 AU"), 0.1)
+
+    def test_clone_errors(self):
+        for src, msg in (
+                ('system "S" { body Sun { mass 1 Msun }\n body R { mass 0 kg; clones 3; '
+                 'orbit Sun { a 1 AU } } }', "no uncertain value"),
+                ('system "S" { body Sun { mass 1 Msun }\n body R { mass 0 kg; clones 0; '
+                 'orbit Sun { a 1 AU +- 0.1 AU } } }', "at least 1"),
+                ('system "S" { body Sun { mass 1 Msun }\n body R { mass 0 kg; clones 2; '
+                 'orbit Sun { a 1 AU +- 0.1 AU } }\n body R_1 { mass 0 kg; '
+                 'orbit Sun { a 2 AU } } }', "taken"),
+                ('system "S" { body Sun { mass 1 Msun } }\nlet x = clones(Sun)', "no clones")):
+            with self.assertRaises(IBScriptError, msg=src) as cm:
+                run(src)
+            self.assertIn(msg, str(cm.exception))
+
+    def test_closest_approach_between_samples(self):
+        # two massless bodies pass 1000 km apart at 10 km/s; samples a day
+        # apart straddle the moment without coming near it
+        i = run('system "S" {\n  frame origin\n'
+                '  body A { mass 1 kg; at (0 km, 0 km, 0 km); velocity (0 km/s, 0 km/s, 0 km/s) }\n'
+                '  body B { mass 0 kg; at (-3.3e6 km, 1000 km, 0 km); '
+                'velocity (10 km/s, 0 km/s, 0 km/s) }\n}\n'
+                'simulate 8 day using rk4 step 1 hr sample 1 day\n')
+        self.assertAlmostEqual(run_value(i, "min_separation(A, B) / 1 km"), 1000.0, delta=1.0)
+        self.assertGreater(run_value(i, "separation(A, B) / 1 km"), 3e6)
+
+    def test_archive_cache_without_error_bars_still_works_offline(self):
+        from ibscript import archive
+        import json as _json
+        with tempfile.TemporaryDirectory() as d:
+            saved = {k: os.environ.get(k) for k in ("IBSCRIPT_CACHE", "IBSCRIPT_OFFLINE")}
+            os.environ["IBSCRIPT_CACHE"] = d
+            os.environ["IBSCRIPT_OFFLINE"] = "1"
+            try:
+                old = [{"pl_name": "Q b", "pl_letter": "b", "pl_orbper": 3.0}]
+                with open(os.path.join(archive.cache_dir(), "q_1.json"), "w") as fh:
+                    _json.dump(old, fh)
+                rows, cached = archive.fetch("Q-1")
+                self.assertEqual((rows, cached), (old, True))
+                newer = [dict(old[0], pl_orbpererr1=0.1)]
+                with open(os.path.join(archive.cache_dir(), "q_1.v2.json"), "w") as fh:
+                    _json.dump(newer, fh)
+                self.assertEqual(archive.fetch("Q-1")[0], newer)
+            finally:
+                for k, v in saved.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+    def test_archive_draws(self):
+        from ibscript import archive
+        import random
+        rows = [{"pl_name": "X b", "pl_letter": "b", "pl_orbper": 10.0, "pl_orbpererr1": 0.1,
+                 "pl_orbpererr2": -0.1, "pl_orbeccen": 0.01, "pl_orbeccenerr1": 0.05,
+                 "pl_orbeccenerr2": -0.05, "pl_bmasse": 5.0, "pl_bmasseerr1": 1.0,
+                 "pl_bmasseerr2": -1.0, "st_mass": 0.5, "st_masserr1": 0.05,
+                 "st_masserr2": -0.05, "pl_orbincl": 89.9, "pl_orbinclerr1": 0.5,
+                 "pl_orbinclerr2": -0.5},
+                {"pl_name": "X c", "pl_letter": "c", "pl_orbper": 20.0, "st_mass": 0.5,
+                 "st_masserr1": 0.05, "st_masserr2": -0.05}]
+        rng = random.Random(1)
+        es, ms = [], []
+        for _ in range(500):
+            out, count = archive.draw(rows, rng)
+            self.assertEqual(out[0]["st_mass"], out[1]["st_mass"])
+            self.assertEqual(out[1]["pl_orbper"], 20.0)      # no error bar: kept
+            self.assertTrue(0.0 <= out[0]["pl_orbeccen"] <= 0.99)
+            self.assertLessEqual(out[0]["pl_orbincl"], 180.0)
+            es.append(out[0]["pl_orbeccen"])
+            ms.append(out[0]["pl_bmasse"])
+            self.assertEqual(count, 5)
+        self.assertAlmostEqual(sum(ms) / len(ms), 5.0, delta=0.15)
+        # a semi-major axis with a period follows it and the star's mass by
+        # Kepler's third law, rather than being drawn on its own
+        rows[0].update({"pl_orbsmax": 0.07, "pl_orbsmaxerr1": 0.01, "pl_orbsmaxerr2": -0.01})
+        out, _ = archive.draw(rows, rng)
+        m = lambda r: r["st_mass"] + r["pl_bmasse"] * 3.00349e-6
+        self.assertAlmostEqual(out[0]["pl_orbsmax"] ** 3 / (m(out[0]) * out[0]["pl_orbper"] ** 2),
+                               0.07 ** 3 / (m(rows[0]) * 100.0), places=12)
+        self.assertEqual(rows[0]["pl_orbper"], 10.0)         # the input is untouched
+        star, planets, notes = archive.build("X", rows, random.Random(2))
+        self.assertEqual(len(planets), 2)
+        _, _, notes = archive.build("X", [{"pl_name": "X b", "pl_letter": "b",
+                                           "pl_orbper": 3.0}], random.Random(2))
+        self.assertTrue(any("no error bars" in n for n in notes))
+
+
 def run_value(interp, expr):
     from ibscript.parser import Parser
     return interp.eval(Parser(expr).expression()).value

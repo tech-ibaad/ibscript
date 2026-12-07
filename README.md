@@ -136,6 +136,7 @@ ibs validate               # check this install against classic problems
 | `27_dying_star.ibs` | planets around a star turning into a white dwarf: inner orbits widen as the star loses mass, outer ones turn eccentric |
 | `28_oort_cloud.ibs` | the Galaxy's tide and passing stars stir the Oort cloud over 30 Myr; Gliese 710's coming flyby |
 | `29_black_holes.ibs` | strong gravity: two black holes inspiral and merge on time, the Hulse–Taylor pulsar's 3.5 m/yr decay, and Lense–Thirring precession round a spinning hole |
+| `30_uncertainty.ibs` | error bars carried into predictions: 100 virtual asteroids at a close approach to the Earth, and a Monte Carlo over planet masses |
 
 ## Three dimensions
 

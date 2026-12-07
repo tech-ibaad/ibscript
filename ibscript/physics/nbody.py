@@ -1170,6 +1170,37 @@ def _note_masses(traj):
         0.0 if k in traj.gone else traj.masses[k] for k in range(len(traj.names)))))
 
 
+def subset_force(force, keep):
+    """The force model restricted to the bodies `keep` (indices, in order),
+    renumbered 0, 1, ... in that order. Returns None if a force cannot be
+    carried over (an extra whose source was left out)."""
+    index = {k: j for j, k in enumerate(keep)}
+    kept = set(keep)
+    extras = []
+    for e in force.extras:
+        r = e.remap(index)
+        if r is None:
+            return None
+        extras.append(r)
+    tidal, spins = [], []
+    for entry, spin in zip(force.tidal, force.spins):
+        if entry[0] in kept:
+            tidal.append((index[entry[0]],) + tuple(entry[1:]))
+            spins.append(list(spin))
+    return ForceModel([force.masses[k] for k in keep], softening=force.softening,
+                      oblate=[(index[e[0]],) + tuple(e[1:]) for e in force.oblate
+                              if e[0] in kept],
+                      gr_sources=[index[s] for s in force.gr_sources if s in kept],
+                      potentials=force.potentials,
+                      betas={index[k]: v for k, v in force.betas.items() if k in kept},
+                      light_sources=[index[s] for s in force.light_sources if s in kept],
+                      frozen=[force.frozen[k] for k in keep],
+                      tree=force.tree, tidal=tidal, spins=spins, extras=extras,
+                      occulters=[(index[o], r) for o, r in force.occulters if o in kept],
+                      source_radii={index[s]: r for s, r in force.source_radii.items()
+                                    if s in kept})
+
+
 def _rebuild(traj, stepper, force, newp, newv, removed=None, added=0):
     """Rebuild the forces and restart the integrator after bodies were
     removed (slot `removed`) or `added` at the end."""

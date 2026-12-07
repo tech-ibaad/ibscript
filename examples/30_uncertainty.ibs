@@ -1,0 +1,56 @@
+# Uncertainty: what the error bars on a measurement do to a prediction.
+#
+# No orbit is known exactly. Write a measured value with its error bar,
+# `x +- sigma` (or `x ± sigma`), and it is the measured value as usual; but in
+# a `repeat` trial, or in a body's clones, each use draws a fresh value from a
+# normal distribution of that width. The spread of the results is the
+# uncertainty of the prediction.
+
+seed 2029
+
+# --- virtual asteroids ----------------------------------------------------
+# Impact monitoring (NASA's Sentry, ESA's NEOCC) follows not one asteroid but
+# a cloud of "virtual asteroids" spread over the uncertainty of its orbit.
+# Errors of a few thousand kilometres in a grow into a cloud stretched along
+# the whole orbit, because each clone has a slightly different period.
+system "Virtual asteroids" {
+  body Sun   { mass 1 Msun }
+  body Earth { mass 1 Mearth; radius 6371 km; orbit Sun { a 1 AU } }
+  body Rock  { mass 0 kg; clones 100
+               orbit Sun { a 1.12 AU +- 2e-5 AU; e 0.11 +- 1e-5; i 0.5 deg +- 1e-3 deg
+                           node 0 deg; periapsis 0 deg; anomaly 135 deg } }
+}
+simulate 40 yr using ias15 sample 0.01 yr
+let nominal = min_separation(Rock, Earth)
+let closer = 0
+let nearest = 1 AU
+let farthest = 0 AU
+for c in clones(Rock) {
+  let d = min_separation(c, Earth)
+  let nearest = min(nearest, d)
+  let farthest = max(farthest, d)
+  if d < nominal {
+    let closer = closer + 1
+  }
+}
+print "the nominal orbit passes {nominal in km:.0f} from the Earth"
+print "the virtual asteroids pass between {nearest in km:.0f} and {farthest in km:.0f}"
+print "{closer} of {len(clones(Rock))} pass closer than the nominal orbit does"
+plot separation of Rock, Earth title "The nominal orbit's distance from the Earth" into "out/virtual_nominal.svg"
+
+# --- a Monte Carlo over masses and orbits -------------------------------
+# Two giant planets whose masses are poorly known, as from radial velocities
+# with an unknown inclination: how often does the pair survive?
+repeat 24 parallel 4 {
+  system "Pair" {
+    body Star { mass 1 Msun +- 0.05 Msun }
+    body b    { mass 2 Mjup +- 0.8 Mjup; orbit Star { a 1 AU; e 0.05 +- 0.03 } }
+    body c    { mass 2 Mjup +- 0.8 Mjup; orbit Star { a 1.42 AU +- 0.03 AU; e 0.05 +- 0.03; anomaly 180 deg } }
+  }
+  simulate 300 yr step 0.01 yr using hybrid until separation(b, c) < 0.05 AU or unbound(c) or unbound(b)
+  let mass_b = mass(b) / 1 Mjup
+  let mass_c = mass(c) / 1 Mjup
+  let a_c = semimajor(c, Star) / 1 AU
+  let lost = stopped()
+  collect trial, mass_b, mass_c, a_c, lost into "out/pair_survival.csv"
+}

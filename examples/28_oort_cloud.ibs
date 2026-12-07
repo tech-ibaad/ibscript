@@ -1,0 +1,47 @@
+# The Oort cloud, and the Galaxy that stirs it.
+#
+# Comets far from the Sun are held so loosely that the Galaxy itself shapes
+# their orbits. The galactic tide - the difference between the Galaxy's pull
+# on a comet and on the Sun, mostly the disc's pull toward its mid-plane -
+# slowly trades a comet's eccentricity against its inclination, over hundreds
+# of millions of years at 10,000 AU and a few million at 50,000. Stars passing
+# within a parsec or so, a dozen every million years, kick them at random.
+# Between them they send a trickle of comets into the planetary region: the
+# long-period comets we see.
+
+system "Oort cloud" {
+  galactic_tide                         # rho0 = 0.1 Msun/pc^3, Oort constants A, B
+  passing_stars { within 1 pc; seed 2026 }
+  body Sun { mass 1 Msun }
+  body C1  { mass 0 kg; orbit Sun { a 20000 AU; e 0.8; i 30 deg; node 40 deg; periapsis 60 deg } }
+  body C2  { mass 0 kg; orbit Sun { a 30000 AU; e 0.8; i 60 deg; node 120 deg; periapsis 30 deg } }
+  body C3  { mass 0 kg; orbit Sun { a 40000 AU; e 0.8; i 80 deg; node 200 deg; periapsis 130 deg } }
+  body C4  { mass 0 kg; orbit Sun { a 50000 AU; e 0.8; i 110 deg; node 280 deg; periapsis 230 deg } }
+  body C5  { mass 0 kg; orbit Sun { a 60000 AU; e 0.8; i 140 deg; node 330 deg; periapsis 300 deg } }
+}
+# WHFast is the tool for orbits this long and slow. With a fixed step, each
+# passing star gives one instant kick (the impulse approximation); IAS15 would
+# follow every passage as a force, a hundred times more slowly.
+simulate 30 Myr step 10 kyr using whfast sample 100 kyr
+report forces
+
+# the closest each came to the Sun (perihelion, a (1 - e), at its smallest)
+for c in ["C1", "C2", "C3", "C4", "C5"] {
+  print "{c}: a = {semimajor(c) in AU:.0f}, perihelion now {semimajor(c) * (1 - eccentricity(c)) in AU:.0f}, lowest {min_a(c) * (1 - max_e(c)) in AU:.0f}{if(unbound(c), \"  (escaped)\", \"\")}"
+}
+plot eccentricity of C1, C3, C5 title "The Galaxy pumps Oort-cloud eccentricities" into "out/oort_eccentricity.svg"
+
+# --- one star, by design -------------------------------------------------
+# Gliese 710, a star of about 0.65 solar masses, will pass some 10,000 AU
+# from the Sun in 1.3 million years at 14 km/s (Bailer-Jones et al. 2018, from
+# Gaia) - through the outer cloud.
+system "Gliese 710" {
+  flyby { mass 0.65 Msun; closest 10500 AU; speed 14 km/s; at 1.3 Myr
+          from (0.3, -1, 0.2) }
+  body Sun  { mass 1 Msun }
+  body Near { mass 0 kg; orbit Sun { a 12000 AU; e 0.1; anomaly 0 deg } }
+  body Far  { mass 0 kg; orbit Sun { a 40000 AU; e 0.1; anomaly 180 deg } }
+}
+let e0 = eccentricity(Near)
+simulate 3 Myr using ias15 sample 10 kyr
+print "after Gliese 710: Near's eccentricity {e0:.2f} -> {eccentricity(Near):.2f}, Far's -> {eccentricity(Far):.2f}"

@@ -115,6 +115,9 @@ class SystemDef:
         self.epoch_jd = 2451545.0      # TDB Julian date at t = 0: J2000 unless set
         self.epoch_explicit = False    # set by `epoch`, an ephemeris, or a TLE
         self.gas_disc = None           # settings of a `gas_disc { }`, resolved
+        self.galactic_tide = None      # settings of `galactic_tide`, resolved
+        self.passing_stars = None      # settings of `passing_stars { }`
+        self.flybys = []               # stars by design: (mass, b, v, t0)
 
     def by_name(self, name):
         for b in self.bodies:
@@ -2051,6 +2054,16 @@ class Interpreter(WorldsMixin):
                 if sysdef.gas_disc is not None:
                     self.fail("a system has one gas disc", opt)
                 sysdef.gas_disc = self.build_gas_disc(opt)
+            elif opt.key == "galactic_tide":
+                if sysdef.galactic_tide is not None:
+                    self.fail("the galactic tide is given twice", opt)
+                sysdef.galactic_tide = self.build_tide(opt)
+            elif opt.key == "passing_stars":
+                if sysdef.passing_stars is not None:
+                    self.fail("`passing_stars` is given twice", opt)
+                sysdef.passing_stars = self.build_passing(opt)
+            elif opt.key == "flyby":
+                sysdef.flybys.append(self.build_flyby(opt))
             elif opt.key == "epoch":
                 if sysdef.epoch_explicit:
                     self.fail("the system's date is given twice", opt)
@@ -2073,6 +2086,7 @@ class Interpreter(WorldsMixin):
                                "potential NAME { }, tides via a body's k2, "
                                "ephemeris horizons at \"YYYY-MM-DD\", "
                                "epoch \"YYYY-MM-DD hh:mm UTC\", gas_disc { }, "
+                               "galactic_tide, passing_stars { }, flyby { }, "
                                "from population NAME, from archive \"HOST\"")
         if sysdef.ephemeris and sysdef.epoch_explicit:
             self.fail("give the date once: `ephemeris horizons at DATE` sets the epoch "
@@ -2357,6 +2371,82 @@ class Interpreter(WorldsMixin):
         if spec["r_in"] >= spec["r_out"]:
             self.fail("the disc's inner edge must lie inside its outer edge", opt)
         return spec
+
+    def _block_values(self, opt, fields, what):
+        """`key value` lines of a block, checked against `fields`: key ->
+        (name, dims); `around NAME` is kept as "star"."""
+        out = {}
+        for p in opt.extra["props"]:
+            if p.key == "around":
+                out["star"] = p.extra["name"]
+                continue
+            field = fields.get(p.key)
+            if field is None or "flag" in p.extra:
+                self.fail("%s has no setting %r" % (what, p.key), p,
+                          hint="settings: " + ", ".join(sorted(fields)) + ", around")
+            name, dims = field
+            if dims is None:
+                out[name] = self.qv(p.value, None, "the %s of %s" % (p.key, what), p)
+            else:
+                out[name] = self.q(p.value, dims, "the %s of %s" % (p.key, what), p)
+        return out
+
+    def build_tide(self, opt):
+        from .physics import galactic as gal
+        per_time = (0.0, 0.0, -1.0, 0.0, 0.0)
+        got = self._block_values(opt, {
+            "density": ("rho0", DENSITY), "rho0": ("rho0", DENSITY),
+            "local_density": ("rho0", DENSITY),
+            "a": ("A", per_time), "oort_a": ("A", per_time),
+            "b": ("B", per_time), "oort_b": ("B", per_time)}, "the galactic tide")
+        spec = {"rho0": gal.RHO0_DEFAULT, "A": gal.A_DEFAULT, "B": gal.B_DEFAULT,
+                "star": None}
+        spec.update(got)
+        if spec["rho0"] < 0:
+            self.fail("the local density cannot be negative", opt)
+        return spec
+
+    def build_passing(self, opt):
+        from .physics import galactic as gal
+        got = self._block_values(opt, {
+            "within": ("reach", LENGTH), "reach": ("reach", LENGTH),
+            "radius": ("reach", LENGTH),
+            "density": ("density", (-3.0, 0.0, 0.0, 0.0, 0.0)),
+            "star_density": ("density", (-3.0, 0.0, 0.0, 0.0, 0.0)),
+            "dispersion": ("sigma", VELOCITY), "sigma": ("sigma", VELOCITY),
+            "seed": ("seed", DIMLESS)}, "passing_stars")
+        spec = {"reach": gal.PC, "density": gal.STAR_DENSITY, "sigma": gal.SIGMA_V,
+                "seed": None, "star": None}
+        spec.update(got)
+        if not spec["reach"] > 0 or spec["density"] < 0 or not spec["sigma"] > 0:
+            self.fail("passing stars need a positive `within`, `dispersion` and a "
+                      "density that is not negative", opt)
+        if spec["seed"] is None:
+            spec["seed"] = self.rng().randrange(2 ** 31)
+        spec["seed"] = int(spec["seed"])
+        return spec
+
+    def build_flyby(self, opt):
+        from .physics import galactic as gal
+        got = self._block_values(opt, {
+            "mass": ("mass", MASS), "closest": ("closest", LENGTH),
+            "distance": ("closest", LENGTH), "periapsis": ("closest", LENGTH),
+            "speed": ("speed", VELOCITY), "velocity": ("speed", VELOCITY),
+            "at": ("t0", TIME), "time": ("t0", TIME),
+            "from": ("incoming", None), "direction": ("incoming", None),
+            "side": ("offset", None), "toward": ("offset", None)}, "a flyby")
+        for need in ("mass", "closest", "speed", "t0"):
+            if need not in got:
+                self.fail("a flyby needs mass, closest, speed and at (the time of "
+                          "closest approach)", opt)
+        if not (got["mass"] > 0 and got["closest"] > 0 and got["speed"] > 0):
+            self.fail("a flyby's mass, closest approach and speed must be positive", opt)
+        for key in ("incoming", "offset"):
+            if key in got and not any(got[key]):
+                self.fail("a flyby's direction cannot be the zero vector", opt)
+        star = gal.flyby(got["mass"], got["closest"], got["speed"], got["t0"],
+                         got.get("incoming"), got.get("offset"))
+        return {"star": got.get("star"), "flyby": star}
 
     def build_potential(self, opt):
         name = self.POTENTIAL_ALIAS.get(opt.extra["name"], opt.extra["name"])
@@ -3139,8 +3229,10 @@ class Interpreter(WorldsMixin):
         from .physics.spacecraft import Drag, Thrust
         from .physics.disc import GasDisc
         from .physics.nongrav import NonGrav
+        from .physics.galactic import GalacticTide, PassingStars
         doers = [e for e in (traj.force.extras if traj.force else ())
-                 if isinstance(e, (Drag, Thrust, GasDisc, NonGrav))]
+                 if isinstance(e, (Drag, Thrust, GasDisc, NonGrav, GalacticTide,
+                                   PassingStars))]
         if doers or getattr(traj, "evolving", None):
             pass        # an engine or the air changes the energy on purpose
         elif drift > 1e-3:

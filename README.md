@@ -134,6 +134,7 @@ ibs validate               # check this install against classic problems
 | `25_giant_impacts.ibs` | when planets collide: one impact merged, bounced and fragmented; how a faster blow turns accretion into erosion; and a grazing hit-and-run |
 | `26_small_bodies.ibs` | forces that are not gravity: a century of Bennu's Yarkovsky drift, and an outgassing comet, each against a gravity-only shadow |
 | `27_dying_star.ibs` | planets around a star turning into a white dwarf: inner orbits widen as the star loses mass, outer ones turn eccentric |
+| `28_oort_cloud.ibs` | the Galaxy's tide and passing stars stir the Oort cloud over 30 Myr; Gliese 710's coming flyby |
 
 ## Three dimensions
 

@@ -15,6 +15,12 @@ running under every later 1.x.
   `ias15`.
 
 ### Fixed
+- WHFast ignored what an outside force (a galactic `potential`, passing
+  stars) does to the centre of mass: every body felt the whole outside pull
+  rather than its difference from the star's, and the system's centre of mass
+  moved on a straight line.
+- WHFast restarted at a time other than zero (after a merger, a burn, a
+  `continue`) put a moving system back by its velocity times that time.
 - After a run, declaring another system and asking `semimajor(...)` (or any
   state function) of its bodies said there was no such body: they read the
   end of the earlier run. They now read the newest system until it runs.
@@ -29,6 +35,12 @@ running under every later 1.x.
   below the strongest no longer sets the step.
 
 ### Added
+- The Galaxy: `galactic_tide`, `passing_stars { }` (field stars drawn from the
+  local density, velocities and mass function) and `flyby { }` (one star by
+  design) in a system. WHFast gives passing stars as instant kicks (impulse
+  approximation), adaptive integrators as forces.
+  `examples/28_oort_cloud.ibs`: the tide and passing stars stir the Oort
+  cloud; Gliese 710's coming passage.
 - Evolving stars: `age` on a star makes it follow its track through the run,
   losing mass in a Reimers wind calibrated to the white-dwarf mass (or in a
   supernova), so planets' orbits widen adiabatically, turn eccentric or come

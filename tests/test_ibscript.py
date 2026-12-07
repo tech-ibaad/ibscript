@@ -4219,6 +4219,123 @@ class TestEvolvingStars(unittest.TestCase):
         self.assertIn("born with", str(cm.exception))
 
 
+class TestGalaxy(unittest.TestCase):
+    """The galactic tide, passing field stars and flybys."""
+
+    def test_tide_obeys_poisson(self):
+        from ibscript.physics.galactic import GalacticTide, PC
+        t = GalacticTide(0)
+        trace = t.kx + t.ky + t.kz
+        self.assertAlmostEqual(trace / (-4 * math.pi * units.G * t.rho0), 1.0, places=9)
+        period = 2 * math.pi / math.sqrt(4 * math.pi * units.G * 0.1 / PC ** 3) / 1e6
+        self.assertAlmostEqual(period, 83.9, delta=0.5)      # Myr, vertical oscillation
+
+    def test_vertical_tide_keeps_galactic_lz(self):
+        from ibscript.physics.galactic import galactic_axes
+        interp = run('''system "O" {
+  galactic_tide { A 0 km/s/kpc; B 0 km/s/kpc }
+  body Sun   { mass 1 Msun }
+  body Comet { mass 0 kg; orbit Sun { a 30000 AU; e 0.3; i 50 deg } }
+}
+simulate 30 Myr using ias15 tolerance 1e-11 sample 1 Myr
+''')
+        tr = interp.run
+        z = galactic_axes()[2]
+
+        def lz(k):
+            r = [tr.pos[k][1][i] - tr.pos[k][0][i] for i in range(3)]
+            v = [tr.vel[k][1][i] - tr.vel[k][0][i] for i in range(3)]
+            h = (r[1] * v[2] - r[2] * v[1], r[2] * v[0] - r[0] * v[2],
+                 r[0] * v[1] - r[1] * v[0])
+            return sum(a * b for a, b in zip(h, z)), math.sqrt(sum(c * c for c in h))
+        l0, h0 = lz(0)
+        l1, h1 = lz(-1)
+        self.assertAlmostEqual(l1 / l0, 1.0, delta=1e-7)
+        self.assertGreater(abs(h1 / h0 - 1), 1e-3)        # but the orbit does change
+
+    def test_flyby_gives_the_impulse_approximation_kick(self):
+        # a fast, distant star kicks each body by 2 G M / (b v), toward its path
+        interp = run('''system "F" {
+  flyby { mass 1 Msun; closest 1000 AU; speed 50 km/s; at 10000 yr
+          from (0, -1, 0); side (1, 0, 0) }
+  body Sun  { mass 1e-12 Msun }
+  body Dust { mass 0 kg; at (10 AU, 0 AU, 0 AU); velocity (0 AU/yr, 0 AU/yr, 0 AU/yr) }
+}
+simulate 20000 yr using ias15 tolerance 1e-12 sample 1000 yr
+''')
+        tr = interp.run
+        v = 50 * 1000 * units.YR_S / units.AU_M
+        for k, b in ((0, 1000.0), (1, 990.0)):
+            kick = tr.vel[-1][k][0]
+            self.assertAlmostEqual(kick / (2 * units.G / (b * v)), 1.0, delta=2e-3)
+            self.assertLess(abs(tr.vel[-1][k][1]) / kick, 1e-3)
+
+    def test_field_stars_come_at_the_expected_rate(self):
+        import random
+        from ibscript.physics.galactic import sample_encounters, PC, STAR_DENSITY
+        counts = [len(sample_encounters(0, 1e6, PC, random.Random(s))) for s in range(200)]
+        mean = sum(counts) / len(counts)
+        self.assertTrue(10 < mean < 20)          # about a dozen a Myr within 1 pc
+        a = sample_encounters(0, 1e6, PC, random.Random(7))
+        b = sample_encounters(0, 1e6, PC, random.Random(7))
+        self.assertEqual(a, b)
+        for m, bb, vv, t0 in a:
+            self.assertLessEqual(math.sqrt(sum(c * c for c in bb)), PC)
+            self.assertAlmostEqual(sum(x * y for x, y in zip(bb, vv)), 0.0, delta=1e-6 * PC)
+            self.assertTrue(0.08 <= m <= 3.0 and 0 <= t0 <= 1e6)
+
+    def test_whfast_restarts_a_moving_system_in_place(self):
+        # a system drifting through space, continued after a while: WHFast
+        # used to put it back where its centre of mass had been at t = 0
+        src = '''system "Drift" {
+  frame origin
+  body Sun { mass 1 Msun; at (0 AU, 0 AU, 0 AU); velocity (3 AU/yr, 0 AU/yr, 0 AU/yr) }
+  body P   { mass 1e-3 Msun; orbit Sun { a 1 AU } }
+}
+'''
+        one = run(src + "simulate 2 yr step 0.001 yr using whfast\n").run
+        two = run(src + "simulate 1 yr step 0.001 yr using whfast\ncontinue 1 yr\n").run
+        for a, b in zip(one.pos[-1], two.pos[-1]):
+            for x, y in zip(a, b):
+                self.assertAlmostEqual(x, y, delta=1e-6)
+
+    def test_whfast_feels_outside_forces_as_differences(self):
+        # a star passing the Sun and a comet pulls on both; what counts is the
+        # difference, and WHFast (with instant kicks) must agree with IAS15
+        # (which follows the passage as a force)
+        src = '''system "F" {
+  flyby { mass 1 Msun; closest 5000 AU; speed 20 km/s; at 50 kyr; side (0, 1, 0) }
+  body Sun   { mass 1 Msun }
+  body Comet { mass 0 kg; orbit Sun { a 3000 AU; e 0.3 } }
+}
+'''
+        ias = run(src + "simulate 100 kyr using ias15 tolerance 1e-11\n")
+        wh = run(src + "simulate 100 kyr step 100 yr using whfast\n")
+        self.assertIn("instant kick", wh.run.force.describe())
+        for f in ("semimajor(Comet)", "eccentricity(Comet)"):
+            self.assertAlmostEqual(run_value(wh, f) / run_value(ias, f), 1.0, delta=0.01)
+        # the kick really changed the orbit
+        self.assertGreater(abs(run_value(ias, "eccentricity(Comet)") - 0.3), 0.01)
+
+    def test_runs_are_reproducible_and_checked(self):
+        src = '''system "O" {
+  passing_stars { within 0.5 pc; seed 11 }
+  body Sun   { mass 1 Msun }
+  body Comet { mass 0 kg; orbit Sun { a 20000 AU; e 0.5 } }
+}
+simulate 1 Myr using ias15 sample 100 kyr
+'''
+        a, b = run(src), run(src)
+        self.assertEqual(a.run.pos[-1], b.run.pos[-1])
+        self.assertIn("passing star", a.run.force.describe())
+        with self.assertRaises(IBScriptError) as cm:
+            run('system "O" { flyby { mass 1 Msun; closest 1 pc } body Sun { mass 1 Msun } }\n')
+        self.assertIn("needs mass, closest, speed and at", str(cm.exception))
+        with self.assertRaises(IBScriptError) as cm:
+            run('system "O" { galactic_tide { wobble 3 } body Sun { mass 1 Msun } }\n')
+        self.assertIn("no setting", str(cm.exception))
+
+
 def run_value(interp, expr):
     from ibscript.parser import Parser
     return interp.eval(Parser(expr).expression()).value

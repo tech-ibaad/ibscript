@@ -778,6 +778,41 @@ Drag and an engine both change the energy on purpose, so a run with either
 does not warn about energy drift. `examples/22_spacecraft.ibs` puts all three
 together.
 
+### The Galaxy: its tide and passing stars
+
+Far from the Sun - the Oort cloud, wide binaries, a star's distant companions
+- the Galaxy matters. Three system settings bring it in:
+
+```ibscript
+system "Oort cloud" {
+  galactic_tide                                 # or galactic_tide { density 0.1 Msun/pc^3; A 15.3 km/s/kpc; B -11.9 km/s/kpc }
+  passing_stars { within 1 pc; seed 7 }         # field stars, drawn at random
+  flyby { mass 0.65 Msun; closest 10500 AU; speed 14 km/s; at 1.3 Myr
+          from (0.3, -1, 0.2) }                 # one star, by design
+  body Sun   { mass 1 Msun }
+  body Comet { mass 0 kg; orbit Sun { a 30000 AU; e 0.7 } }
+}
+simulate 30 Myr step 10 kyr using whfast
+```
+
+- **`galactic_tide`** is the difference between the Galaxy's pull on a body and
+  on the Sun, from the local density and the Oort constants (defaults:
+  0.1 M☉/pc³, A = 15.3 and B = −11.9 km/s/kpc), with the Galactic plane where
+  it really is relative to the ecliptic.
+- **`passing_stars`** draws field stars passing within `within` (default 1 pc)
+  during each run: about a dozen a million years, with a Kroupa mass function
+  and the local velocities (`density`, `dispersion` to change them). `seed`
+  fixes which; without it they follow the script's `seed`.
+- **`flyby`** is one star: its `mass`, its `closest` approach to the Sun, its
+  `speed`, the time it is closest (`at`), and optionally the direction it
+  comes `from` and the `side` it passes on.
+
+All three act around the heaviest body, or `around NAME`. With a fixed-step
+integrator (WHFast) each passing star gives one instant kick at closest
+approach - the impulse approximation, exact for passages much shorter than the
+orbits they disturb, and independent of the step; adaptive integrators follow
+the passage as a force. `report forces` lists the stars of the last run.
+
 ### Evolving stars
 
 A star with an `age` lives through the run. Its `mass` is the mass it was

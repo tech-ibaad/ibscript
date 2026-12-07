@@ -373,6 +373,20 @@ class Parser:
             return A.Prop(line=t.line, col=t.col, key="potential", value=None,
                           extra={"name": which.text.lower(), "props": props})
 
+        if key in ("galactic_tide", "galaxy_tide", "tide_of_the_galaxy"):
+            props = self.block(self.disc_prop) if self.peek().is_op("{") else []
+            return A.Prop(line=t.line, col=t.col, key="galactic_tide", value=None,
+                          extra={"props": props})
+        if key in ("passing_stars", "stellar_encounters", "field_stars"):
+            props = self.block(self.disc_prop) if self.peek().is_op("{") else []
+            return A.Prop(line=t.line, col=t.col, key="passing_stars", value=None,
+                          extra={"props": props})
+        if key in ("flyby", "passing_star", "encounter"):
+            if not self.peek().is_op("{"):
+                self.error("a flyby needs its star: flyby { mass 0.5 Msun; closest "
+                           "0.1 pc; speed 20 km/s; at 1 Myr }")
+            return A.Prop(line=t.line, col=t.col, key="flyby", value=None,
+                          extra={"props": self.block(self.disc_prop)})
         if key in ("gas_disc", "gas_disk", "disc", "disk", "nebula") and self.peek().is_op("{"):
             return A.Prop(line=t.line, col=t.col, key="gas_disc", value=None,
                           extra={"props": self.block(self.disc_prop)})

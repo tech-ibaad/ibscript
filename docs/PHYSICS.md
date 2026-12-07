@@ -320,6 +320,46 @@ migration is slowed by exactly the Kanagawa factor; a 0.5 m rock at 30 AU
 two super-Earths migrating onto the inner edge lock into 3:2 resonance and stay
 there (example 24).
 
+## The Galaxy
+
+The **galactic tide** acting on a body at r from the Sun, in axes toward the
+Galactic centre (x), along the rotation (y) and to the north Galactic pole
+(z), turning at Ω = A − B with the Sun's orbit (Heisler & Tremaine 1986):
+
+    a_x = (A − B)(3A + B) x,   a_y = −(A − B)² y,   a_z = −[4πGρ₀ + 2(A² − B²)] z
+
+The trace is −4πGρ₀, as Poisson's equation requires (tested), and with
+ρ₀ = 0.1 M☉/pc³ the vertical period is 84 Myr. The axes come from the J2000
+positions of the Galactic centre and north pole, turned into the ecliptic.
+With A = B = 0 only the vertical tide is left, which conserves the angular
+momentum about the Galactic pole: tested to 10⁻⁷ over 30 Myr while the orbit
+itself changes.
+
+**Passing stars** move on straight lines, which is exact enough for the
+distant, fast passages that matter. Field stars are drawn as a Poisson process
+at the rate n π R² ⟨v⟩ at which they cross a sphere of radius R (`within`):
+n = 0.1 pc⁻³, Gaussian velocities of 30 km/s per component less the Sun's
+18 km/s, speeds weighted by v (faster stars come by more often), masses from a
+Kroupa IMF between 0.08 and 3 M☉, closest approaches uniform over the disc of
+radius R. That gives about 15 a Myr within 1 pc; published estimates run from
+about 12 (García-Sánchez et al. 2001) to about 20 (Bailer-Jones et al. 2018,
+from Gaia). Adaptive integrators feel each star as a force while it
+is inside the sphere, fading in and out smoothly over the outer fifth of its
+passage. Fixed-step integrators give instead the impulse approximation,
+Δv = 2GM/(b v) toward the star's path for each body at its own closest
+approach, integrated over the whole line; a flyby test reproduces it to
+2 × 10⁻³ with IAS15, and WHFast with kicks agrees with IAS15 following the
+passage to 1%.
+
+The Galaxy acts on the Sun too, so what moves a comet is the difference. That
+needed two fixes in WHFast, whose democratic heliocentric coordinates assumed
+the centre of mass drifts uniformly: an outside acceleration now moves the
+centre of mass and only its difference reaches each body (before, a passing
+star pulled a comet with its full force, and a system in a galactic
+`potential` kept its centre of mass on a straight line); and a restart at
+t > 0 now leaves a moving system where it is (it used to jump back by its
+velocity times t).
+
 ## Evolving stars
 
 A body with an `age` follows `stellar.state_at`'s track (the same analytic

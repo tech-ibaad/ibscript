@@ -468,6 +468,42 @@ def build_force(system, softening=0.0, relativity=False, potentials=(),
     disc = getattr(system, "gas_disc", None)
     if disc:
         extras.append(_gas_disc(disc, bodies, masses))
+    tide = getattr(system, "galactic_tide", None)
+    passing = getattr(system, "passing_stars", None)
+    flybys = getattr(system, "flybys", None) or []
+    if tide or passing or flybys:
+        from .galactic import GalacticTide, PassingStars
+
+        def reference(name, what):
+            if name is None:
+                return max(range(len(bodies)), key=lambda i: masses[i])
+            names = [b.name.lower() for b in bodies]
+            if name.lower() not in names:
+                raise PhysicsError("%s is around %r, which is not in the system"
+                                   % (what, name))
+            return names.index(name.lower())
+        if tide:
+            s = reference(tide["star"], "the galactic tide")
+            extras.append(GalacticTide(s, tide["rho0"], tide["A"], tide["B"],
+                                       label=bodies[s].name))
+        groups = {}
+        if passing:
+            s = reference(passing["star"], "passing_stars")
+            groups.setdefault(s, [passing["reach"], []])[1].extend(
+                getattr(system, "encounters", None) or [])
+        for fb in flybys:
+            s = reference(fb["star"], "a flyby")
+            m, b, v, t0 = fb["flyby"]
+            bb = math.sqrt(sum(c * c for c in b))
+            # felt from well before to well after: until its pull has fallen
+            # to a ten-thousandth of what it is at closest approach
+            reach = 100.0 * bb
+            g = groups.setdefault(s, [0.0, []])
+            g[0] = max(g[0], reach)
+            g[1].append(fb["flyby"])
+        for s, (reach, stars) in groups.items():
+            extras.append(PassingStars(s, stars, reach, bodies[s].position,
+                                       bodies[s].name))
     if any(getattr(b, "nongrav", None) or getattr(b, "yarkovsky", None) for b in bodies):
         extras.append(_nongrav(bodies, masses))
     for i, b in enumerate(bodies):
@@ -591,6 +627,15 @@ def simulate(system, duration, dt=None, integrator="leapfrog", sample_dt=None,
     if duration - start_time <= 0:
         raise PhysicsError("simulation duration must be positive")
     span = duration - start_time
+    spec = getattr(system, "passing_stars", None)
+    if spec:
+        # field stars for this stretch of time: the same ones every time the
+        # same run is made, and different ones for each `continue`
+        import random as _random
+        from .galactic import sample_encounters
+        rng = _random.Random(spec["seed"] * 1000003 + int(round(start_time * 1e6)))
+        system.encounters = sample_encounters(start_time, duration, spec["reach"], rng,
+                                              spec["density"], spec["sigma"])
 
     key = integrator.lower()
     factory = _int.SCHEMES.get(key)
@@ -903,11 +948,22 @@ def _integrate(traj, stepper, force, system, duration, dt, adaptive, start_t, sa
             maybe_checkpoint()
             if progress:
                 progress(step / nsteps)
+        from .galactic import PassingStars
+        passing = [e for e in force.extras if isinstance(e, PassingStars)]
+        for e in passing:
+            e.make_impulsive(dt)
         for step in range(step + 1, nsteps + 1):
             if traj.evolving:
                 _evolve_stars(traj, stepper, force, stepper.t)
+            t_before = stepper.t
             stepper.step(dt)
             steps += 1
+            for e in passing:
+                p_, v_ = stepper.state()
+                dv = e.kicks(t_before, stepper.t, p_)
+                if dv:
+                    v_ = [[v_[j][i] + dv[j][i] for i in range(3)] for j in range(len(v_))]
+                    restart_stepper(stepper, force, [list(r) for r in p_], v_, stepper.t)
             if force.tidal:
                 p_, v_ = stepper.state()
                 force.advance_spin(p_, v_, dt)

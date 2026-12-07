@@ -407,8 +407,10 @@ class WHFast(Stepper):
         for i in range(self.n):
             for k in range(3):
                 self.V[i][k] -= self.vcom[k]
+        # `state` puts the centre of mass at rcom + vcom t, so rcom is where it
+        # was at t = 0, not where it is now at t0
         self.rcom = [sum(self.m[i] * pos[i][k] for i in range(self.n)) / self.mtot
-                     for k in range(3)]
+                     - self.vcom[k] * t0 for k in range(3)]
         self.Q[c] = [0.0, 0.0, 0.0]
         self.V[c] = [0.0, 0.0, 0.0]
         self._chi = [None] * self.n
@@ -440,11 +442,26 @@ class WHFast(Stepper):
         self.force.evaluations += 1
         acc = self.force.accel_interaction(pos, vel, self.centre,
                                            self.t if t is None else t)
+        # Forces between the bodies leave the total momentum alone, and the
+        # centre's velocity follows from it. A force from outside (a passing
+        # star, the Galaxy, a potential) also moves the centre of mass: that
+        # mean acceleration A goes to the centre of mass, and only what is
+        # left, a_i - A, to the barycentric velocities. Otherwise each body
+        # would feel the whole outside pull instead of the difference from
+        # the star's.
+        c, m = self.centre, self.m
+        mean = [sum(m[i] * acc[i][k] for i in range(self.n)) / self.mtot
+                for k in range(3)]
+        if any(mean):
+            for k in range(3):
+                dv = mean[k] * h
+                self.rcom[k] -= dv * self.t      # keep r_com(t) = rcom + vcom t continuous
+                self.vcom[k] += dv
         for i in range(self.n):
-            if i == self.centre:
+            if i == c:
                 continue
             for k in range(3):
-                self.V[i][k] += acc[i][k] * h
+                self.V[i][k] += (acc[i][k] - mean[k]) * h
 
     def _jump(self, h):
         c, m = self.centre, self.m

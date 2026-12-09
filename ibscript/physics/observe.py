@@ -111,13 +111,23 @@ def transit_series(traj, planet, star, direction, u1=0.0, u2=0.0):
 
 
 def find_transits(traj, planet, star, direction, u1=0.0, u2=0.0):
-    """Detect transit events; returns a list of dicts (times in yr)."""
+    """Detect transit events; returns a list of dicts (times in yr).
+
+    The snapshots only bracket each event. Between them the planet's motion
+    relative to the star is filled in by cubic Hermite interpolation of the
+    positions and velocities, and the mid-time (least projected separation)
+    and the first and last contacts are found on that curve, so the timing
+    does not depend on how often the run was sampled.
+    """
     times, seps, blocked = transit_series(traj, planet, star, direction, u1, u2)
     istar = traj.body_index(star)
+    ip = traj.body_index(planet)
     rs = traj.radii[istar]
+    rp = traj.radii[ip]
     events = []
     inside = False
     start = None
+    spans = []
     for i in range(len(times)):
         now = blocked[i] > 0
         if now and not inside:
@@ -125,10 +135,111 @@ def find_transits(traj, planet, star, direction, u1=0.0, u2=0.0):
             start = i
         elif not now and inside:
             inside = False
-            events.append(_summarize(times, seps, blocked, start, i - 1, rs))
+            spans.append((start, i - 1))
     if inside:
-        events.append(_summarize(times, seps, blocked, start, len(times) - 1, rs))
+        spans.append((start, len(times) - 1))
+    sky = _SkyMotion(traj, ip, istar, sky_basis(direction))
+    for i0, i1 in spans:
+        ev = _summarize(times, seps, blocked, i0, i1, rs)
+        if sky.ok:
+            ev.update(sky.refine(i0, i1, rs, rp, u1, u2, ev))
+        events.append(ev)
     return events
+
+
+class _SkyMotion:
+    """The planet's projected position relative to the star between snapshots."""
+
+    def __init__(self, traj, ip, istar, basis):
+        self.traj, self.ip, self.istar, self.basis = traj, ip, istar, basis
+        vel = getattr(traj, "vel", None)
+        self.ok = bool(vel) and len(vel) == len(traj.times) and len(traj.times) > 1
+
+    def _rel(self, i):
+        p, v = self.traj.pos[i], self.traj.vel[i]
+        if len(p) <= max(self.ip, self.istar):
+            return None
+        return ([p[self.ip][k] - p[self.istar][k] for k in range(3)],
+                [v[self.ip][k] - v[self.istar][k] for k in range(3)])
+
+    def at(self, i, t):
+        """(projected separation, depth along the line of sight) at time t in
+        [t_i, t_{i+1}]."""
+        times = self.traj.times
+        a, b = self._rel(i), self._rel(i + 1)
+        h = times[i + 1] - times[i]
+        if a is None or b is None or not h > 0:
+            return None
+        u = (t - times[i]) / h
+        u2, u3 = u * u, u * u * u
+        h00, h10, h01, h11 = 2 * u3 - 3 * u2 + 1, u3 - 2 * u2 + u, -2 * u3 + 3 * u2, u3 - u2
+        r = [h00 * a[0][k] + h10 * h * a[1][k] + h01 * b[0][k] + h11 * h * b[1][k]
+             for k in range(3)]
+        x, y, w = project(r, self.basis)
+        return math.hypot(x, y), w
+
+    def sep(self, t):
+        times = self.traj.times
+        i = min(max(_bisect(times, t) - 1, 0), len(times) - 2)
+        got = self.at(i, t)
+        return float("inf") if got is None or got[1] <= 0 else got[0]
+
+    def refine(self, i0, i1, rs, rp, u1, u2, ev):
+        times = self.traj.times
+        n = len(times)
+        kmin = min(range(i0, i1 + 1), key=lambda k: abs(ev["mid"] - times[k]))
+        lo, hi = times[max(kmin - 1, 0)], times[min(kmin + 1, n - 1)]
+        g = (math.sqrt(5.0) - 1.0) / 2.0
+        a, b = hi - g * (hi - lo), lo + g * (hi - lo)
+        fa, fb = self.sep(a), self.sep(b)
+        for _ in range(60):
+            if fa < fb:
+                hi, b, fb = b, a, fa
+                a = hi - g * (hi - lo)
+                fa = self.sep(a)
+            else:
+                lo, a, fa = a, b, fb
+                b = lo + g * (hi - lo)
+                fb = self.sep(b)
+        t_mid, s_min = (a, fa) if fa < fb else (b, fb)
+        out = {}
+        if math.isfinite(s_min) and s_min <= ev["min_separation"]:
+            out.update(mid=t_mid, min_separation=s_min,
+                       impact_parameter=s_min / rs if rs else float("nan"),
+                       depth=max(ev["depth"], blocked_fraction(s_min, rs, rp, u1, u2)))
+        reach = rs + rp
+
+        def contact(t_out, t_in):
+            """Bisect for the moment the discs first (or last) touch."""
+            if not (self.sep(t_out) >= reach > self.sep(t_in)):
+                return None
+            for _ in range(60):
+                m = 0.5 * (t_out + t_in)
+                if self.sep(m) >= reach:
+                    t_out = m
+                else:
+                    t_in = m
+            return 0.5 * (t_out + t_in)
+        start = contact(times[i0 - 1], times[i0]) if i0 > 0 else None
+        end = contact(times[i1 + 1], times[i1]) if i1 + 1 < n else None
+        if start is not None:
+            out["start"] = start
+        if end is not None:
+            out["end"] = end
+        if start is not None and end is not None:
+            out["duration"] = end - start
+        return out
+
+
+def _bisect(times, t):
+    lo, hi = 0, len(times)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if times[mid] <= t:
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo
 
 
 def _summarize(times, seps, blocked, i0, i1, r_star):

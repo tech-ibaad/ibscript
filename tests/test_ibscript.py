@@ -4665,6 +4665,146 @@ class TestUncertainties(unittest.TestCase):
         self.assertTrue(any("no error bars" in n for n in notes))
 
 
+class TestSurveys(unittest.TestCase):
+    """Noise, cadence, gaps and light travel time in `observe`."""
+
+    SYS = ('system "S" {\n  body Star { mass 1 Msun; radius 1 Rsun }\n'
+           '  body P { mass 1 Mjup; radius 1 Rjup; orbit Star { period 4 day } }\n}\n'
+           'observer { toward (0, -1, 0) }\n')
+
+    def _csv(self, d, name):
+        with open(os.path.join(d, name)) as fh:
+            rows = list(csv_reader(fh))
+        return rows[0], [[float(x) if x[:1] in "-.0123456789" else x for x in r]
+                         for r in rows[1:]]
+
+    def test_rv_noise_and_epochs(self):
+        with tempfile.TemporaryDirectory() as d:
+            run(self.SYS + 'simulate 1 yr using ias15 sample 0.1 day\n'
+                'observe rv of Star epochs 300 noise 3 m/s seed 4 into "n.csv"\n'
+                'observe rv of Star epochs 300 seed 4 into "c.csv"\n', out_dir=d)
+            head, noisy = self._csv(d, "n.csv")
+            _, clean = self._csv(d, "c.csv")
+        self.assertEqual(head, ["time[yr]", "rv[m/s]", "error[m/s]"])
+        self.assertEqual(len(noisy), 300)
+        self.assertEqual([r[0] for r in noisy], [r[0] for r in clean])
+        self.assertEqual([r[0] for r in noisy], sorted(r[0] for r in noisy))
+        res = [a[1] - b[1] for a, b in zip(noisy, clean)]
+        sd = math.sqrt(sum(x * x for x in res) / len(res))
+        self.assertAlmostEqual(sd / 3.0, 1.0, delta=0.12)
+        self.assertTrue(all(r[2] == 3.0 for r in noisy))
+
+    def test_cadence_is_exact_between_snapshots(self):
+        # a circular orbit: RV = -K cos(n t) (seen along -y, starting at +x);
+        # the run is sampled daily, the observations every 0.37 days
+        from ibscript.physics.observe import rv_semi_amplitude, to_m_per_s
+        from ibscript.units import G, MSUN_KG
+        mj = 1.89813e27 / MSUN_KG
+        k = to_m_per_s(rv_semi_amplitude(1.0, mj, (G * (1 + mj) * (4 / 365.25 / (2 * math.pi)) ** 2) ** (1 / 3)))
+        with tempfile.TemporaryDirectory() as d:
+            run(self.SYS + 'simulate 40 day using ias15 sample 1 day\n'
+                'observe rv of Star every 0.37 day into "rv.csv"\n', out_dir=d)
+            _, rows = self._csv(d, "rv.csv")
+        self.assertEqual(len(rows), int(40 / 0.37) + 1)
+        self.assertAlmostEqual(rows[1][0] - rows[0][0], 0.37 / 365.25, places=12)
+        n = 2 * math.pi / (4 / 365.25)
+        worst = max(abs(v - (-k) * math.sin(n * t + math.pi / 2)) for t, v in rows)
+        # a quintic interpolation of a 4-day orbit sampled daily
+        self.assertLess(worst, 1e-3 * k)
+
+    def test_transit_survives_a_fine_cadence(self):
+        with tempfile.TemporaryDirectory() as d:
+            run(self.SYS + 'simulate 5 day using ias15 sample 30 min\n'
+                'observe light curve every 2 min into "lc.csv"\n', out_dir=d)
+            _, rows = self._csv(d, "lc.csv")
+        rp_rs = 69911.0 / 695700.0          # IBScript's Rjup is the mean radius
+        self.assertAlmostEqual(1 - min(r[1] for r in rows), rp_rs ** 2, delta=2e-4)
+
+    def test_nights_and_seasons(self):
+        with tempfile.TemporaryDirectory() as d:
+            # a period of a whole number of days would bring every transit at
+            # the same time of day
+            run(self.SYS.replace("period 4 day", "period 4.37 day") +
+                'simulate 2 yr using ias15 sample 0.25 day\n'
+                'observe rv of Star every 1 hr nights season 0.25 yr into "rv.csv"\n'
+                'observe transits nights into "tr.csv"\n'
+                'observe transits into "all.csv"\n', out_dir=d)
+            _, rows = self._csv(d, "rv.csv")
+            _, seen = self._csv(d, "tr.csv")
+            _, every = self._csv(d, "all.csv")
+        self.assertTrue(rows)
+        for t, *_ in rows:
+            day = (t * 365.25) % 1.0
+            self.assertTrue(day < 8 / 24 + 1e-6 or day > 1 - 1e-6, t)
+            self.assertLess(t % 1.0, 0.25 + 1e-9)
+        # random epochs are all placed inside the windows
+        with tempfile.TemporaryDirectory() as d:
+            run(self.SYS + 'simulate 2 yr using ias15 sample 0.25 day\n'
+                'observe rv of Star epochs 50 nights season 0.25 yr into "e.csv"\n', out_dir=d)
+            _, ep = self._csv(d, "e.csv")
+        self.assertEqual(len(ep), 50)
+        # a third of the transits fall at night (give or take the luck of the period)
+        self.assertAlmostEqual(len(seen) / len(every), 1 / 3, delta=0.12)
+
+    def test_light_travel_time(self):
+        # equal stars 1 AU apart, seen edge-on: each is up to 0.5 AU nearer or
+        # further than the barycentre, 249.5 s of light time
+        src = ('system "B" {\n  body A { mass 1 Msun }\n'
+               '  body B { mass 1 Msun; orbit A { a 1 AU } }\n}\n'
+               'observer { toward (0, -1, 0) }\n'
+               'simulate 1 yr using ias15 sample 1 day\n')
+        i = run(src + 'observe rv of A with light_time\n')
+        t_obs = i.obs["rv"][0]
+        t = list(i.run.times)
+        shifts = [(a - b) * 365.25 * 86400 for a, b in zip(t_obs, t)]
+        self.assertAlmostEqual(max(shifts), 249.5, delta=1.0)
+        self.assertAlmostEqual(min(shifts), -249.5, delta=1.0)
+        j = run(src + 'observe rv of A\n')
+        self.assertEqual(j.obs["rv"][0], t)
+
+    def test_transit_times_do_not_depend_on_sampling(self):
+        # a lone planet keeps perfect time; sampled every 37 minutes, the
+        # transit mid-times used to be quantised to that, a 10-minute scatter
+        src = self.SYS.replace("period 4 day", "period 4.37 day")
+        i = run(src + 'simulate 0.5 yr using ias15 sample 37 min\nobserve transit timing\n'
+                'observe transits\n')
+        self.assertLess(i.obs["ttv"]["P"]["rms_minutes"], 0.01)
+        ev = i.obs["transits"][0]
+        # an edge-on transit lasts P/pi * asin((Rs + Rp) / a)
+        from ibscript.units import G, RSUN
+        a = (G * (1 + 1.898e27 / 1.98847e30) * (4.37 / 365.25 / (2 * math.pi)) ** 2) ** (1 / 3)
+        rjup = 69911e3 / 1.495978707e11
+        dur = 4.37 / math.pi * math.asin((RSUN + rjup) / a)
+        self.assertAlmostEqual(ev["duration"] * 365.25 / dur, 1.0, delta=2e-3)
+        self.assertLess(ev["impact_parameter"], 1e-3)
+
+    def test_transit_timing_noise(self):
+        with tempfile.TemporaryDirectory() as d:
+            i = run(self.SYS + 'simulate 1 yr using ias15 sample 10 min\n'
+                    'observe transit timing noise 1 min seed 2\n'
+                    'observe transits noise 1 min seed 2 into "t.csv"\n', out_dir=d)
+            head, rows = self._csv(d, "t.csv")
+        self.assertIn("mid_error[min]", head)
+        rms = i.obs["ttv"]["P"]["rms_minutes"]
+        self.assertAlmostEqual(rms, 1.0, delta=0.3)
+
+    def test_errors(self):
+        base = self.SYS + 'simulate 10 day using ias15 sample 1 hr\n'
+        for tail, msg in (
+                ('observe sky track of P from Star noise 1 mas', "noise"),
+                ('observe rv every 1 day epochs 5', "not both"),
+                ('observe rv season 2 yr', "at most 1 yr"),
+                ('observe rv with nonsense', "unknown `with"),
+                ('observe rv noise 1 km', "noise"),
+                ('observe rv noise -1 m/s', "zero or more"),
+                ('observe transits every 1 day', "found wherever"),
+                ('observe periodogram noise 1 m/s', "put the noise"),
+                ('observe rv every 0 day', "positive")):
+            with self.assertRaises(IBScriptError, msg=tail) as cm:
+                run(base + tail + "\n")
+            self.assertIn(msg, str(cm.exception), tail)
+
+
 def run_value(interp, expr):
     from ibscript.parser import Parser
     return interp.eval(Parser(expr).expression()).value

@@ -103,6 +103,8 @@ _add(("s", "sec", "second", "seconds"), 1.0 / YR_S, TIME)
 _add(("min", "minute", "minutes"), 60.0 / YR_S, TIME)
 _add(("h", "hr", "hour", "hours"), 3600.0 / YR_S, TIME)
 _add(("d", "day", "days"), DAY_S / YR_S, TIME)
+_add(("week", "weeks"), 7.0 * DAY_S / YR_S, TIME)
+_add(("month", "months"), 1.0 / 12.0, TIME)           # a twelfth of a Julian year
 _add(("yr", "y", "year", "years"), 1.0, TIME)
 _add(("kyr", "kyrs"), 1e3, TIME)
 _add(("Myr", "myr"), 1e6, TIME)

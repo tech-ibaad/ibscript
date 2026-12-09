@@ -3839,10 +3839,127 @@ class Interpreter(WorldsMixin):
                  "or just `energy`, `momentum`, `angular momentum`")
 
     # -- observe -------------------------------------------------------
+    SURVEY_NOISE = {"rv": (VELOCITY, "m/s"), "lightcurve": (DIMLESS, "ppm"),
+                    "astrometry": (ANGLE, "mas"), "transits": (TIME, "min"),
+                    "ttv": (TIME, "min")}
+
+    def _survey(self, node, traj):
+        """The observing plan of an `observe`: when it can look, how noisy it
+        is, and whether light travel time is counted. Returns (spec, traj)
+        with traj resampled to the observing times if a cadence was given."""
+        from .physics import survey
+        opts = node.options
+        kind = node.kind
+        if kind == "separation" and not node.around:
+            kind = "imaging"
+        spec = {"noise": 0.0, "light": False, "nights": bool(opts.get("nights")),
+                "season": None, "rng": None}
+        word = opts.get("with")
+        if word is not None:
+            if word.lower() not in ("light_time", "light_travel_time", "roemer",
+                                    "light_delay"):
+                self.fail("unknown `with %s` for observe" % word, node,
+                          hint="`with light_time` counts the light travel time "
+                               "across the system")
+            if kind in ("sky", "separation", "periodogram"):
+                self.fail("`with light_time` is for what a distant observer sees: "
+                          "transits, light curves, radial velocities, astrometry "
+                          "and images", node)
+            spec["light"] = True
+        planned = any(k in opts for k in ("noise", "every", "epochs", "season", "nights"))
+        if not planned and not spec["light"]:
+            return spec, traj
+        if kind == "periodogram":
+            self.fail("put the noise and cadence on `observe radial velocity`; "
+                      "the periodogram uses what it measured", node)
+        if "seed" in opts:
+            import random as _random
+            spec["rng"] = _random.Random(
+                "observe:%d" % int(self.q(opts["seed"], DIMLESS, "seed", node)))
+        else:
+            spec["rng"] = self.rng()
+        if "noise" in opts:
+            unit = self.SURVEY_NOISE.get(kind if kind != "imaging" else "astrometry")
+            if unit is None:
+                self.fail("`noise` is for radial velocities, light curves, astrometry, "
+                          "images and transit times, not %s" % node.kind, node)
+            spec["noise"] = self.q(opts["noise"], unit[0], "the noise", node)
+            if not spec["noise"] >= 0.0 or math.isinf(spec["noise"]):
+                self.fail("the noise must be zero or more", node)
+        if "season" in opts:
+            spec["season"] = self.q(opts["season"], TIME, "the observing season", node)
+            if not 0.0 < spec["season"] <= 1.0:
+                self.fail("the observing season is the part of each year the target "
+                          "can be seen: more than 0 and at most 1 yr", node)
+        if "every" in opts and "epochs" in opts:
+            self.fail("give `every` or `epochs`, not both", node)
+        every = self.q(opts["every"], TIME, "the cadence", node) if "every" in opts else None
+        epochs = self.q(opts["epochs"], DIMLESS, "the number of epochs", node) \
+            if "epochs" in opts else None
+        if kind in ("transits", "ttv"):
+            if every is not None or epochs is not None:
+                self.fail("transits are found wherever they happen; `every` and "
+                          "`epochs` are for series (radial velocity, light curve, "
+                          "astrometry)", node, hint="`nights` and `season` do "
+                          "apply: transits outside the windows are missed")
+            return spec, traj
+        try:
+            times = survey.observing_times(traj.times[0], traj.times[-1], every,
+                                           epochs, spec["rng"], spec["nights"],
+                                           spec["season"])
+        except PhysicsError as exc:
+            self.fail(exc.message, node, cls=PhysicsError)
+        if times is None:
+            times = list(traj.times)
+        t0 = traj.times[0]
+        times = [t for t in times if survey.visible(t - t0, spec["nights"], spec["season"])]
+        if not times:
+            self.fail("no observation falls inside the observing windows", node)
+        if every is not None or epochs is not None:
+            traj = survey.Resampled(traj, times)
+        else:
+            keep = set(times)
+            traj = survey.Resampled(traj, [t for t in traj.times if t in keep])
+        return spec, traj
+
+    def _seen_events(self, events, spec, traj, direction):
+        """Transits as a survey records them: missed outside its windows,
+        shifted by the light travel time, timed with noise."""
+        from .physics import survey
+        import bisect as _bisect
+        out = []
+        t0 = traj.times[0]
+        for ev in events:
+            if not survey.visible(ev["mid"] - t0, spec["nights"], spec["season"]):
+                continue
+            ev = dict(ev)
+            if spec["light"]:
+                i = min(max(_bisect.bisect_left(traj.times, ev["mid"]), 0),
+                        len(traj.times) - 1)
+                shift = survey.light_delay(traj, traj.body_index(ev["planet"]), i, direction)
+                for key in ("start", "mid", "end"):
+                    ev[key] += shift
+            if spec["noise"]:
+                ev["mid"] += spec["rng"].gauss(0.0, spec["noise"])
+                ev["mid_error"] = spec["noise"]
+            out.append(ev)
+        return out
+
+    def _seen_times(self, traj, k, spec, direction):
+        from .physics import survey
+        if not spec["light"]:
+            return list(traj.times)
+        return [t + survey.light_delay(traj, k, i, direction)
+                for i, t in enumerate(traj.times)]
+
     def do_observe(self, node):
         traj = self.need_run(node, "`observe`")
         direction = self.observer.direction
         kind = node.kind
+        spec, traj = self._survey(node, traj)
+        rng = spec["rng"]
+        sigma = spec["noise"]
+        from .physics.survey import add_noise
         if kind == "transits":
             planets = node.subjects or [b for b in traj.names
                                         if b != traj.system.primary().name]
@@ -3854,17 +3971,20 @@ class Interpreter(WorldsMixin):
                     ev["planet"] = p
                     ev["star"] = star
                     events.append(ev)
+            events = self._seen_events(events, spec, traj, direction)
             events.sort(key=lambda e: e["mid"])
             self.obs["transits"] = events
             self.echo("observed %d transit%s of %s across %s"
                       % (len(events), "" if len(events) == 1 else "s",
                          ", ".join(planets), star))
             if node.path:
+                err = ["mid_error[min]"] if sigma else []
                 self.write_csv(node.path,
-                               ["planet", "star", "mid[yr]", "duration[day]", "depth",
-                                "depth[ppm]", "impact_parameter"],
-                               [[e["planet"], e["star"], "%.8g" % e["mid"],
-                                 "%.6g" % (e["duration"] * 365.25), "%.6g" % e["depth"],
+                               ["planet", "star", "mid[yr]"] + err +
+                               ["duration[day]", "depth", "depth[ppm]", "impact_parameter"],
+                               [[e["planet"], e["star"], "%.10g" % e["mid"]] +
+                                (["%.4g" % (sigma * 525960.0)] if sigma else []) +
+                                ["%.6g" % (e["duration"] * 365.25), "%.6g" % e["depth"],
                                  "%.1f" % (e["depth"] * 1e6), "%.4f" % e["impact_parameter"]]
                                 for e in events])
         elif kind == "lightcurve":
@@ -3875,24 +3995,33 @@ class Interpreter(WorldsMixin):
                 self.fail("a light curve needs at least one body with a `radius`", node)
             times, flux = obsmod.light_curve(traj, star, planets, direction,
                                              self.observer.u1, self.observer.u2)
-            self.obs["lightcurve"] = (times, flux, star, planets)
             depth = 1.0 - min(flux)
-            self.echo("light curve of %s with %s: deepest dip %.1f ppm"
-                      % (star, ", ".join(planets), depth * 1e6))
+            times = self._seen_times(traj, traj.body_index(star), spec, direction)
+            flux = add_noise(flux, sigma, rng)
+            self.obs["lightcurve"] = (times, flux, star, planets)
+            self.echo("light curve of %s with %s: deepest dip %.1f ppm%s"
+                      % (star, ", ".join(planets), depth * 1e6,
+                         self._plan_text(spec, len(times), sigma * 1e6, "ppm")))
             if node.path:
-                self.write_csv(node.path, ["time[yr]", "flux"],
-                               [["%.10g" % t, "%.10g" % f] for t, f in zip(times, flux)])
+                self.write_csv(node.path, ["time[yr]", "flux"] + (["error"] if sigma else []),
+                               [["%.10g" % t, "%.10g" % f] + (["%.4g" % sigma] if sigma else [])
+                                for t, f in zip(times, flux)])
         elif kind == "rv":
             body = node.subjects[0] if node.subjects else traj.system.primary().name
             times, rv = obsmod.radial_velocity(traj, body, direction)
-            self.obs["rv"] = (times, rv, body)
             amp = (max(rv) - min(rv)) / 2
-            self.echo("radial velocity of %s: semi-amplitude %.4g m/s"
-                      % (body, obsmod.to_m_per_s(amp)))
+            times = self._seen_times(traj, traj.body_index(body), spec, direction)
+            rv = add_noise(rv, sigma, rng)
+            self.obs["rv"] = (times, rv, body)
+            self.echo("radial velocity of %s: semi-amplitude %.4g m/s%s"
+                      % (body, obsmod.to_m_per_s(amp),
+                         self._plan_text(spec, len(times), obsmod.to_m_per_s(sigma), "m/s")))
             if node.path:
-                self.write_csv(node.path, ["time[yr]", "rv[m/s]"],
+                err = "%.4g" % obsmod.to_m_per_s(sigma)
+                self.write_csv(node.path,
+                               ["time[yr]", "rv[m/s]"] + (["error[m/s]"] if sigma else []),
                                [["%.10g" % t, "%.8g" % obsmod.to_m_per_s(v)]
-                                for t, v in zip(times, rv)])
+                                + ([err] if sigma else []) for t, v in zip(times, rv)])
         elif kind == "ttv":
             star = node.around or traj.system.primary().name
             planets = node.subjects or [n for n in traj.names
@@ -3903,6 +4032,9 @@ class Interpreter(WorldsMixin):
             for p in planets:
                 events = obsmod.find_transits(traj, p, star, direction,
                                               self.observer.u1, self.observer.u2)
+                for ev in events:
+                    ev["planet"] = p
+                events = self._seen_events(events, spec, traj, direction)
                 if len(events) < 3:
                     self.echo("  %s: only %d transit%s in this run - need at least "
                               "three to fit an ephemeris"
@@ -3988,14 +4120,18 @@ class Interpreter(WorldsMixin):
                 x, y, _ = _project(d, basis)
                 sep.append(math.hypot(x, y) / dist)
                 pa.append(math.degrees(math.atan2(x, y)) % 360.0)
+            times = self._seen_times(traj, ia, spec, direction)
+            sep = [abs(s_) for s_ in add_noise(sep, sigma, rng)]
             self.obs["separation"] = (times, sep, [a, b], None)
             self.echo("projected separation of %s from %s at %s pc: %s to %s mas"
                       % (a, b, _fmt(dist / 206264.806, 4), _fmt(min(sep) / MAS, 4),
                          _fmt(max(sep) / MAS, 4)))
             if node.path:
                 self.write_csv(node.path, ["time[yr]", "separation[mas]",
-                                           "position_angle[deg]"],
+                                           "position_angle[deg]"]
+                               + (["error[mas]"] if sigma else []),
                                [["%.10g" % t, "%.6g" % (s_ / MAS), "%.3f" % p_]
+                                + (["%.4g" % (sigma / MAS)] if sigma else [])
                                 for t, s_, p_ in zip(times, sep, pa)])
         elif kind == "astrometry":
             dist = self.need_distance(node, "`observe astrometry`")
@@ -4012,14 +4148,19 @@ class Interpreter(WorldsMixin):
                 x, y, _ = _project(d, basis)
                 xs.append(x / dist / MAS)
                 ys.append(y / dist / MAS)
+            times = self._seen_times(traj, k, spec, direction)
+            xs = add_noise(xs, sigma / MAS, rng)
+            ys = add_noise(ys, sigma / MAS, rng)
             self.obs["astrometry"] = (times, xs, ys, body, dist)
             amp = max(math.hypot(x, y) for x, y in zip(xs, ys))
             self.echo("astrometric wobble of %s at %s pc: up to %s mas (%s uas) from "
                       "the barycentre" % (body, _fmt(dist / 206264.806, 4), _fmt(amp, 4),
                                           _fmt(amp * 1000, 4)))
             if node.path:
-                self.write_csv(node.path, ["time[yr]", "x[mas]", "y[mas]"],
+                self.write_csv(node.path, ["time[yr]", "x[mas]", "y[mas]"]
+                               + (["error[mas]"] if sigma else []),
                                [["%.10g" % t, "%.8g" % x, "%.8g" % y]
+                                + (["%.4g" % (sigma / MAS)] if sigma else [])
                                 for t, x, y in zip(times, xs, ys)])
         elif kind == "separation":
             if len(node.subjects) < 2:
@@ -4039,6 +4180,17 @@ class Interpreter(WorldsMixin):
                       hint="observe transits | transit timing | light curve | "
                            "radial velocity | periodogram | sky track | separation | "
                            "astrometry")
+
+    @staticmethod
+    def _plan_text(spec, count, noise, unit):
+        bits = []
+        if spec.get("rng") is not None:
+            bits.append("%d observation%s" % (count, "" if count == 1 else "s"))
+        if noise:
+            bits.append("noise %s %s" % (_fmt(noise, 3), unit))
+        if spec.get("light"):
+            bits.append("light travel time")
+        return " (%s)" % ", ".join(bits) if bits else ""
 
     def need_distance(self, node, what):
         d = self.observer.distance

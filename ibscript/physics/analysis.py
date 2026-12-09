@@ -325,12 +325,28 @@ def lomb_scargle(times, values, min_period=None, max_period=None, samples=4000):
     var = sum((v - mean) ** 2 for v in values) / n
     if var <= 0:
         raise PhysicsError("the signal is constant; nothing to find")
-    dt_min = min(times[i + 1] - times[i] for i in range(n - 1)) or span / n
-    pmin = min_period or max(2.0 * dt_min, span / n)
+    gaps = [times[i + 1] - times[i] for i in range(n - 1)]
+    dt_min = min(gaps) or span / n
+    regular = max(gaps) <= 1.01 * dt_min
+    if min_period:
+        pmin = min_period
+    elif regular:
+        pmin = max(2.0 * dt_min, span / n)        # the Nyquist period
+    else:
+        # uneven sampling has no Nyquist limit: look down to a day (the usual
+        # floor of a ground-based search), or twice the closest spacing
+        pmin = max(2.0 * dt_min, min(span / n, 1.0 / 365.25))
     pmax = max_period or span
+    if pmax <= pmin:
+        raise PhysicsError("the period range is empty")
+    # evenly in frequency, five points across each peak (width 1 / span),
+    # within a sensible amount of work
+    want = int(5.0 * span * (1.0 / pmin - 1.0 / pmax)) + 1
+    count = max(samples, min(want, 200000, max(samples, int(3e7 / n))))
+    f_lo, f_hi = 1.0 / pmax, 1.0 / pmin
     periods, power = [], []
-    for k in range(samples):
-        p = pmin * (pmax / pmin) ** (k / (samples - 1.0))
+    for k in range(count):
+        p = 1.0 / (f_hi - (f_hi - f_lo) * k / (count - 1.0))
         w = TWO_PI / p
         s2 = sum(math.sin(2.0 * w * t) for t in times)
         c2 = sum(math.cos(2.0 * w * t) for t in times)

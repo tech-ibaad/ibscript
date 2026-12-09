@@ -1,0 +1,62 @@
+# What a telescope would actually see.
+#
+# A simulation knows every position exactly, at every step. A survey does not:
+# it observes when it can (at night, while the star is up), at the cadence it
+# can afford, with an instrument that adds noise, and it sees each event late
+# by the time its light took to arrive. `observe` takes all four:
+#
+#   noise 3 m/s          a Gaussian error on every measurement
+#   every 2 day          a regular cadence; or `epochs 40` at random times
+#   nights, season 6 month    only in an eight-hour night, and part of the year
+#   with light_time      the Roemer delay across the system
+#
+# Between snapshots, positions come from a quintic interpolation, so a
+# cadence finer than `sample` is still exact.
+
+seed 31
+
+system "Hot Jupiter and friend" {
+  body Star { mass 1.05 Msun; radius 1.1 Rsun }
+  body b    { mass 0.7 Mjup; radius 1.25 Rjup; orbit Star { period 3.524 day } }
+  body c    { mass 2.1 Mjup; orbit Star { period 412 day; e 0.25; i 80 deg } }
+}
+observer { toward (0, -1, 0) }
+simulate 3 yr using ias15 sample 0.1 day
+
+# --- a radial-velocity campaign -------------------------------------------
+# 60 nights spread over three seasons, 3 m/s per measurement.
+observe radial velocity of Star epochs 60 noise 3 m/s nights season 6 month into "out/rv_campaign.csv"
+observe periodogram
+plot rv title "60 noisy radial velocities" into "out/rv_campaign.svg"
+
+# --- a ground-based transit survey ----------------------------------------
+# From the ground, only the transits that fall at night are seen.
+observe transits of b noise 1 min into "out/all_transits.csv"
+observe transits of b nights season 6 month noise 1 min into "out/ground_transits.csv"
+
+# A light curve every 2 minutes for the first ten days, with 500 ppm noise
+# (a good ground-based photometer on a bright star).
+system "Ten nights" {
+  body Star { mass 1.05 Msun; radius 1.1 Rsun }
+  body b    { mass 0.7 Mjup; radius 1.25 Rjup; orbit Star { period 3.524 day } }
+}
+simulate 10 day using ias15 sample 1 hr
+observe light curve every 2 min noise 500 ppm into "out/noisy_light_curve.csv"
+plot light curve title "Two minutes per point, 500 ppm" into "out/noisy_light_curve.svg"
+
+# --- light travel time ------------------------------------------------------
+# An eclipsing binary with a third star in a year-long orbit. The pair swings
+# toward us and away by a fifth of an AU, so its eclipses come up to a minute
+# early or late: the light-travel-time effect, which is how many hidden
+# companions of binaries are found. Without `with light_time` the eclipses
+# keep time to a second (the third star's pull on the pair is tiny); with it,
+# the minute-long swing appears.
+system "Eclipsing binary" {
+  body A { mass 1.2 Msun; radius 1.3 Rsun }
+  body B { mass 0.8 Msun; radius 0.8 Rsun; orbit A { period 2.1 day } }
+  body C { mass 0.3 Msun; orbit A { a 1.8 AU } }
+}
+simulate 3.2 yr using ias15 sample 20 min
+observe transit timing of B across A into "out/etv_geometry_only.csv"
+observe transit timing of B across A with light_time into "out/etv_light_time.csv"
+plot ttv title "Eclipse times, with the light travel time" into "out/etv.svg"

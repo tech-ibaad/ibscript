@@ -17,7 +17,7 @@ CLAUSE_WORDS = {
     "azimuth", "elevation", "zoom", "shadows", "dark", "light",
     "tolerance", "theta", "collisions", "tree", "relativity", "over", "bins",
     "restitution", "min_fragment", "as", "named", "through", "by", "points",
-    "values", "parallel", "workers",
+    "values", "parallel", "workers", "noise", "epochs", "nights", "season",
 }
 
 # clauses that may continue a `simulate` onto the next line; `for` is excluded
@@ -52,6 +52,7 @@ OUTPUT_CLAUSES = {
     "using", "with", "frames", "fps", "trail", "width", "height", "limit", "samples",
     "resolution", "seed", "scale", "azimuth", "elevation", "zoom", "at", "until",
     "over", "after", "step", "bins", "log", "loop", "equal", "grid",
+    "noise", "every", "epochs", "season", "nights",
 }
 
 INTEGRATORS = {"euler", "leapfrog", "verlet", "kdk", "yoshida", "yoshida4", "rk4",
@@ -1106,6 +1107,12 @@ class Parser:
             elif w in ("log", "loop", "equal", "grid"):
                 self.next()
                 node_options[w] = True
+            elif "survey" in allow and w in ("noise", "every", "epochs", "season"):
+                self.next()
+                node_options[w] = self.expression()
+            elif "survey" in allow and w in ("nights", "night", "nightly"):
+                self.next()
+                node_options["nights"] = True
             else:
                 break
         return subjects, path, around
@@ -1208,7 +1215,7 @@ class Parser:
                                   "astrometry": "astrometry", "wobble": "astrometry"})
         node = A.ObserveStmt(line=t.line, col=t.col, kind=kind)
         pre = self.name_list() if (self.word() and self.word() not in CLAUSE_WORDS) else []
-        subjects, path, around = self.clauses(node.options, {"of", "into", "from"})
+        subjects, path, around = self.clauses(node.options, {"of", "into", "from", "survey"})
         node.subjects = subjects or pre
         node.path = path
         node.around = around

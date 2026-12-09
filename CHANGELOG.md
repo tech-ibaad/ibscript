@@ -15,6 +15,13 @@ running under every later 1.x.
   `ias15`.
 
 ### Fixed
+- Transit mid-times, contacts and durations were the nearest snapshots, so
+  transit timing variations had a floor of the sampling interval over √12
+  (six minutes at a 20-minute `sample`). They are now found on the
+  interpolated path between snapshots.
+- The periodogram of unevenly timed data (a radial-velocity campaign) did
+  not look below the average spacing, so it missed short-period planets. It
+  now searches down to a day, on a grid fine enough to resolve each peak.
 - `min_separation` took the closest snapshot, which could miss a close
   approach by far more than its size (a day's sampling at 10 km/s is
   900,000 km). It now interpolates between snapshots and integrates the
@@ -45,6 +52,13 @@ running under every later 1.x.
   below the strongest no longer sets the step.
 
 ### Added
+- Realistic observations: `observe` takes `noise`, a cadence (`every 2 day`,
+  or `epochs 60` at random times), observing windows (`nights`, `season
+  6 month`) and `with light_time` (the Rømer delay). Series are computed at
+  the observing times from a quintic interpolation of the run, so a cadence
+  finer than `sample` is exact. Measurements with noise are written with an
+  `error` column. `examples/31_survey.ibs`.
+- `week` and `month` (a twelfth of a Julian year) as units of time.
 - Measured values: `x +- sigma` (or `x ± sigma`) is `x`, except in a
   `repeat` trial or a body's clones, where it is drawn from a normal
   distribution (cut off at zero for masses, radii, eccentricities, semi-major

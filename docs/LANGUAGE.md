@@ -1085,6 +1085,43 @@ observe astrometry of Star into "wobble.csv"           # needs an observer dista
 
 Defaults: the star is the most massive body, the planets are everything else.
 
+Transit mid-times, contacts and durations are found between snapshots, on the
+planet's interpolated path, so they are exact whatever `sample` was: a
+planet with no neighbours keeps time to well under a second.
+
+### What a telescope would see
+
+A simulation knows every position exactly. A survey sees less, and four
+clauses on `observe` say how much less:
+
+```ibscript
+observe radial velocity of Star epochs 60 noise 3 m/s nights season 6 month into "rv.csv"
+observe light curve every 2 min noise 500 ppm into "lc.csv"
+observe transits of b nights noise 1 min into "ground.csv"
+observe transit timing of B across A with light_time
+```
+
+| clause | meaning | for |
+|---|---|---|
+| `noise 3 m/s` | a Gaussian error of that size on each measurement, written in an `error` column. Its units say what it is: a speed for radial velocities, a fraction (`ppm`) for light curves, an angle (`mas`) for astrometry and images, a time for transits | radial velocity, light curve, astrometry, separation (image), transits, transit timing |
+| `every 2 day` | observe at that cadence, from the start of the run | series |
+| `epochs 60` | 60 observations at random times, all within the windows below | series |
+| `nights` | only in an eight-hour night each day (the first eight hours of each day of the run); transits outside it are missed | all of the above |
+| `season 6 month` | only during that part of each year, from the start of the run | all of the above |
+| `with light_time` | each measurement is stamped when its light reaches us: a body nearer than the barycentre along the line of sight is seen earlier by its distance over c (the Rømer delay) | all but sky tracks and separations from a body |
+| `seed 4` | its own random stream, so the same plan picks the same times | any |
+
+The series are computed at the observing times themselves: between
+snapshots the bodies follow a quintic curve through their positions,
+velocities and accelerations, so a cadence finer than `sample` (a light curve
+every two minutes from a run sampled hourly) is still exact. The periodogram
+of irregularly timed data looks for periods down to a day, well below the
+average spacing, as such data allow.
+
+`examples/31_survey.ibs` runs a radial-velocity campaign, a ground-based
+transit survey, a noisy light curve and the light-travel-time effect of a
+hidden third star on an eclipsing binary.
+
 ---
 
 ## `plot`, `animate` and `view` — figures and 3D scenes
@@ -1721,7 +1758,7 @@ masses.
 |---|---|
 | length | `nm um mm cm m km AU Rsun Rearth Rjup pc kpc Mpc ly` (`um` = `micron`) |
 | mass | `kg g tonne Msun Mearth Mjup Mmoon` |
-| time | `s min h day yr kyr Myr Gyr` |
+| time | `s min h day week month yr kyr Myr Gyr` (a `month` is a twelfth of a Julian year) |
 | angle | `rad deg arcmin arcsec mas turn` |
 | temperature | `K` |
 | luminosity | `Lsun W` |

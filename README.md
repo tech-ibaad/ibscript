@@ -137,6 +137,7 @@ ibs validate               # check this install against classic problems
 | `28_oort_cloud.ibs` | the Galaxy's tide and passing stars stir the Oort cloud over 30 Myr; Gliese 710's coming flyby |
 | `29_black_holes.ibs` | strong gravity: two black holes inspiral and merge on time, the Hulse–Taylor pulsar's 3.5 m/yr decay, and Lense–Thirring precession round a spinning hole |
 | `30_uncertainty.ibs` | error bars carried into predictions: 100 virtual asteroids at a close approach to the Earth, and a Monte Carlo over planet masses |
+| `31_survey.ibs` | what a telescope would see: a noisy radial-velocity campaign scheduled at night, a ground-based transit survey, a 500 ppm light curve, and the light-travel-time effect of a hidden third star |
 
 ## Three dimensions
 

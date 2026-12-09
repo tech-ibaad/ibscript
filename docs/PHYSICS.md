@@ -643,6 +643,57 @@ Chapman–Ferraro pressure balance, r/R = (2B²/(μ₀ p_wind))^⅙, with the wi
 pressure scaled with the insolation. Habitable-zone limits are Kopparapu et
 al. (2013).
 
+## Uncertainties, observations and fitting
+
+**Measured values.** In a trial, `x +- sigma` is a fresh normal draw;
+masses, radii, eccentricities, semi-major axes and periods are cut off at
+zero. `from archive ... with uncertainties` draws the star's mass once per
+trial and derives each semi-major axis from the drawn period and mass by
+Kepler's third law, as it was measured: drawing a and P independently
+scatters the periods by the archive's error on a (8% for some planets) and
+destroys resonant chains.
+
+**Closest approaches.** `min_separation` first refines each local minimum
+between snapshots on a Hermite interpolant, then integrates again with IAS15
+around the best candidates, carrying only the massive bodies and the pair.
+The nominal miss distance in `examples/30_uncertainty.ibs` agrees to 0.2 km
+at samplings of 0.005, 0.01 and 0.02 yr; the snapshot minimum alone misses
+by up to the distance covered in one sample.
+
+**What a telescope sees.** Observing times (a cadence, random epochs, nights
+and seasons) are generally not snapshot times. Positions there come from a
+quintic Hermite interpolant through positions, velocities and the
+accelerations of the run's own force model; velocities are its derivative.
+Radial velocities agree with a run sampled at the observing times to 0.05%
+of the semi-amplitude. Light travel time is the Rømer delay −r·d̂/c of each
+body relative to the barycentre. Noise is Gaussian and independent.
+
+**Transit times** are found on a cubic Hermite interpolant of the planet's
+position relative to the star: the mid-time by golden-section search for the
+least projected separation, the contacts by bisection. Each gap between
+snapshots is checked too, with a bound on how far the interpolant can bow
+from its chord (4/27 of the gap times the velocity change), so a transit
+shorter than the sampling is not missed. A four-hour transit sampled every
+0.3 days: 20 of 20 found (7 before this check), mid-times within 0.01
+minutes of a run sampled hourly.
+
+**Fitting.** `fit` samples the posterior with the affine-invariant ensemble
+"stretch move" (Goodman & Weare 2010; Foreman-Mackey et al. 2013, `emcee`),
+a = 2, updating the two halves of the ensemble in turn so that a half can be
+evaluated in parallel. Log priors are applied in the parameter's own space
+(the logarithm for `log` priors). The integrated autocorrelation time is
+estimated per parameter from the walker-averaged autocorrelation function
+with Sokal's automatic window (c = 5). The reported interval is the 16th to
+84th percentile.
+
+| test | result | expected |
+|---|---|---|
+| Correlated 2D Gaussian, ρ = 0.8, scales 1 and 1000 | σ within 10%, ρ within 0.05 | exact |
+| `likelihood -0.5((x−2)/0.5)²` | mean 2, σ 0.5 | exact |
+| Needle 10⁻⁶ of the prior's width, with `start` | mean within 0.3σ, σ within 25% | exact |
+| 25 RVs at 4 m/s, K = 49 m/s | m sin i = 0.447 ± 0.011 Mjup, P = 6.3102 d | 0.45 Mjup, 6.31 d |
+| 12 RVs and 8 transit times, jointly | 1.801 ± 0.033 Mjup, P to 5 s | 1.8 Mjup, 3.71 d |
+
 ## What is approximate
 
 - Relativity is the two-body 1PN term between the dominant mass and each
@@ -663,6 +714,15 @@ al. (2013).
   (0.17 vs 0.22), because real ice giants are not three clean layers. The
   atmosphere is grey and cloud-free in its radiative transfer; `clouds` only
   affects the rendering.
+- `likelihood radial velocity` assumes the quoted errors are the whole
+  scatter: there is no stellar jitter term, and the only offset fitted is one
+  systemic velocity (no per-instrument offsets or trends).
+  `likelihood transits` pairs each measured time with the nearest model
+  transit, so a model whose period is off by more than half a period over
+  the baseline matches the wrong transits; keep period priors honest.
+- Transit-timing posteriors are sharp, curved and many-peaked. The stretch
+  move samples them slowly, and walkers spread across a wide prior can stay
+  on the wrong peak: use `start` and check the autocorrelation column.
 - Tides are the equilibrium model with a single lag, and AMD stability ignores
   resonances, which can protect a chain it calls unstable (TRAPPIST-1 is the
   standard example).

@@ -85,6 +85,7 @@ written as SVG by the built-in renderer, so figures work in a bare Python.
 | **Presets** | every solar-system planet at J2000 — elements, masses, radii, IAU rotation poles and rates, rings, atmospheres, real surface maps — plus Moon, Ceres, Halley and a handful of stars |
 | **Real data** | JPL Horizons state vectors, the NASA Exoplanet Archive (~6000 planets by host name), IAU/WGCCRE rotation elements, the Yale Bright Star Catalogue, IAU constellation figures, NASA and Solar System Scope surface maps — see [docs/DATA.md](docs/DATA.md) |
 | **Observation** | transits, limb-darkened light curves, radial velocities, sky tracks, angular separations; give the observer a `distance` for astrometric wobble and direct-imaging separations in mas |
+| **Fitting** | `fit m = 0.1 Mjup to 5 Mjup, per = 6.31 day +- 0.01 day { ... likelihood rv against "rv.csv" }` measures a model's parameters from radial velocities, transit times or any likelihood, with an ensemble MCMC sampler (emcee's), in parallel; medians, error bars, convergence checks and the chain |
 | **Stars** | main-sequence fits, giant branch, remnants, evolutionary tracks |
 | **Populations** | Salpeter / Kroupa / Chabrier IMFs, Plummer and uniform spheres, handed straight to the N-body integrator |
 | **Output** | CSV via `record` and `observe`, SVG (always) or PNG (with matplotlib) via `plot`, animated SVG via `animate` |
@@ -138,6 +139,7 @@ ibs validate               # check this install against classic problems
 | `29_black_holes.ibs` | strong gravity: two black holes inspiral and merge on time, the Hulse–Taylor pulsar's 3.5 m/yr decay, and Lense–Thirring precession round a spinning hole |
 | `30_uncertainty.ibs` | error bars carried into predictions: 100 virtual asteroids at a close approach to the Earth, and a Monte Carlo over planet masses |
 | `31_survey.ibs` | what a telescope would see: a noisy radial-velocity campaign scheduled at night, a ground-based transit survey, a 500 ppm light curve, and the light-travel-time effect of a hidden third star |
+| `32_fitting.ibs` | fitting models to data: a planet's mass and period from 25 noisy radial velocities, and a joint fit of velocities and transit times, with error bars from an ensemble MCMC sampler |
 
 ## Three dimensions
 

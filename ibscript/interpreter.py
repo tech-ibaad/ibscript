@@ -219,6 +219,18 @@ def _fmt(x, sig=6):
     return ("%.*f" % (max(0, sig - 1), x)).rstrip("0").rstrip(".") or "0"
 
 
+def _fit_columns(med, minus, plus):
+    """A median and its error bars, the errors to two significant figures and
+    the median to the same decimal place: 0.4475 -0.0098 +0.0101."""
+    err = min(e for e in (minus, plus, abs(med)) if e > 0) if (minus > 0 or plus > 0) else 0
+    if err == 0 or not math.isfinite(err):
+        return [_fmt(med, 6), "-" + _fmt(minus, 2), "+" + _fmt(plus, 2)]
+    places = 1 - int(math.floor(math.log10(err)))
+    if places < 0 or places > 12 or abs(med) >= 1e9:
+        return ["%.4g" % med, "-%.2g" % minus, "+%.2g" % plus]
+    return ["%.*f" % (places, med), "-%.*f" % (places, minus), "+%.*f" % (places, plus)]
+
+
 def _table(rows, headers, indent="  "):
     cols = len(headers)
     widths = [len(h) for h in headers]
@@ -251,6 +263,8 @@ class Interpreter(WorldsMixin):
         self.repeat_depth = 0        # inside a `repeat`: `x +- s` is drawn
         self.clone_depth = 0         # making a body's clones: likewise
         self.draw_floor = None       # the least a drawn value may be, if any
+        self.fit_loglike = None      # inside a `fit`: the log-likelihood so far
+        self.posteriors = {}         # after a `fit`: each parameter's samples
         self.random_used = False
         self.seed_announced = False
         self._interp_cache = {}
@@ -338,6 +352,8 @@ class Interpreter(WorldsMixin):
             A.ObserveStmt: self.do_observe,
             A.PrintStmt: self.do_print,
             A.ForStmt: self.do_for,
+            A.FitStmt: self.do_fit,
+            A.LikelihoodStmt: self.do_likelihood,
             A.CollectStmt: self.do_collect,
             A.IfStmt: self.do_if,
             A.AssertStmt: self.do_assert,
@@ -498,6 +514,426 @@ class Interpreter(WorldsMixin):
         if isinstance(left, list) or isinstance(right, list):
             return self._broadcast(op, left, right, node)
         return self._binary_values(op, left, right, node)
+
+    # -- fitting -------------------------------------------------------
+    FIT_UNITS = {MASS: ("Msun", "Mjup", "Mearth"), LENGTH: ("AU", "Rsun", "km", "m"),
+                 TIME: ("Myr", "yr", "day", "hr", "min", "s"), ANGLE: ("deg",),
+                 VELOCITY: ("km/s", "m/s")}
+
+    @classmethod
+    def _fit_unit(cls, dims, typical):
+        """A unit for reporting a fitted value: the first of the usual ones in
+        which it comes out at least 0.1."""
+        for key, names in cls.FIT_UNITS.items():
+            if tuple(key) == tuple(dims):
+                for u in names:
+                    f, _ = lookup_unit(u)
+                    if abs(typical) / f >= 0.1:
+                        return u, f
+                f, _ = lookup_unit(names[-1])
+                return names[-1], f
+        q = Quantity(1.0, dims)
+        f, sym = q.display_unit()
+        return sym, f
+
+    def _fit_priors(self, node):
+        out = []
+        seen = set()
+        for par in node.params:
+            if par.name.lower() in seen:
+                self.fail("%s is fitted twice" % par.name, par)
+            seen.add(par.name.lower())
+            if par.prior is not None:
+                mean, sigma = self.eval(par.prior.left), self.eval(par.prior.right)
+                for v in (mean, sigma):
+                    if not isinstance(v, Quantity) or v.is_vector:
+                        self.fail("the prior of %s needs two numbers" % par.name, par)
+                if mean.dims != sigma.dims:
+                    self.fail("the prior of %s mixes units" % par.name, par)
+                if not sigma.value > 0:
+                    self.fail("the prior width of %s must be positive" % par.name, par)
+                out.append({"name": par.name, "dims": mean.dims, "kind": "normal",
+                            "mean": mean.value, "sigma": sigma.value})
+                self._fit_start(par, out[-1])
+                continue
+            lo, hi = self.eval(par.low), self.eval(par.high)
+            for v in (lo, hi):
+                if not isinstance(v, Quantity) or v.is_vector:
+                    self.fail("the range of %s needs two numbers" % par.name, par)
+            if lo.dims != hi.dims:
+                self.fail("the range of %s mixes units: %s to %s"
+                          % (par.name, lo.display(), hi.display()), par)
+            if not hi.value > lo.value:
+                self.fail("the range of %s is empty: %s to %s"
+                          % (par.name, lo.display(), hi.display()), par)
+            if par.log and not lo.value > 0:
+                self.fail("a `log` range must be above zero", par)
+            out.append({"name": par.name, "dims": lo.dims,
+                        "kind": "log" if par.log else "uniform",
+                        "low": lo.value, "high": hi.value})
+            self._fit_start(par, out[-1])
+        return out
+
+    def _fit_start(self, par, p):
+        """`start GUESS`: the walkers begin in a tiny ball around a guess instead
+        of across the prior - for likelihoods too narrow or many-peaked for
+        draws from the prior to find."""
+        if par.start is None:
+            return
+        v = self.eval(par.start)
+        if not isinstance(v, Quantity) or v.is_vector or v.dims != p["dims"]:
+            self.fail("the start of %s must be a number in the same units as its prior"
+                      % par.name, par)
+        if p["kind"] == "log":
+            if not v.value > 0:
+                self.fail("the start of %s must be above zero" % par.name, par)
+            x = math.log(v.value)
+        else:
+            x = v.value
+        if not math.isfinite(self._log_prior(p, x)):
+            self.fail("the start of %s, %s, is outside its prior" % (par.name, v.display()),
+                      par)
+        p["start"] = x
+
+    @staticmethod
+    def _draw_start(p, rng):
+        """A walker's starting value: from the prior, or near the `start` guess."""
+        if "start" not in p:
+            return Interpreter._draw_prior(p, rng)
+        if p["kind"] == "normal":
+            width = p["sigma"]
+        elif p["kind"] == "log":
+            width = math.log(p["high"]) - math.log(p["low"])
+        else:
+            width = p["high"] - p["low"]
+        for _ in range(100):
+            x = rng.gauss(p["start"], 1e-4 * width)
+            if math.isfinite(Interpreter._log_prior(p, x)):
+                return x
+        return p["start"]
+
+    @staticmethod
+    def _to_value(p, x):
+        return math.exp(x) if p["kind"] == "log" else x
+
+    @staticmethod
+    def _log_prior(p, x):
+        if p["kind"] == "normal":
+            return -0.5 * ((x - p["mean"]) / p["sigma"]) ** 2
+        lo, hi = p["low"], p["high"]
+        if p["kind"] == "log":
+            lo, hi = math.log(lo), math.log(hi)
+        return 0.0 if lo <= x <= hi else float("-inf")
+
+    @staticmethod
+    def _draw_prior(p, rng):
+        if p["kind"] == "normal":
+            return rng.gauss(p["mean"], p["sigma"])
+        if p["kind"] == "log":
+            return rng.uniform(math.log(p["low"]), math.log(p["high"]))
+        return rng.uniform(p["low"], p["high"])
+
+    def _fit_log_post(self, theta):
+        """The log posterior of a parameter vector: the prior, plus whatever
+        the model block's `likelihood` statements add up to. A model that
+        fails (an orbit that cannot be built, a run that blows up) has
+        posterior zero."""
+        priors, body = self._fit_job
+        lp = 0.0
+        for p, x in zip(priors, theta):
+            lp += self._log_prior(p, x)
+        if not math.isfinite(lp):
+            return float("-inf")
+        for p, x in zip(priors, theta):
+            self.env[p["name"]] = Quantity(self._to_value(p, x), p["dims"])
+        self.fit_loglike = 0.0
+        self.run = None
+        self.obs = {}
+        self._metric_cache = {}
+        try:
+            for stmt in body:
+                self.exec_stmt(stmt)
+        except IBScriptError as exc:
+            self._fit_last_error = exc.message
+            return float("-inf")
+        finally:
+            ll, self.fit_loglike = self.fit_loglike, None
+        self._fit_used = True
+        total = lp + ll
+        return total if total == total else float("-inf")
+
+    def do_fit(self, node):
+        from .physics import mcmc
+        if self.fit_loglike is not None or getattr(self, "_fit_job", None):
+            self.fail("a `fit` cannot be inside another", node)
+        priors = self._fit_priors(node)
+        dim = len(priors)
+        opts = node.options
+
+        def whole(key, default, least):
+            if key not in opts:
+                return default
+            v = self.q(opts[key], DIMLESS, key, node)
+            if v != int(v) or v < least:
+                self.fail("`%s` needs a whole number, at least %d" % (key, least), node)
+            return int(v)
+        walkers = whole("walkers", max(16, 2 * dim + 2), 2 * dim + 2)
+        if walkers % 2:
+            walkers += 1
+        steps = whole("steps", 300, 1)
+        burn = whole("burn", steps // 3, 0)
+        if burn >= steps:
+            self.fail("`burn` (%d) must be less than `steps` (%d)" % (burn, steps), node)
+        workers = whole("parallel", 1, 1)
+        thin = whole("thin", 1, 1)
+        if walkers * steps > 5000000:
+            self.fail("%d walkers for %d steps is more than 5,000,000 model runs"
+                      % (walkers, steps), node)
+        if "seed" in opts:
+            import random as _random
+            rng = _random.Random("fit:%d" % whole("seed", 0, 0))
+        else:
+            rng = self.rng()
+        names = [p["name"] for p in priors]
+        saved = {n: self.env[n] for n in names if n in self.env}
+        saved_quiet = self.quiet
+        self._fit_job = (priors, node.body)
+        self._fit_last_error = None
+        self.echo("fit: %d parameter%s (%s), %d walkers, %d steps%s"
+                  % (dim, "" if dim == 1 else "s", ", ".join(names), walkers, steps,
+                     "" if workers == 1 else " across %d processes" % workers), force=True)
+        pool = None
+        try:
+            self.quiet = True
+            evaluate = None
+            if workers > 1 and hasattr(os, "fork"):
+                import multiprocessing
+                global _FIT_JOB
+                self._base_seed()
+                _FIT_JOB = self
+                try:
+                    pool = multiprocessing.get_context("fork").Pool(
+                        min(workers, (os.cpu_count() or 1) * 2))
+                    evaluate = lambda thetas: pool.map(_fit_worker, thetas, chunksize=1)
+                except Exception:                          # pragma: no cover
+                    pool = None
+            evaluate = evaluate or (lambda thetas: [self._fit_log_post(t) for t in thetas])
+            # start every walker where the model runs: a draw from the prior, or
+            # near the `start` guess
+            start = []
+            for attempt in range(60):
+                thetas = [[self._draw_start(p, rng) for p in priors]
+                          for _ in range(walkers - len(start))]
+                start += [t for t, lp in zip(thetas, evaluate(thetas)) if math.isfinite(lp)]
+                if len(start) >= walkers:
+                    break
+            else:
+                msg = self._fit_last_error
+                if msg is None and pool is not None:
+                    # the failures happened in the worker processes: rerun one here
+                    self._fit_log_post(thetas[0])
+                    msg = self._fit_last_error
+                what = ("no starting point inside the priors gave a model that ran"
+                        if not start else "only %d of %d walkers found a starting point "
+                        "inside the priors where the model ran" % (len(start), walkers))
+                self.fail(what + (": " + msg if msg else
+                                  " (the likelihood was zero everywhere tried)"),
+                          node, hint="check the model block runs on its own with "
+                                     "values from the priors")
+            try:
+                chain, lnp, accepted = mcmc.stretch_sample(
+                    None, start, steps, rng, evaluate=evaluate)
+            except PhysicsError as exc:
+                self.fail(exc.message, node, cls=PhysicsError)
+        finally:
+            if pool is not None:
+                pool.terminate()
+                _FIT_JOB = None
+            self.quiet = saved_quiet
+            self._fit_job = None
+            for n in names:
+                if n in saved:
+                    self.env[n] = saved[n]
+        run_after = chain[burn:]          # the chain after burn-in, for its autocorrelation
+        kept = run_after[::thin]          # and the samples kept
+        kept_lnp = lnp[burn:][::thin]
+        self.posteriors = {}
+        rows = []
+        for i, p in enumerate(priors):
+            values = [self._to_value(p, w[i]) for s in kept for w in s]
+            self.posteriors[p["name"].lower()] = [Quantity(v, p["dims"]) for v in values]
+            lo, med, hi = mcmc.quantiles(values)
+            unit, f = self._fit_unit(p["dims"], med)
+            tau = mcmc.autocorrelation_time(run_after, i)
+            rows.append((p, lo, med, hi, unit, f, tau))
+            self.env[p["name"]] = Quantity(med, p["dims"])
+        self.echo("  acceptance %.2f; posterior from %d samples after %d burn-in steps%s"
+                  % (accepted, len(kept) * walkers, burn,
+                     "" if thin == 1 else ", every %d steps" % thin), force=True)
+        self.echo(_table([[p["name"]] + _fit_columns(med / f, (med - lo) / f, (hi - med) / f)
+                          + [unit, ("%.0f" % tau) if math.isfinite(tau) else "-"]
+                          for p, lo, med, hi, unit, f, tau in rows],
+                         ["parameter", "median", "-1 sigma", "+1 sigma", "unit",
+                          "autocorr"]), force=True)
+        worst = max((r[6] for r in rows), default=0.0)
+        if not math.isfinite(worst) or len(run_after) < 10 * worst:
+            self.echo("  warning: the chain after burn-in is too short to measure its "
+                      "autocorrelation time (%s steps); the error bars are rough - run "
+                      "more `steps`" % len(run_after), force=True)
+        elif len(run_after) * walkers / worst < 100:
+            self.echo("  warning: only about %.0f independent samples; the error bars are "
+                      "rough - run more `steps` or `walkers`"
+                      % (len(run_after) * walkers / worst), force=True)
+        if node.path:
+            header = ["step", "walker"] + ["%s[%s]" % (p["name"], unit)
+                                           for p, _, _, _, unit, _, _ in rows] + ["log_posterior"]
+            out = []
+            for s_i, (s, lps) in enumerate(zip(kept, kept_lnp)):
+                for w_i, (w, lp_) in enumerate(zip(s, lps)):
+                    out.append([burn + s_i * thin + 1, w_i + 1] +
+                               ["%.10g" % (self._to_value(p, w[i]) / f)
+                                for i, (p, _, _, _, _, f, _) in enumerate(rows)] +
+                               ["%.8g" % lp_])
+            self.write_csv(node.path, header, out)
+        # leave the model as it is at the medians, for plots and reports
+        saved_quiet = self.quiet
+        self.quiet = True
+        try:
+            for stmt in node.body:
+                if not isinstance(stmt, A.LikelihoodStmt):
+                    self.exec_stmt(stmt)
+        except IBScriptError:
+            pass
+        finally:
+            self.quiet = saved_quiet
+
+    def do_likelihood(self, node):
+        if self.fit_loglike is None:
+            self.fail("`likelihood` belongs inside a `fit` block", node,
+                      hint="fit m = 0.1 Mjup to 5 Mjup { ... likelihood rv against "
+                           "\"rv.csv\" }")
+        if node.kind == "value":
+            v = self.eval(node.value)
+            if not isinstance(v, Quantity) or v.is_vector or not v.dimensionless:
+                self.fail("a likelihood term is a plain number (a log-likelihood), "
+                          "not %s" % _show_value(v), node)
+            self.fit_loglike += v.value
+            return
+        data = self._fit_data(node)
+        traj = self.need_run(node, "`likelihood`")
+        if node.kind == "rv":
+            from .physics.survey import Resampled
+            body = node.subjects[0] if node.subjects else traj.system.primary().name
+            times, values, errors = data
+            if times[0] < traj.times[0] - 1e-9 or times[-1] > traj.times[-1] + 1e-9:
+                self.fail("the radial velocities run from %s to %s yr, beyond the "
+                          "simulation (%s to %s yr)" % (_fmt(times[0], 6), _fmt(times[-1], 6),
+                                                        _fmt(traj.times[0], 6),
+                                                        _fmt(traj.times[-1], 6)), node)
+            seen = Resampled(traj, times)
+            _, model = obsmod.radial_velocity(seen, body, self.observer.direction)
+            res = [d - obsmod.to_m_per_s(m) for d, m in zip(values, model)]
+            w = [1.0 / (e * e) for e in errors]
+            gamma = sum(wi * r for wi, r in zip(w, res)) / sum(w)   # systemic velocity
+            self.fit_loglike += -0.5 * sum(wi * (r - gamma) ** 2 for wi, r in zip(w, res))
+            return
+        star = node.around or traj.system.primary().name
+        chi2 = 0.0
+        model = {}
+        for planet, mid, err in data:
+            if node.subjects and planet.lower() not in {s.lower() for s in node.subjects}:
+                continue
+            if planet not in model:
+                try:
+                    model[planet] = [e["mid"] for e in obsmod.find_transits(
+                        traj, planet, star, self.observer.direction,
+                        self.observer.u1, self.observer.u2)]
+                except PhysicsError as exc:
+                    self.fail(exc.message, node, cls=PhysicsError)
+            mids = model[planet]
+            if not mids:
+                self.fail("the model has no transits of %s" % planet, node)
+            near = min(mids, key=lambda m: abs(m - mid))
+            chi2 += ((mid - near) / err) ** 2
+        self.fit_loglike += -0.5 * chi2
+
+    def _fit_data(self, node):
+        """The data a `likelihood` compares with, read once: radial velocities
+        (time, rv, error) or transit times (planet, mid, error), in the
+        columns `observe ... noise` writes."""
+        cache = self.__dict__.setdefault("_fit_cache", {})
+        key = (node.kind, node.path)
+        if key in cache:
+            return cache[key]
+        path = self.path_for(node.path)
+        if not os.path.exists(path) and os.path.exists(node.path):
+            path = node.path
+        try:
+            with open(path, newline="", encoding="utf-8") as fh:
+                rows = list(csv.reader(fh))
+        except OSError as exc:
+            self.fail("cannot read %s: %s" % (node.path, exc.strerror or exc), node)
+        if len(rows) < 2:
+            self.fail("%s has no data rows" % node.path, node)
+        head = [h.strip().lower() for h in rows[0]]
+
+        def col(*prefixes):
+            for i, h in enumerate(head):
+                if any(h.startswith(p) for p in prefixes):
+                    return i
+            return None
+
+        def unit_of(i, default):
+            h = head[i]
+            if "[" in h and h.endswith("]"):
+                u = rows[0][i].strip()[rows[0][i].strip().index("[") + 1:-1]
+                try:
+                    return lookup_unit(u)[0]
+                except Exception:
+                    self.fail("unknown unit %r in the column %r of %s"
+                              % (u, rows[0][i], node.path), node)
+            return default
+        err = col("error", "mid_error", "sigma")
+        if err is None:
+            self.fail("%s has no error column: a likelihood needs each "
+                      "measurement's uncertainty" % node.path, node,
+                      hint="`observe ... noise ...` writes one")
+        out = []
+        try:
+            if node.kind == "rv":
+                t, v = col("time"), col("rv")
+                if t is None or v is None:
+                    self.fail("%s needs time and rv columns" % node.path, node)
+                ft, fe, fv = unit_of(t, 1.0), unit_of(err, None), unit_of(v, None)
+                ms = lookup_unit("m/s")[0]
+                for r in rows[1:]:
+                    if not r:
+                        continue
+                    out.append((float(r[t]) * ft, float(r[v]) * (fv or ms) / ms,
+                                float(r[err]) * (fe or ms) / ms))
+                out.sort()
+                data = ([o[0] for o in out], [o[1] for o in out], [o[2] for o in out])
+                if any(e <= 0 for e in data[2]):
+                    self.fail("every error in %s must be positive" % node.path, node)
+            else:
+                pl, m = col("planet"), col("mid", "observed")
+                if pl is None or m is None:
+                    self.fail("%s needs planet and mid (or observed) columns"
+                              % node.path, node)
+                fm = unit_of(m, 1.0)
+                fe = unit_of(err, lookup_unit("min")[0])
+                for r in rows[1:]:
+                    if not r:
+                        continue
+                    out.append((r[pl], float(r[m]) * fm, float(r[err]) * fe))
+                if any(o[2] <= 0 for o in out):
+                    self.fail("every error in %s must be positive" % node.path, node)
+                data = out
+        except (ValueError, IndexError):
+            self.fail("%s has a row that is not numbers where numbers belong"
+                      % node.path, node)
+        cache[key] = data
+        return data
 
     def clones_function(self, args, node):
         if len(args) != 1 or not isinstance(args[0], str):
@@ -749,6 +1185,14 @@ class Interpreter(WorldsMixin):
         self._call_args = args
         if name == "clones" and not self.find_function(name, node):
             return self.clones_function(args, node)
+        if name == "posterior" and not self.find_function(name, node):
+            if len(args) != 1 or not isinstance(args[0], str):
+                self.fail('posterior() takes a parameter name: posterior("m")', node)
+            got = self.posteriors.get(args[0].lower())
+            if got is None:
+                self.fail("no fitted parameter called %r" % args[0], node,
+                          hint="posterior() is for the parameters of a `fit` that ran")
+            return list(got)
         if name in self.LIST_FUNCS:
             return self.list_function(name, args, node)
         if name in self.RANDOM_FUNCS:
@@ -4049,7 +4493,9 @@ class Interpreter(WorldsMixin):
                     rows.append([p, ep, "%.10g" % events[k]["mid"],
                                  "%.10g" % (summary["t0"] + summary["period"] * ep),
                                  "%.6f" % summary["minutes"][k],
-                                 "%.6g" % (events[k]["depth"] * 1e6)])
+                                 "%.6g" % (events[k]["depth"] * 1e6)]
+                                + (["%.6g" % (spec["noise"] * 525960.0)]
+                                   if spec["noise"] else []))
             if not results:
                 self.fail("no planet transited often enough to fit an ephemeris",
                           node, hint="integrate for longer")
@@ -4064,7 +4510,8 @@ class Interpreter(WorldsMixin):
             if node.path:
                 self.write_csv(node.path,
                                ["planet", "epoch", "observed[yr]", "linear[yr]",
-                                "O-C[min]", "depth[ppm]"], rows)
+                                "O-C[min]", "depth[ppm]"]
+                               + (["error[min]"] if spec["noise"] else []), rows)
         elif kind in ("periodogram", "power"):
             if "rv" not in self.obs:
                 body = node.subjects[0] if node.subjects else traj.system.primary().name
@@ -5353,6 +5800,15 @@ class _FakeNode:
 
 
 _SWEEP_JOB = None
+_FIT_JOB = None
+
+
+def _fit_worker(theta):
+    """One model run of a `fit`, in a forked child."""
+    try:
+        return _FIT_JOB._fit_log_post(theta)
+    except Exception:                                       # pragma: no cover
+        return float("-inf")
 
 
 def _sweep_worker(item):

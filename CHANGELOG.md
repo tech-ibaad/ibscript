@@ -15,6 +15,12 @@ running under every later 1.x.
   `ias15`.
 
 ### Fixed
+- A transit shorter than the `sample` interval could fall between two
+  snapshots and be missed (seven of twenty four-hour transits at a 0.3-day
+  sampling). Each gap between snapshots is now checked on the interpolated
+  path.
+- Run times were measured with the wall clock, which can step backwards (on
+  WSL a run once reported -0.71 s).
 - Transit mid-times, contacts and durations were the nearest snapshots, so
   transit timing variations had a floor of the sampling interval over √12
   (six minutes at a 20-minute `sample`). They are now found on the
@@ -52,6 +58,16 @@ running under every later 1.x.
   below the strongest no longer sets the step.
 
 ### Added
+- `fit`: Bayesian parameter estimation. Parameters take uniform,
+  log-uniform or Gaussian priors; the model block is any simulation; each
+  `likelihood` compares it with radial velocities or transit times (as
+  `observe ... noise` writes them) or adds any log-likelihood. Sampled with
+  the affine-invariant ensemble of Goodman & Weare (emcee's), in parallel,
+  with medians, error bars, autocorrelation times and a convergence warning;
+  the chain goes to a CSV file and `posterior("name")`. `start` begins the
+  walkers near a guess, for many-peaked likelihoods.
+  `examples/32_fitting.ibs`.
+- `observe transit timing ... noise` writes each time's error bar.
 - Realistic observations: `observe` takes `noise`, a cadence (`every 2 day`,
   or `epochs 60` at random times), observing windows (`nights`, `season
   6 month`) and `with light_time` (the Rømer delay). Series are computed at

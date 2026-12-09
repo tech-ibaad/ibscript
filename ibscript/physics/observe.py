@@ -144,6 +144,15 @@ def find_transits(traj, planet, star, direction, u1=0.0, u2=0.0):
         if sky.ok:
             ev.update(sky.refine(i0, i1, rs, rp, u1, u2, ev))
         events.append(ev)
+    if sky.ok:
+        # a transit shorter than the sample spacing can fall between two
+        # snapshots and block nothing at either: look for those on the curve
+        for i in range(len(times) - 1):
+            if blocked[i] == 0 and blocked[i + 1] == 0:
+                ev = sky.between(i, rs, rp, u1, u2)
+                if ev is not None:
+                    events.append(ev)
+        events.sort(key=lambda e: e["mid"])
     return events
 
 
@@ -177,6 +186,70 @@ class _SkyMotion:
              for k in range(3)]
         x, y, w = project(r, self.basis)
         return math.hypot(x, y), w
+
+    def _minimum(self, lo, hi):
+        """Golden-section search for the least projected separation in [lo, hi]."""
+        g = (math.sqrt(5.0) - 1.0) / 2.0
+        a, b = hi - g * (hi - lo), lo + g * (hi - lo)
+        fa, fb = self.sep(a), self.sep(b)
+        for _ in range(48):                 # 0.618^48: 1e-10 of the gap
+            if fa < fb:
+                hi, b, fb = b, a, fa
+                a = hi - g * (hi - lo)
+                fa = self.sep(a)
+            else:
+                lo, a, fa = a, b, fb
+                b = lo + g * (hi - lo)
+                fb = self.sep(b)
+        return (a, fa) if fa < fb else (b, fb)
+
+    def _contact(self, t_out, t_in, reach):
+        """Bisect for the moment the discs first (or last) touch."""
+        if not (self.sep(t_out) >= reach > self.sep(t_in)):
+            return None
+        for _ in range(60):
+            m = 0.5 * (t_out + t_in)
+            if self.sep(m) >= reach:
+                t_out = m
+            else:
+                t_in = m
+        return 0.5 * (t_out + t_in)
+
+    def between(self, i, rs, rp, u1, u2):
+        """A transit wholly between snapshots i and i+1, or None."""
+        a, b = self._rel(i), self._rel(i + 1)
+        if a is None or b is None:
+            return None
+        xa, ya, wa = project(a[0], self.basis)
+        xb, yb, wb = project(b[0], self.basis)
+        if wa <= 0 and wb <= 0:
+            return None
+        reach = rs + rp
+        times = self.traj.times
+        t0, t1 = times[i], times[i + 1]
+        h = t1 - t0
+        # A cheap, exact first test. The Hermite curve is the chord plus
+        # h10(u) h (va - c) + h11(u) h (vb - c), c the chord's velocity, and
+        # |h10|, |h11| never exceed 4/27: so it stays within that of the chord.
+        dx, dy = xb - xa, yb - ya
+        L2 = dx * dx + dy * dy
+        f = 0.0 if L2 == 0 else max(0.0, min(1.0, -(xa * dx + ya * dy) / L2))
+        vax, vay, _ = project(a[1], self.basis)
+        vbx, vby, _ = project(b[1], self.basis)
+        cx, cy = (dx / h, dy / h) if h > 0 else (0.0, 0.0)
+        bow = 4.0 / 27.0 * h * (math.hypot(vax - cx, vay - cy) + math.hypot(vbx - cx, vby - cy))
+        if math.hypot(xa + f * dx, ya + f * dy) > reach + bow:
+            return None
+        t_mid, s_min = self._minimum(t0, t1)
+        if not s_min < reach:
+            return None
+        start, end = self._contact(t0, t_mid, reach), self._contact(t1, t_mid, reach)
+        if start is None or end is None:
+            return None
+        return {"start": start, "end": end, "mid": t_mid, "duration": end - start,
+                "depth": blocked_fraction(s_min, rs, rp, u1, u2),
+                "impact_parameter": s_min / rs if rs else float("nan"),
+                "min_separation": s_min}
 
     def sep(self, t):
         times = self.traj.times

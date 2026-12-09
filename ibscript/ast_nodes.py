@@ -248,6 +248,33 @@ class ForStmt(Node):
 
 
 @dataclass
+class FitParam(Node):
+    name: str = ""
+    low: Any = None              # a uniform (or log-uniform) prior: low to high
+    high: Any = None
+    log: bool = False
+    prior: Any = None            # or a Gaussian prior: an `x +- s` expression
+    start: Any = None            # where the walkers begin, if not across the prior
+
+
+@dataclass
+class FitStmt(Node):
+    params: List[Any] = field(default_factory=list)
+    options: Dict[str, Any] = field(default_factory=dict)
+    path: Optional[str] = None
+    body: List[Any] = field(default_factory=list)
+
+
+@dataclass
+class LikelihoodStmt(Node):
+    kind: str = "value"          # value, rv or transits
+    value: Any = None
+    subjects: List[str] = field(default_factory=list)
+    around: Optional[str] = None
+    path: Optional[str] = None   # the data
+
+
+@dataclass
 class IfStmt(Node):
     branches: List[Any] = field(default_factory=list)  # (condition, [statements])
     otherwise: Optional[List[Any]] = None

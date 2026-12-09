@@ -41,7 +41,7 @@ STATEMENT_WORDS = {
     "report", "show", "view", "observe", "print", "say", "for", "scan", "sweep",
     "collect", "row", "if", "else", "elif", "otherwise", "fn", "function", "def",
     "include", "import", "use", "assert", "require", "seed", "repeat",
-    "continue", "extend", "burn", "thrust",
+    "continue", "extend", "burn", "thrust", "fit", "likelihood",
 }
 # (`stop` starts a statement inside an `on` block, but is left out of
 # STATEMENT_WORDS so that `simulate ...` may still wrap onto `stop when`)
@@ -216,6 +216,7 @@ class Parser:
             "if": self.if_stmt,
             "assert": self.assert_stmt, "require": self.assert_stmt,
             "seed": self.seed_stmt, "repeat": self.repeat_stmt,
+            "fit": self.fit_stmt, "likelihood": self.likelihood_stmt,
             "stop": self.stop_stmt,
             "continue": self.continue_stmt, "extend": self.continue_stmt,
             "burn": self.burn_stmt, "kick": self.burn_stmt,
@@ -232,7 +233,7 @@ class Parser:
                             "population, observer, simulate, continue, burn, thrust, "
                             "record, "
                             "observe, plot, animate, view, report, print, if, for, "
-                            "repeat, collect, assert, seed")
+                            "repeat, collect, assert, seed, fit, likelihood")
         return fn()
 
     # -- blocks --------------------------------------------------------
@@ -1322,6 +1323,89 @@ class Parser:
             node.parallel = self.expression()
         self.skip_newlines()
         node.body = self.block(self.statement)
+        return node
+
+    def fit_stmt(self):
+        """`fit m = 0.1 Mjup to 5 Mjup [log] [start GUESS], P = 3.52 day +- 0.01 day
+        [walkers N] [steps N] [burn N] [thin N] [parallel N] [seed N]
+        [into "file.csv"] { model }`"""
+        t = self.next()
+        node = A.FitStmt(line=t.line, col=t.col)
+        while True:
+            name = self.expect_ident("a parameter name")
+            if not (self.peek().is_op("=") or self.peek().is_word("in")):
+                self.error("give the parameter its prior: `%s = low to high` or "
+                           "`%s = value +- sigma`" % (name.text, name.text))
+            self.next()
+            par = A.FitParam(line=name.line, col=name.col, name=name.text)
+            first = self.expression()
+            if self.eat_word("to", "through"):
+                par.low, par.high = first, self.expression()
+                par.log = bool(self.eat_word("log", "logarithmic", "log_uniform"))
+            elif isinstance(first, A.Binary) and first.op == "+-":
+                par.prior = first
+            else:
+                self.error("give %s a range, `%s = 0.1 Mjup to 5 Mjup`, or a Gaussian "
+                           "prior, `%s = 3.52 day +- 0.01 day`"
+                           % (name.text, name.text, name.text))
+            if self.eat_word("start", "starting"):
+                self.eat_word("at", "near", "from")
+                par.start = self.expression()
+            node.params.append(par)
+            if self.peek().is_op(","):
+                self.next()
+                self.skip_newlines()
+                continue
+            break
+        while True:
+            save = self.i
+            self.skip_newlines()            # options may continue on the next line
+            w = self.word()
+            if w in ("walkers", "steps", "burn", "parallel", "seed", "thin"):
+                self.next()
+                node.options[w] = self.expression()
+            elif w in ("into", "to"):
+                self.next()
+                node.path = self.expect_string("an output file name").value
+            else:
+                self.i = save
+                break
+        self.skip_newlines()
+        node.body = self.block(self.statement)
+        return node
+
+    def likelihood_stmt(self):
+        """`likelihood rv [of Star] against "rv.csv"`, `likelihood transits [of b]
+        [across Star] against "t.csv"`, or `likelihood EXPR` (a log-likelihood)."""
+        t = self.next()
+        node = A.LikelihoodStmt(line=t.line, col=t.col)
+        w = self.word()
+        nxt = self.peek(1)
+        data_word = nxt.kind == IDENT and nxt.text.lower() in (
+            "of", "against", "across", "around", "velocity", "velocities")
+        if w in ("rv", "radial", "transits", "transit") and data_word:
+            self.next()
+            if w == "radial":
+                self.eat_word("velocity", "velocities")
+            node.kind = "rv" if w in ("rv", "radial") else "transits"
+            while True:
+                w = self.word()
+                if w == "of":
+                    self.next()
+                    node.subjects = self.name_list()
+                elif w in ("across", "around"):
+                    self.next()
+                    node.around = self.expect_ident("a star").text
+                elif w in ("against", "from", "with"):
+                    self.next()
+                    node.path = self.expect_string("the data file").value
+                else:
+                    break
+            if node.path is None:
+                self.error("say which data to compare with: `likelihood %s against "
+                           "\"data.csv\"`" % node.kind)
+            return node
+        node.value = self.expression()
         return node
 
     def assert_stmt(self):

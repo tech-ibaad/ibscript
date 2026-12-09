@@ -21,6 +21,8 @@ A complete reference. Everything here is implemented; nothing is aspirational.
 - [`assert` — checks that stop the run](#assert--checks-that-stop-the-run)
 - [Text and formatting](#text-and-formatting)
 - [Lists](#lists)
+- [Randomness and Monte Carlo](#randomness-and-monte-carlo)
+- [`fit` — fitting a model to data](#fit--fitting-a-model-to-data)
 - [Reference tables](#reference-tables)
 
 ---
@@ -1749,6 +1751,112 @@ would scramble the periods and every resonance between them.
 masses.
 
 ---
+
+## `fit` — fitting a model to data
+
+`fit` measures the parameters of a model from data: it runs the model block
+thousands of times and keeps parameter values in proportion to how well they
+explain the measurements (Bayesian inference, sampled with Markov chain Monte
+Carlo).
+
+```ibscript
+fit m = 0.05 Mjup to 2 Mjup, per = 6 day to 6.6 day
+    walkers 16 steps 300 parallel 4 into "chain.csv" {
+  system "Model" {
+    body Star { mass 1 Msun }
+    body b    { mass m; orbit Star { period per } }
+  }
+  simulate 60 day using ias15 sample 0.25 day
+  likelihood radial velocity of Star against "rv.csv"
+}
+print "m sin i = {m in Mjup:.3f}"
+```
+
+**Parameters and priors.** Each parameter is a name and what is known about
+it before the data, its *prior*:
+
+| prior | means |
+|---|---|
+| `m = 0.1 Mjup to 5 Mjup` | uniform between the two |
+| `a = 0.01 AU to 10 AU log` | uniform in the logarithm: every factor of ten equally likely |
+| `per = 3.524 day +- 0.002 day` | a Gaussian: a value already measured |
+
+Any of them may end in `start GUESS` (below). Inside the block, each name is
+an ordinary variable with units, used wherever a number may go.
+
+**What the data are.** Each `likelihood` in the block adds a term to the log
+likelihood. A fit may have several, to fit several data sets at once.
+
+| statement | compares |
+|---|---|
+| `likelihood radial velocity [of Star] against "rv.csv"` | the model's line-of-sight velocity at each time with the measured one; a constant offset (the systemic velocity) is fitted away |
+| `likelihood transits [of b] [across Star] against "t.csv"` | each measured transit time with the model's nearest one |
+| `likelihood EXPR` | adds EXPR, a plain number, to the log likelihood: for anything else |
+
+Data files are CSV with the columns `observe ... noise` writes: `time` (in
+yr, or a unit in brackets: `time[day]`), `rv[m/s]` and `error[m/s]` for
+velocities; `planet`, `mid[yr]` (or `observed[yr]`) and `mid_error[min]` (or
+`error[min]`) for transit times. Every measurement needs its error bar. Times
+are measured from the start of the run, so the model block must simulate
+across all of them.
+
+`likelihood EXPR` is the general form. A Gaussian measurement `x ± s` of
+some quantity the model computes is `likelihood -0.5 * ((q - x) / s)^2`.
+
+**The sampler** is the affine-invariant ensemble ("stretch move") of Goodman
+and Weare (2010), the method of `emcee`. A set of walkers move together, each
+proposing a step along the line to another, so a posterior that is long and
+narrow, or whose parameters are strongly correlated, is sampled as easily as
+a round one.
+
+| option | default | |
+|---|---|---|
+| `walkers N` | 16, or 2 × parameters + 2 | an even number, at least 2 × parameters + 2 |
+| `steps N` | 300 | steps of every walker: model runs = walkers × steps |
+| `burn N` | steps / 3 | steps discarded at the start, while the walkers find the posterior |
+| `thin N` | 1 | keep every Nth step |
+| `parallel N` | 1 | model runs in N processes at once |
+| `seed N` | | its own random sequence, independent of the script's `seed` |
+| `into "file.csv"` | | the chain: step, walker, every parameter, log posterior |
+
+The options may continue on the line after the parameters. A model that
+cannot run for some values (an orbit that cannot be built, a run that ends in
+an error) has likelihood zero there; the walkers simply stay away.
+
+**What comes out.** A table of each parameter's median and the distance to
+the 16th and 84th percentiles (one sigma for a Gaussian), and its
+autocorrelation time: the number of steps over which a walker forgets where
+it was. The posterior is trustworthy when the chain after burn-in is many
+autocorrelation times long; `fit` warns when it is under ten, or when there
+are fewer than a hundred independent samples. After the fit, each parameter
+is its median, the model block has run once more with the medians (so `plot`
+and `report` show the best model), and `posterior("m")` is the list of
+samples, for `mean`, `std`, `median` or a histogram.
+
+```
+fit: 2 parameters (m, per), 16 walkers, 300 steps across 4 processes
+  acceptance 0.67; posterior from 3200 samples after 100 burn-in steps
+  parameter  median  -1 sigma  +1 sigma  unit  autocorr
+  m          0.4475  -0.0119   +0.0095   Mjup  15
+  per        6.3102  -0.0041   +0.0046   day   13
+```
+
+**Hard posteriors.** Walkers start at draws from the priors. A likelihood
+that is far narrower than the prior, or has many peaks — transit-timing
+variations are the classic case — can leave them stranded on the wrong peak.
+`start GUESS` begins a parameter's walkers in a tiny ball (a ten-thousandth
+of the prior's width) around a guess, as one would start `emcee` around the
+result of an optimiser:
+
+```ibscript
+fit mc = 0.01 Mjup to 3 Mjup log start 0.3 Mjup, pb = 9.9 day to 10.1 day start 10 day { ... }
+```
+
+The prior is unchanged. A guess on the wrong peak gives a confident wrong
+answer, so compare starts, or look at the chain.
+
+`examples/32_fitting.ibs` recovers a planet from 25 noisy velocities, and fits
+radial velocities and transit times together.
 
 ## Reference tables
 

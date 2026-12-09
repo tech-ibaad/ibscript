@@ -1,0 +1,75 @@
+# Fitting a model to data.
+#
+# `fit` turns a simulation into a measurement. Give each unknown a prior,
+#
+#   m = 0.1 Mjup to 5 Mjup           uniform between two values
+#   a = 0.01 AU to 10 AU log         uniform in the logarithm
+#   per = 3.524 day +- 0.002 day     a Gaussian: a value already measured
+#
+# then write the model in the block, as you would any simulation, and say
+# what data it must match with `likelihood`. An ensemble sampler (the
+# affine-invariant "stretch move" of Goodman & Weare, as in emcee) runs the
+# model thousands of times and keeps the parameter values in proportion to
+# how well they explain the data. What comes out is the posterior: a median
+# and an error bar for every parameter, and the whole chain in a CSV file.
+#
+# Both data sets below are made here, from a "true" system, with
+# `observe ... noise`, so the fit can be checked against the truth.
+
+seed 32
+
+# --- 1. A planet from its star's wobble -----------------------------------
+# 25 radial velocities over two months, 4 m/s each.
+system "Truth" {
+  body Star { mass 1 Msun }
+  body b    { mass 0.45 Mjup; orbit Star { period 6.31 day } }
+}
+observer { toward (0, -1, 0) }
+simulate 60 day using ias15 sample 0.25 day
+observe radial velocity of Star epochs 25 noise 4 m/s into "out/fit_rv.csv"
+
+# The period is free over a wide range: the data alone must find it.
+fit m = 0.05 Mjup to 2 Mjup, per = 6 day to 6.6 day
+    walkers 16 steps 300 burn 100 parallel 4 seed 1 into "out/fit_rv_chain.csv" {
+  system "Model" {
+    body Star { mass 1 Msun }
+    body b    { mass m; orbit Star { period per } }
+  }
+  simulate 60 day using ias15 sample 0.25 day
+  likelihood radial velocity of Star against "out/fit_rv.csv"
+}
+print "b: m sin i = {m in Mjup:.3f} (true 0.45), period {per in day:.4f} (true 6.31)"
+
+# --- 2. Two data sets at once ----------------------------------------------
+# A transiting planet seen both ways: eight transits timed to a minute pin the
+# period, and the velocities give the mass. Each `likelihood` adds its own
+# term, so the fit weighs both. The transits last three hours and the run is
+# sampled every quarter day: they are found between the snapshots.
+system "Truth" {
+  body Star { mass 0.9 Msun; radius 0.85 Rsun }
+  body b    { mass 1.8 Mjup; radius 1.1 Rjup; orbit Star { period 3.71 day } }
+}
+simulate 30 day using ias15 sample 0.25 day
+observe transits of b noise 1 min into "out/fit_transits.csv"
+observe radial velocity of Star epochs 12 noise 15 m/s into "out/fit_rv2.csv"
+
+fit mb = 0.1 Mjup to 10 Mjup log, pb = 3.71 day +- 0.01 day
+    walkers 12 steps 200 burn 60 parallel 4 seed 2 into "out/fit_joint_chain.csv" {
+  system "Model" {
+    body Star { mass 0.9 Msun; radius 0.85 Rsun }
+    body b    { mass mb; radius 1.1 Rjup; orbit Star { period pb } }
+  }
+  simulate 30 day using ias15 sample 0.25 day
+  likelihood transits of b against "out/fit_transits.csv"
+  likelihood radial velocity of Star against "out/fit_rv2.csv"
+}
+let draws = posterior("pb")
+print "b: {mb in Mjup:.2f} (true 1.8), period {pb in day:.5f} +- {std(draws) in s:.0f} (true 3.71 day)"
+
+# Some likelihoods are too narrow, or have too many peaks, for walkers spread
+# across the prior to find: transit-timing variations are the classic case.
+# `start` begins the walkers in a tiny ball around a guess instead,
+#
+#   fit mc = 0.01 Mjup to 3 Mjup log start 0.3 Mjup, ...
+#
+# and the autocorrelation column says whether they then explored the posterior.

@@ -4805,6 +4805,162 @@ class TestSurveys(unittest.TestCase):
             self.assertIn(msg, str(cm.exception), tail)
 
 
+class TestShortTransits(unittest.TestCase):
+    """A transit shorter than the sample spacing falls between snapshots."""
+
+    def test_every_transit_is_found_whatever_the_sampling(self):
+        src = ('observer { toward (0, -1, 0) }\n'
+               'system "S" {\n  body Star { mass 1 Msun; radius 1 Rsun }\n'
+               '  body b { mass 0.1 Mjup; radius 0.8 Rjup; orbit Star { period 10 day } }\n}\n'
+               'simulate 200 day using ias15 sample %s\nobserve transits of b\n')
+        found = []
+        for sample in ("0.3 day", "1 hr"):        # the transit lasts 4.2 hours
+            i = run(src % sample)
+            found.append([e["mid"] for e in i.obs["transits"]])
+        self.assertEqual(len(found[0]), 20)
+        self.assertEqual(len(found[0]), len(found[1]))
+        for a, b in zip(*found):
+            self.assertLess(abs(a - b) * 525960, 0.01)     # minutes
+
+
+class TestFitting(unittest.TestCase):
+    """`fit`: Bayesian parameter estimation with an ensemble sampler."""
+
+    def test_sampler_recovers_a_correlated_gaussian(self):
+        import random
+        from ibscript.physics import mcmc
+
+        def lp(t):
+            x, y = t[0], t[1] / 1000.0
+            return -0.5 * (x * x + y * y - 1.6 * x * y) / 0.36
+        rng = random.Random(1)
+        start = [[rng.gauss(0, 0.1), rng.gauss(0, 100)] for _ in range(20)]
+        chain, _, acc = mcmc.stretch_sample(lp, start, 2500, rng)
+        xs = [w[0] for s in chain[500:] for w in s]
+        ys = [w[1] for s in chain[500:] for w in s]
+        sx = math.sqrt(sum(v * v for v in xs) / len(xs))
+        sy = math.sqrt(sum(v * v for v in ys) / len(ys))
+        rho = sum(a * b for a, b in zip(xs, ys)) / len(xs) / (sx * sy)
+        self.assertAlmostEqual(sx, 1.0, delta=0.1)
+        self.assertAlmostEqual(sy / 1000, 1.0, delta=0.1)
+        self.assertAlmostEqual(rho, 0.8, delta=0.05)
+        self.assertTrue(0.2 < acc < 0.9)
+        self.assertLess(mcmc.autocorrelation_time(chain[500:], 0), 100)
+        self.assertEqual(mcmc.quantiles([1, 2, 3, 4, 5], (0.5,)), [3])
+
+    MODEL = ('  system "M" {\n    body Star { mass 1 Msun }\n'
+             '    body P { mass m; orbit Star { period per } }\n  }\n'
+             '  simulate 12 day using ias15 sample 0.25 day\n')
+
+    def test_recovers_a_planet_from_noisy_velocities(self):
+        truth = ('system "T" {\n  body Star { mass 1 Msun }\n'
+                 '  body P { mass 1 Mjup; orbit Star { period 4 day } }\n}\n'
+                 'observer { toward (0, -1, 0) }\n'
+                 'simulate 12 day using ias15 sample 0.25 day\n'
+                 'observe rv of Star epochs 30 noise 5 m/s seed 3 into "rv.csv"\n')
+        with tempfile.TemporaryDirectory() as d:
+            i = run(truth + 'fit m = 0.2 Mjup to 3 Mjup, per = 4 day +- 0.05 day\n'
+                    '    walkers 12 steps 120 burn 40 parallel 4 seed 5 into "post.csv" {\n'
+                    + self.MODEL + '  likelihood rv of Star against "rv.csv"\n}\n'
+                    'let m_fit = m\n', out_dir=d)
+            with open(os.path.join(d, "post.csv")) as fh:
+                rows = list(csv_reader(fh))
+        self.assertEqual(rows[0], ["step", "walker", "m[Mjup]", "per[day]", "log_posterior"])
+        self.assertEqual(len(rows) - 1, 12 * 80)
+        mj = run_value(i, "1 Mjup")
+        m = [q.value / mj for q in i.posteriors["m"]]
+        from ibscript.physics import mcmc
+        med = mcmc.quantiles(m, (0.5,))[0]
+        sd = math.sqrt(sum((x - med) ** 2 for x in m) / len(m))
+        # K = 128 m/s from 30 points of 5 m/s: sigma_K / K = sqrt(2/30) 5/128 = 1.0%
+        self.assertLess(abs(med - 1.0), 4 * 0.010)
+        self.assertAlmostEqual(sd / 0.010, 1.0, delta=0.6)
+        self.assertAlmostEqual(run_value(i, "m_fit / 1 Mjup"), med, places=9)
+        self.assertEqual(run_value(i, 'len(posterior("m"))'), 12 * 80)
+        # afterwards the model is left at the medians
+        self.assertAlmostEqual(run_value(i, "mass(P) / 1 Mjup"), med, places=6)
+
+    def test_transit_times(self):
+        src = ('system "T" {\n  body Star { mass 1 Msun; radius 1 Rsun }\n'
+               '  body P { mass 1 Mjup; radius 1 Rjup; orbit Star { period 3.7 day } }\n}\n'
+               'observer { toward (0, -1, 0) }\n'
+               'simulate 40 day using ias15 sample 1 hr\n'
+               'observe transits noise 2 min seed 1 into "t.csv"\n'
+               'fit per = 3.69 day to 3.71 day walkers 8 steps 60 burn 20 seed 2 {\n'
+               '  system "M" {\n    body Star { mass 1 Msun; radius 1 Rsun }\n'
+               '    body P { mass 1 Mjup; radius 1 Rjup; orbit Star { period per } }\n  }\n'
+               '  simulate 40 day using ias15 sample 1 hr\n'
+               '  likelihood transits of P against "t.csv"\n}\n')
+        with tempfile.TemporaryDirectory() as d:
+            i = run(src, out_dir=d)
+        per = [q.value * 365.25 for q in i.posteriors["per"]]
+        med = sorted(per)[len(per) // 2]
+        # ten transits timed to 2 min: the period to about 2 min / (sqrt(10) * 4.5) ~ 10 s
+        self.assertAlmostEqual(med, 3.7, delta=5e-4)
+
+    def test_a_plain_log_likelihood(self):
+        # a Gaussian likelihood in x and a uniform prior: the posterior is the Gaussian
+        i = run('fit x = -10 to 10 walkers 16 steps 1500 burn 300 seed 1 {\n'
+                '  likelihood -0.5 * ((x - 2) / 0.5)^2\n}\n')
+        xs = [q.value for q in i.posteriors["x"]]
+        mean = sum(xs) / len(xs)
+        sd = math.sqrt(sum((v - mean) ** 2 for v in xs) / len(xs))
+        self.assertAlmostEqual(mean, 2.0, delta=0.08)
+        self.assertAlmostEqual(sd, 0.5, delta=0.06)
+        # a log range: the posterior stays inside it
+        j = run('fit s = 1 to 100 log walkers 6 steps 50 seed 1 {\n  likelihood 0\n}\n')
+        self.assertTrue(all(1 <= q.value <= 100 for q in j.posteriors["s"]))
+
+    def test_errors(self):
+        for src, msg in (
+                ('likelihood 1', "inside a `fit`"),
+                ('fit x = 1 { likelihood 0 }', "a range"),
+                ('fit x = 2 to 1 { likelihood 0 }', "empty"),
+                ('fit x = 1 AU to 2 s { likelihood 0 }', "mixes units"),
+                ('fit x = 0 to 1 log { likelihood 0 }', "above zero"),
+                ('fit x = 0 to 1, x = 0 to 2 { likelihood 0 }', "fitted twice"),
+                ('fit x = 0 to 1 steps 10 burn 10 { likelihood 0 }', "less than"),
+                ('fit x = 0 to 1 walkers 2 { likelihood 0 }', "at least"),
+                ('fit x = 0 to 1 { likelihood 1 AU }', "plain number"),
+                ('fit x = 0 to 1 { let y = no_such_thing }', "no starting point"),
+                ('fit x = 0 to 1 { fit y = 0 to 1 { likelihood 0 } }', "inside another"),
+                ('system "S" { body A { mass 1 Msun } body B { mass 0 kg; orbit A { a 1 AU } } }\n'
+                 'simulate 1 yr\nfit x = 0 to 1 { likelihood rv against "nofile.csv" }',
+                 "cannot read"),
+                ('let y = posterior("q")', "no fitted parameter"),
+                ('fit x = 0 to 1 start 2 { likelihood 0 }', "outside its prior"),
+                ('fit x = 0 AU to 1 AU start 0.5 s { likelihood 0 }', "same units"),
+                ('fit x = 1 to 2 log start -1 { likelihood 0 }', "above zero"),
+                ('fit x = 0 to 1\n  walkers 8\n  frobnicate 3 { likelihood 0 }', "")):
+            with self.assertRaises(IBScriptError, msg=src) as cm:
+                run(src)
+            self.assertIn(msg, str(cm.exception), src)
+
+    def test_start_finds_a_needle(self):
+        # a posterior a millionth the width of the prior: draws from the prior
+        # would never land on it, but walkers started near a guess do
+        i = run('fit x = -1000 to 1000 start 2.9 walkers 8 steps 400 burn 150 seed 3 {\n'
+                '  likelihood -0.5 * ((x - 3) / 0.001)^2\n}\n')
+        xs = [q.value for q in i.posteriors["x"]]
+        mean = sum(xs) / len(xs)
+        sd = math.sqrt(sum((v - mean) ** 2 for v in xs) / len(xs))
+        self.assertAlmostEqual(mean, 3.0, delta=0.0003)
+        self.assertAlmostEqual(sd / 0.001, 1.0, delta=0.25)
+
+    def test_options_may_continue_on_the_next_line(self):
+        i = run('fit x = 0 to 1\n    walkers 8 steps 20 burn 5 seed 1\n{\n  likelihood 0\n}\n')
+        self.assertEqual(len(i.posteriors["x"]), 8 * 15)
+
+    def test_thin_keeps_every_nth_step(self):
+        with tempfile.TemporaryDirectory() as d:
+            i = run('fit x = 0 to 1 walkers 8 steps 20 burn 5 thin 5 seed 1 into "c.csv" '
+                    '{ likelihood 0 }\n', out_dir=d)
+            with open(os.path.join(d, "c.csv")) as fh:
+                rows = list(csv_reader(fh))
+        self.assertEqual(len(i.posteriors["x"]), 8 * 3)
+        self.assertEqual(sorted({r[0] for r in rows[1:]}, key=int), ["6", "11", "16"])
+
+
 def run_value(interp, expr):
     from ibscript.parser import Parser
     return interp.eval(Parser(expr).expression()).value

@@ -857,7 +857,7 @@ def _burn_fuel(traj, force, t):
 def _integrate(traj, stepper, force, system, duration, dt, adaptive, start_t, sample,
                collisions, collision_factor, progress, checkpoint, checkpoint_every,
                key, stop, check_every, snapshot):
-    t0 = _time.time()
+    t0 = _time.perf_counter()
     snapshot()
     eps = 1e-12 * max(duration, 1.0)
     next_sample = start_t + sample
@@ -1024,7 +1024,7 @@ def _integrate(traj, stepper, force, system, duration, dt, adaptive, start_t, sa
     traj.encounters = getattr(stepper, "encounters", 0)
     traj.rejected = stepper.rejected
     traj.evaluations = force.evaluations
-    traj.wall_seconds = _time.time() - t0
+    traj.wall_seconds = _time.perf_counter() - t0
     if checkpoint:
         p_, v_ = stepper.state()
         for b, q, w in zip(system.bodies, p_, v_):

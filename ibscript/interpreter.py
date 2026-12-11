@@ -40,7 +40,7 @@ class Body:
                  "beta", "k2", "tidal_q", "tidal_lag", "inertia_factor", "world",
                  "area", "drag_coefficient", "reflectivity", "dry_mass", "air",
                  "zonal", "c22", "s22", "flattening", "nongrav", "yarkovsky",
-                 "age", "initial_mass", "kerr")
+                 "age", "initial_mass", "kerr", "parent")
 
     def __init__(self, name):
         self.name = name
@@ -87,6 +87,7 @@ class Body:
         self.c22 = 0.0                # sectoral harmonic, unnormalised
         self.s22 = 0.0
         self.flattening = 0.0         # (a - c) / a, for altitude and latitude
+        self.parent = None            # names of the body or bodies it was set to orbit
 
     def appearance(self):
         """star / gas / ice / moon / rocky, inferred from the physics if unset."""
@@ -847,7 +848,7 @@ class Interpreter(WorldsMixin):
                 try:
                     model[planet] = [e["mid"] for e in obsmod.find_transits(
                         traj, planet, star, self.observer.direction,
-                        self.observer.u1, self.observer.u2)]
+                        self.observer.u1, self.observer.u2) if not e.get("partial")]
                 except PhysicsError as exc:
                     self.fail(exc.message, node, cls=PhysicsError)
             mids = model[planet]
@@ -1822,19 +1823,21 @@ class Interpreter(WorldsMixin):
                     "radius", "luminosity"):
             return self._craft_function(name, traj, k, args, index, node)
         if len(args) == 2:
-            ref = index(args[1])
+            refs = [index(args[1])]
         else:
             try:
-                ref = index(traj.system.primary(exclude=traj.names[k]).name)
+                refs = self.host(traj, traj.names[k])[1]
             except Exception:
                 self.fail("%s() needs a second body to measure from" % name, node)
-        r = tuple(pos[k][j] - pos[ref][j] for j in range(3))
-        v = tuple(vel[k][j] - vel[ref][j] for j in range(3))
+        ref_mass = sum(traj.masses[h] for h in refs)
+        w = [(traj.masses[h] / ref_mass) if len(refs) > 1 else 1.0 for h in refs]
+        r = tuple(pos[k][j] - sum(wi * pos[h][j] for wi, h in zip(w, refs)) for j in range(3))
+        v = tuple(vel[k][j] - sum(wi * vel[h][j] for wi, h in zip(w, refs)) for j in range(3))
         if name in ("separation", "distance"):
             return Quantity(math.sqrt(sum(c * c for c in r)), LENGTH)
         if name == "speed":
             return Quantity(math.sqrt(sum(c * c for c in v)), VELOCITY)
-        mu = G * (traj.masses[k] + traj.masses[ref])
+        mu = G * (traj.masses[k] + ref_mass)
         try:
             el = kepler.state_to_elements(mu, r, v)
         except PhysicsError as exc:
@@ -1854,7 +1857,7 @@ class Interpreter(WorldsMixin):
             from .physics.pn import merger_time
             if not is_bound:
                 return Quantity(float("inf"), TIME)
-            return Quantity(merger_time(traj.masses[k], traj.masses[ref], el["a"],
+            return Quantity(merger_time(traj.masses[k], ref_mass, el["a"],
                                         el["e"]), TIME)
         return Quantity(el["i"], ANGLE)
 
@@ -3331,6 +3334,15 @@ class Interpreter(WorldsMixin):
                 body.atmosphere = self.q(p.value, DIMLESS,
                                          "atmosphere of %s" % body.name, p)
             elif key == "rings":
+                if p.value is None:
+                    body.rings = tuple(self.q(e, DIMLESS, "ring radius", p)
+                                       for e in p.extra["edges"])
+                    if body.rings[0] <= 0:
+                        self.fail("ring radii are in body radii and must be positive", p)
+                    if body.rings[1] <= body.rings[0]:
+                        self.fail("ring outer radius must exceed the inner one "
+                                  "(both in body radii)", p)
+                    continue
                 v = self.eval(p.value)
                 if v.is_vector:
                     body.rings = (v.value[0], v.value[1])
@@ -3398,11 +3410,7 @@ class Interpreter(WorldsMixin):
 
         if orbit_spec:
             parent_name, elements, pnode = orbit_spec
-            parent = sysdef.by_name(parent_name)
-            if parent is None:
-                self.fail("%s orbits %r, which is not defined above it"
-                          % (body.name, parent_name), pnode or decl,
-                          hint="declare the central body before the ones that orbit it")
+            parent = self.orbit_parent(sysdef, body, parent_name, pnode or decl)
             if "_state" in elements:
                 r, v = elements["_state"]
                 body.position = tuple(r[k] + parent.position[k] for k in range(3))
@@ -3411,13 +3419,10 @@ class Interpreter(WorldsMixin):
                 self.apply_orbit(body, parent, elements, pnode or decl)
         elif circular_around:
             parent_name, pnode = circular_around
-            parent = sysdef.by_name(parent_name)
-            if parent is None:
-                self.fail("%s orbits %r, which is not defined above it"
-                          % (body.name, parent_name), pnode)
+            parent = self.orbit_parent(sysdef, body, parent_name, pnode)
             if not has_pos:
                 self.fail("`velocity circular around %s` needs a position: add `at (r, 0, 0)`"
-                          % parent_name, pnode)
+                          % parent.name, pnode)
             rel = tuple(body.position[k] - parent.position[k] for k in range(3))
             mu = G * (parent.mass + body.mass)
             v = kepler.circular_velocity(mu, rel)
@@ -3425,6 +3430,67 @@ class Interpreter(WorldsMixin):
         if world_blocks or world_model:
             self.body_world(body, decl, sysdef, world_model, world_blocks, decl)
         return body
+
+    def orbit_parent(self, sysdef, body, names, node):
+        """The body, or the centre of mass of the bodies, that `body` is set to
+        orbit; remembered so reports measure its orbit from the same place."""
+        names = (names,) if isinstance(names, str) else tuple(names)
+        found = []
+        for n in names:
+            b = sysdef.by_name(n)
+            if b is None:
+                self.fail("%s orbits %r, which is not defined above it" % (body.name, n),
+                          node, hint="declare the central body before the ones that orbit it")
+            if b is body or any(b is f for f in found):
+                self.fail("%s cannot orbit %s: each body may appear once, and not "
+                          "itself" % (body.name, " + ".join(names)), node)
+            found.append(b)
+        body.parent = tuple(b.name for b in found)
+        if len(found) == 1:
+            return found[0]
+        m = sum(b.mass for b in found)
+        if m <= 0:
+            self.fail("%s orbits %s, which have no mass between them"
+                      % (body.name, " + ".join(body.parent)), node)
+        bary = Body(" + ".join(body.parent))
+        bary.mass = m
+        bary.position = tuple(sum(b.mass * b.position[k] for b in found) / m
+                              for k in range(3))
+        bary.velocity = tuple(sum(b.mass * b.velocity[k] for b in found) / m
+                              for k in range(3))
+        return bary
+
+    def host(self, traj, name):
+        """(label, [indices]) of what `name` orbits: the parent it was declared
+        with (one body or a group's centre of mass), otherwise the heaviest
+        other body."""
+        body = traj.system.by_name(name)
+        parent = getattr(body, "parent", None) if body is not None else None
+        if parent:
+            try:
+                idx = [traj.body_index(n) for n in parent]
+            except PhysicsError:
+                idx = None
+            alive = getattr(traj, "alive_until", None)
+            if idx and (alive is None or all(alive(i) >= alive(traj.body_index(name))
+                                             for i in idx)):
+                return " + ".join(parent), idx
+        primary = traj.system.primary(exclude=name)
+        return primary.name, [traj.body_index(primary.name)]
+
+    def relative_state(self, traj, k, host_idx, i):
+        """(mu, r, v) of body k about its host's centre of mass at snapshot i."""
+        masses = traj.masses_at(i)
+        if len(host_idx) == 1:
+            h = host_idx[0]
+            hp, hv, hm = traj.pos[i][h], traj.vel[i][h], masses[h]
+        else:
+            hm = sum(masses[h] for h in host_idx) or 1.0
+            hp = [sum(masses[h] * traj.pos[i][h][j] for h in host_idx) / hm for j in range(3)]
+            hv = [sum(masses[h] * traj.vel[i][h][j] for h in host_idx) / hm for j in range(3)]
+        r = tuple(traj.pos[i][k][j] - hp[j] for j in range(3))
+        v = tuple(traj.vel[i][k][j] - hv[j] for j in range(3))
+        return G * (hm + masses[k]), r, v
 
     def apply_orbit(self, body, parent, elements, node):
         kw = {}
@@ -4260,14 +4326,11 @@ class Interpreter(WorldsMixin):
             return [("%s.distance[%s]" % (target.path[0], lu),
                      lambda i: math.sqrt(sum(c * c for c in traj.pos[i][k])) / lf)]
         if field == "elements":
-            primary = traj.system.primary(exclude=target.path[0])
-            pk = traj.body_index(primary.name)
-            mu = G * (primary.mass + traj.masses[k])
+            host_idx = self.host(traj, target.path[0])[1]
 
             def elem(name, scale=1.0):
                 def f(i):
-                    r = tuple(traj.pos[i][k][j] - traj.pos[i][pk][j] for j in range(3))
-                    v = tuple(traj.vel[i][k][j] - traj.vel[i][pk][j] for j in range(3))
+                    mu, r, v = self.relative_state(traj, k, host_idx, i)
                     return kepler.state_to_elements(mu, r, v)[name] * scale
                 return f
             n = target.path[0]
@@ -4418,9 +4481,12 @@ class Interpreter(WorldsMixin):
             events = self._seen_events(events, spec, traj, direction)
             events.sort(key=lambda e: e["mid"])
             self.obs["transits"] = events
-            self.echo("observed %d transit%s of %s across %s"
+            cut = sum(1 for e in events if e.get("partial"))
+            self.echo("observed %d transit%s of %s across %s%s"
                       % (len(events), "" if len(events) == 1 else "s",
-                         ", ".join(planets), star))
+                         ", ".join(planets), star,
+                         " (%d cut off by the start or end of the run: no duration)" % cut
+                         if cut else ""))
             if node.path:
                 err = ["mid_error[min]"] if sigma else []
                 self.write_csv(node.path,
@@ -4474,8 +4540,9 @@ class Interpreter(WorldsMixin):
                 self.fail("transit timing needs a body with a `radius`", node)
             results, rows = {}, []
             for p in planets:
-                events = obsmod.find_transits(traj, p, star, direction,
-                                              self.observer.u1, self.observer.u2)
+                events = [e for e in obsmod.find_transits(traj, p, star, direction,
+                                                          self.observer.u1, self.observer.u2)
+                          if not e.get("partial")]
                 for ev in events:
                     ev["planet"] = p
                 events = self._seen_events(events, spec, traj, direction)
@@ -5074,13 +5141,10 @@ class Interpreter(WorldsMixin):
 
     def element_series(self, traj, name, key, unwrap=False):
         k = traj.body_index(name)
-        primary = traj.system.primary(exclude=name)
-        pk = traj.body_index(primary.name)
-        mu = G * (primary.mass + traj.masses[k])
+        about, host_idx = self.host(traj, name)
         out = []
         for i in range(traj.alive_until(k)):
-            r = tuple(traj.pos[i][k][j] - traj.pos[i][pk][j] for j in range(3))
-            v = tuple(traj.vel[i][k][j] - traj.vel[i][pk][j] for j in range(3))
+            mu, r, v = self.relative_state(traj, k, host_idx, i)
             out.append(kepler.state_to_elements(mu, r, v)[key])
         if unwrap:
             span = 2 * math.pi
@@ -5089,20 +5153,18 @@ class Interpreter(WorldsMixin):
                     out[i] -= span
                 while out[i] - out[i - 1] < -span / 2:
                     out[i] += span
-        return out, primary.name
+        return out, about
 
     def orbit_normal(self, traj, name, index=-1):
         k = traj.body_index(name)
-        primary = traj.system.primary(exclude=name)
-        pk = traj.body_index(primary.name)
+        about, host_idx = self.host(traj, name)
         i = index if index >= 0 else len(traj) - 1
-        r = tuple(traj.pos[i][k][j] - traj.pos[i][pk][j] for j in range(3))
-        v = tuple(traj.vel[i][k][j] - traj.vel[i][pk][j] for j in range(3))
+        _, r, v = self.relative_state(traj, k, host_idx, i)
         h = (r[1] * v[2] - r[2] * v[1], r[2] * v[0] - r[0] * v[2], r[0] * v[1] - r[1] * v[0])
         n = math.sqrt(sum(c * c for c in h))
         if n == 0:
-            return (0.0, 0.0, 0.0), primary.name
-        return tuple(c / n for c in h), primary.name
+            return (0.0, 0.0, 0.0), about
+        return tuple(c / n for c in h), about
 
     def scene_for(self, node, traj, names, lu, lf):
         az, el, zoom, style = self.camera_opts(node)
@@ -5325,13 +5387,10 @@ class Interpreter(WorldsMixin):
             rows = []
             for name in names:
                 k = traj.body_index(name)
-                primary = traj.system.primary(exclude=name)
-                pk = traj.body_index(primary.name)
-                mu = G * (primary.mass + traj.masses[k])
-                r = tuple(traj.pos[i][k][j] - traj.pos[i][pk][j] for j in range(3))
-                v = tuple(traj.vel[i][k][j] - traj.vel[i][pk][j] for j in range(3))
+                about, host_idx = self.host(traj, name)
+                mu, r, v = self.relative_state(traj, k, host_idx, i)
                 el = kepler.state_to_elements(mu, r, v)
-                rows.append([name, primary.name, _fmt(el["a"], 8), _fmt(el["e"], 5),
+                rows.append([name, about, _fmt(el["a"], 8), _fmt(el["e"], 5),
                              _fmt(el["i"] / DEG, 5), _fmt(el["node"] / DEG, 5),
                              _fmt(el["peri"] / DEG, 5), _fmt(el["period"], 6)])
             self.echo("osculating elements at t = %s yr" % _fmt(traj.times[i]))
@@ -5679,11 +5738,7 @@ class Interpreter(WorldsMixin):
             k = traj.body_index(name)
             normal, about = self.orbit_normal(traj, name)
             normals[name] = normal
-            primary = traj.system.by_name(about)
-            pk = traj.body_index(about)
-            mu = G * (primary.mass + traj.masses[k])
-            r = tuple(traj.pos[-1][k][j] - traj.pos[-1][pk][j] for j in range(3))
-            v = tuple(traj.vel[-1][k][j] - traj.vel[-1][pk][j] for j in range(3))
+            mu, r, v = self.relative_state(traj, k, self.host(traj, name)[1], len(traj) - 1)
             el = kepler.state_to_elements(mu, r, v)
             rows.append([name, about, _fmt(el["i"] / DEG, 5), _fmt(el["node"] / DEG, 5),
                          "(%s)" % ", ".join(_fmt(c, 4) for c in normal)])

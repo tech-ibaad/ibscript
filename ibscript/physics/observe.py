@@ -143,6 +143,11 @@ def find_transits(traj, planet, star, direction, u1=0.0, u2=0.0):
         ev = _summarize(times, seps, blocked, i0, i1, rs)
         if sky.ok:
             ev.update(sky.refine(i0, i1, rs, rp, u1, u2, ev))
+        if i0 == 0 or i1 == len(times) - 1:
+            # under way when the run began, or still going when it ended: its
+            # duration is unknown and its middle may lie outside the run
+            ev["partial"] = True
+            ev["duration"] = float("nan")
         events.append(ev)
     if sky.ok:
         # a transit shorter than the sample spacing can fall between two

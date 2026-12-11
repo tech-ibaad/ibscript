@@ -15,6 +15,17 @@ running under every later 1.x.
   `ias15`.
 
 ### Fixed
+- Orbit reports measured every body from the heaviest other one, so a moon
+  came out on a hyperbola about its star and a circumbinary planet's
+  elements wobbled with one star. `report elements`, `report inclinations`,
+  element plots and records, and `semimajor(X)`-style functions now measure
+  from the body or bodies it was declared to orbit.
+- `rings (inner, outer)`, as documented, was a syntax error (a vector needs
+  three components).
+- A transit under way at the start of a run, or at its end, was reported
+  with a duration of the snapshots it spanned (zero at t = 0) and a middle
+  pinned to the edge. It is now marked as cut off, with no duration, and kept
+  out of transit timing and fits.
 - A transit shorter than the `sample` interval could fall between two
   snapshots and be missed (seven of twenty four-hour transits at a 0.3-day
   sampling). Each gap between snapshots is now checked on the interpolated
@@ -58,6 +69,10 @@ running under every later 1.x.
   below the strongest no longer sets the step.
 
 ### Added
+- `orbit A + B { ... }` places a body about the centre of mass of several
+  bodies, as a planet around a binary star; `velocity circular around A + B`
+  likewise. `examples/33_kepler16.ibs` builds Kepler-16 from its published
+  parameters this way.
 - `fit`: Bayesian parameter estimation. Parameters take uniform,
   log-uniform or Gaussian priors; the model block is any simulation; each
   `likelihood` compares it with radial velocities or transit times (as

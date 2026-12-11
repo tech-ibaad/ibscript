@@ -1,0 +1,57 @@
+# Kepler-16: a real planet with two suns ("Tatooine"), from published values.
+#
+# Doyle et al. 2011, Science 333, 1602, Tables 1-2: two dwarf stars on a
+# 41.08-day orbit, and a Saturn-mass planet circling both every 228.8 days.
+# Every mass, radius, temperature, period, eccentricity and angle below is
+# the published one. The orbits are nearly edge-on to us (i ~ 90 deg), which
+# is why Kepler saw the stars eclipse each other and the planet transit them.
+# The observer looks along z: the x-y plane is the plane of the sky.
+#
+# What comes out (15 years from January 2010, about a second):
+#  - the binary keeps its published a = 0.2243 AU and 41.08-day period, and
+#    eclipses every orbit;
+#  - the planet's transits wander by up to 2.2 days from a fixed period, as the
+#    star it crosses is itself moving - the signature that made Kepler-16b
+#    unmistakable;
+#  - the planet's tilted orbit precesses, so the transits stop. Here the last
+#    full transit of star A is in mid-2017 and a final grazing one in late
+#    2018; Kepler-16b really did stop crossing A in 2018. Transits of the
+#    small star B end in 2012 here, against 2014 observed: which of B's
+#    passes the planet catches depends on where both are in their orbits,
+#    and the starting angles below are approximate (the published elements
+#    fix the orbits' shapes and tilts, not exactly where each body was).
+#  - energy is kept to 1e-9.
+
+system "Kepler-16" {
+  epoch "JD 2455212.12316"           # Kepler's reference epoch, January 2010
+
+  body A { mass 0.6897 Msun; radius 0.6489 Rsun; temperature 4450 K
+           luminosity 0.148 Lsun; appearance star }
+  body B { mass 0.20255 Msun; radius 0.22623 Rsun; temperature 3311 K
+           luminosity 0.0057 Lsun; appearance star
+           # starts at conjunction, B in front of A: a primary eclipse at t = 0
+           orbit A { period 41.079220 day; e 0.15944; i 90.3401 deg
+                     node 0 deg; peri 263.464 deg; true_anomaly 186.536 deg } }
+
+  # the planet orbits the centre of mass of the pair, not either star
+  body Kepler16b { mass 0.333 Mjup; radius 0.7538 Rjup; appearance gas
+                   surface "#d9c7a3"; surface2 "#8f7a5a"; atmosphere 0.02
+                   orbit A + B { period 228.776 day; e 0.0069; i 90.0322 deg
+                                 node 0.003 deg; peri 318 deg; true_anomaly 132 deg } }
+}
+
+simulate 15 yr step 0.05 day using yoshida sample 0.5 day
+
+report summary
+report elements
+report energy drift
+
+# what Kepler saw: eclipses of the stars, and the planet crossing each star
+observe transits of B across A into "out/k16_eclipses.csv"
+observe transits of Kepler16b across A into "out/k16_transits_A.csv"
+observe transits of Kepler16b across B into "out/k16_transits_B.csv"
+observe light curve into "out/k16_lightcurve.csv"
+observe transit timing of Kepler16b across A into "out/k16_ttv.csv"
+
+view orbits into "out/kepler16.html" trail 500 azimuth 30 deg elevation 20 deg
+plot orbits into "out/kepler16_3d.svg" projection 3d azimuth 30 deg elevation 20 deg

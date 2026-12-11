@@ -4971,5 +4971,95 @@ def csv_reader(fh):
     return csv.reader(fh)
 
 
+class TestHierarchicalOrbits(unittest.TestCase):
+    """`orbit A + B { }`, reports measured from the declared parent, ring edges."""
+
+    BINARY = """
+    system "K" {
+      body A { mass 0.69 Msun; radius 0.65 Rsun }
+      body B { mass 0.2 Msun; radius 0.23 Rsun
+               orbit A { a 0.224 AU; e 0.16 } }
+      body P { mass 0.3 Mjup; radius 0.75 Rjup
+               orbit A + B { a 1.4 AU; i 20 deg; node 40 deg } }
+      body Moon { mass 1e-9 Msun; orbit P { a 0.003 AU } }
+    }
+    simulate %s step 0.05 day using yoshida sample 0.5 day
+    """
+
+    def test_a_circumbinary_planet_starts_on_its_orbit_about_the_pair(self):
+        i = run(self.BINARY % "0.01 yr")
+        traj = i.run
+        m = traj.masses
+        a, b, p = (traj.body_index(n) for n in ("A", "B", "P"))
+        cm = [(m[a] * traj.pos[0][a][j] + m[b] * traj.pos[0][b][j]) / (m[a] + m[b])
+              for j in range(3)]
+        r = math.sqrt(sum((traj.pos[0][p][j] - cm[j]) ** 2 for j in range(3)))
+        self.assertAlmostEqual(r, 1.4, places=9)
+        cv = [(m[a] * traj.vel[0][a][j] + m[b] * traj.vel[0][b][j]) / (m[a] + m[b])
+              for j in range(3)]
+        v = math.sqrt(sum((traj.vel[0][p][j] - cv[j]) ** 2 for j in range(3)))
+        self.assertAlmostEqual(v, math.sqrt(units.G * (m[a] + m[b] + m[p]) / 1.4), places=9)
+
+    def test_reports_measure_from_the_declared_parent(self):
+        i = run(self.BINARY % "40 yr" + "report elements\nreport inclinations\n")
+        text = "\n".join(i.lines)
+        self.assertRegex(text, r"P\s+A \+ B\s+1\.(39|40)")      # about the pair, bound
+        self.assertRegex(text, r"Moon\s+P\s+0\.00(29|30)")      # about its planet
+        # the tilted orbit's node regresses at the analytic circumbinary rate
+        node, _ = i.element_series(i.run, "P", "node", unwrap=True)
+        incl, _ = i.element_series(i.run, "P", "i")
+        rate = (node[-1] - node[0]) / (math.pi / 180) / 40
+        mt, mb, ab = 0.89, 0.69 * 0.2 / 0.89 ** 2, 0.224
+        n = 2 * math.pi / math.sqrt(1.4 ** 3 / mt)
+        expect = -0.75 * n * mb * (ab / 1.4) ** 2 * math.cos(20 * (math.pi / 180)) \
+            * (1 + 1.5 * 0.16 ** 2) / (math.pi / 180)
+        self.assertAlmostEqual(rate / expect, 1.0, delta=0.03)
+        self.assertAlmostEqual(incl[-1] / (math.pi / 180), 20.0, delta=0.5)
+
+    def test_circular_velocity_about_a_pair_and_errors(self):
+        i = run("""
+        system "K" {
+          body A { mass 1 Msun }
+          body B { mass 1 Msun; orbit A { a 0.1 AU } }
+          body P { mass 1e-9 Msun; at (1 AU, 0, 0); velocity circular around A and B }
+        }
+        simulate 0.01 yr
+        report elements of P
+        """)
+        self.assertRegex("\n".join(i.lines), r"P\s+A \+ B")
+        for bad, msg in [("orbit A + Nope { a 1 AU }", "not defined"),
+                         ("orbit A + A { a 1 AU }", "appear once"),
+                         ("orbit A + P { a 1 AU }", "not defined")]:
+            with self.assertRaises(IBScriptError) as ctx:
+                run('system "K" {\n body A { mass 1 Msun }\n body P { mass 1e-9 Msun; %s }\n}\n'
+                    % bad)
+            self.assertIn(msg, str(ctx.exception))
+
+    def test_a_transit_cut_off_by_the_run_has_no_duration(self):
+        from ibscript.physics import observe as obsmod
+        src = ('system "T" {\n body S { mass 1 Msun; radius 1 Rsun }\n'
+               ' body P { mass 1 Mjup; radius 1 Rjup; orbit S { period 3 day; i 90 deg } }\n}\n'
+               'simulate %s step 0.01 day sample 0.02 day\n')
+        full = run(src % "4 day")
+        evs = obsmod.find_transits(full.run, "P", "S", (0, 0, 1))
+        self.assertTrue(evs and not any(e.get("partial") for e in evs[1:-1]))
+        mid = evs[0]["mid"] if not evs[0].get("partial") else evs[1]["mid"]
+        cut = run(src % ("%.9f yr" % mid) + 'observe transits into "%s"\n'
+                  % os.path.join(tempfile.mkdtemp(), "t.csv"))
+        last = cut.obs["transits"][-1]
+        self.assertTrue(last.get("partial"))
+        self.assertTrue(math.isnan(last["duration"]))
+        self.assertIn("cut off", "\n".join(cut.lines))
+
+    def test_ring_edges(self):
+        src = ('system "R" {\n body S { mass 1 Msun }\n body G { mass 1 Mjup; radius 1 Rjup; '
+               'rings %s; orbit S { a 5 AU } }\n}\n')
+        i = run(src % "(1.3, 2.4)")
+        self.assertEqual(i.system.by_name("G").rings, (1.3, 2.4))
+        for bad in ("(2.4, 1.3)", "(0, 2)"):
+            with self.assertRaises(IBScriptError):
+                run(src % bad)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

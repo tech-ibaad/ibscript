@@ -472,6 +472,15 @@ class Parser:
             node.props = self.block(self.body_prop)
         return node
 
+    def parent_names(self, what):
+        """`Star` or `A + B [+ C ...]` (also `A and B`): the body or bodies orbited.
+        One name comes back as a string, several as a tuple."""
+        names = [self.expect_ident(what).text]
+        while self.peek().is_op("+") or self.word() == "and":
+            self.next()
+            names.append(self.expect_ident(what).text)
+        return names[0] if len(names) == 1 else tuple(names)
+
     def body_prop(self):
         t = self.expect_ident("a body property")
         key = t.text.lower()
@@ -483,21 +492,31 @@ class Parser:
         key = aliases.get(key, key)
 
         if key in ("orbit", "orbiting", "orbits"):
-            parent = self.expect_ident("the name of the body being orbited")
+            parents = self.parent_names("the name of the body being orbited")
             elems = {}
             if self.peek().is_op("{"):
                 for p in self.block(self.orbit_prop):
                     elems[p.key] = p.value
             return A.Prop(line=t.line, col=t.col, key="orbit", value=None,
-                          extra={"parent": parent.text, "elements": elems})
+                          extra={"parent": parents, "elements": elems})
+
+        if key == "rings" and self.peek().is_op("("):
+            # `rings (inner, outer)`: two numbers, which is not a vector
+            self.next()
+            inner = self.expression()
+            self.expect_op(",")
+            outer = self.expression()
+            self.expect_op(")")
+            return A.Prop(line=t.line, col=t.col, key="rings", value=None,
+                          extra={"edges": (inner, outer)})
 
         if key == "velocity":
             if self.word() in ("circular", "kepler", "keplerian"):
                 self.next()
                 self.eat_word("around", "about", "orbiting")
-                parent = self.expect_ident("the name of the central body")
+                parents = self.parent_names("the name of the central body")
                 return A.Prop(line=t.line, col=t.col, key="velocity", value=None,
-                              extra={"circular": parent.text})
+                              extra={"circular": parents})
             return A.Prop(line=t.line, col=t.col, key="velocity", value=self.expression())
 
         if key in ("preset", "like", "template"):

@@ -149,8 +149,8 @@ Properties may appear in any order, separated by `;`, `,` or newlines.
 | `radius 1 Rsun` | needed for transits and light curves; also sizes the dot in animations |
 | `at (x, y, z)` | position (aliases: `position`, `pos`) |
 | `velocity (vx, vy, vz)` | velocity (aliases: `v`, `vel`) |
-| `velocity circular around Sun` | the speed that makes the current position a circular orbit |
-| `orbit Sun { ... }` | place the body by orbital elements relative to an already-declared body |
+| `velocity circular around Sun` | the speed that makes the current position a circular orbit; `around A + B` uses the centre of mass of A and B |
+| `orbit Sun { ... }` | place the body by orbital elements relative to an already-declared body; `orbit A + B { ... }` (or `A and B`) orbits the centre of mass of several, as a planet circles a binary star |
 | `preset earth` | load a catalogue body (see [presets](#presets)); explicit properties still win |
 | `color "#ff8800"` | or a name: red, blue, green, orange, yellow, purple, grey, white, black, cyan, pink |
 | `fixed` | hold the body still (an anchored central mass) |
@@ -209,6 +209,29 @@ Inside `orbit Parent { ... }`:
 | `since_periapsis` | `tp`, `time_from_periapsis` | where the body is that long after periapsis; negative means still on its way in. Use instead of `anomaly`; works for any `e` |
 
 `mu = G(M_parent + m_body)`, so the elements are the usual osculating ones.
+
+**Orbiting more than one body.** `orbit A + B { ... }` places the body about
+the centre of mass of A and B, with `mu = G(M_A + M_B + m_body)`: the Jacobi
+elements a planet around a binary star is described by.
+
+```ibscript
+body B { mass 0.2 Msun; orbit A { period 41.08 day; e 0.16 } }
+body Planet { mass 0.33 Mjup; orbit A + B { period 228.8 day } }
+```
+
+**Reports measure from the declared parent.** `report elements`, `report
+inclinations`, `plot eccentricity` and the other element plots, `record
+X.elements` and the one-body `semimajor(X)`-style functions measure a body's
+orbit from what it was declared to orbit (with `orbit` or `velocity circular
+around`), so a moon is reported about its planet and a circumbinary planet
+about the pair. A body placed by explicit vectors is measured from the
+heaviest other body, as before.
+
+The osculating elements of a planet around a binary are not constant even
+when nothing is wrong: the pair is not a point mass, so a and e oscillate on
+the binary's period and the orbit precesses. Published elements of such
+planets are averages or fits, and a run started from them will not report
+them back exactly.
 
 **Unbound orbits.** A hyperbola takes `a` (either sign) or `q` with `e > 1`. A
 parabola, `e 1`, has no semi-major axis, so it takes `q`; its `anomaly` is the
@@ -1086,6 +1109,10 @@ observe astrometry of Star into "wobble.csv"           # needs an observer dista
 | `observe transit timing [of P...]` | fits T(n) = T₀ + nP to the transits and reports the O−C residuals — the variations caused by the other planets | radii |
 
 Defaults: the star is the most massive body, the planets are everything else.
+
+A transit already under way when the run starts, or still going when it ends,
+is listed with no duration (`nan`) and counted in the message; `transit
+timing` and `fit` leave it out, since its middle may lie outside the run.
 
 Transit mid-times, contacts and durations are found between snapshots, on the
 planet's interpolated path, so they are exact whatever `sample` was: a

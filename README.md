@@ -140,6 +140,7 @@ ibs validate               # check this install against classic problems
 | `30_uncertainty.ibs` | error bars carried into predictions: 100 virtual asteroids at a close approach to the Earth, and a Monte Carlo over planet masses |
 | `31_survey.ibs` | what a telescope would see: a noisy radial-velocity campaign scheduled at night, a ground-based transit survey, a 500 ppm light curve, and the light-travel-time effect of a hidden third star |
 | `32_fitting.ibs` | fitting models to data: a planet's mass and period from 25 noisy radial velocities, and a joint fit of velocities and transit times, with error bars from an ensemble MCMC sampler |
+| `33_kepler16.ibs` | a real planet with two suns, built from its published parameters with `orbit A + B`: eclipses, transits that wander by days, and the precession that ended Kepler-16b's transits of the bigger star in 2018 |
 
 ## Three dimensions
 

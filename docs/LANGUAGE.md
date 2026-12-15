@@ -1639,8 +1639,13 @@ plot orbits title "a = {a in AU:.2f}" into "orbit_{a / AU:.2f}.svg"
 This works in `print`, in `let`, in titles, and in output file names, so each
 trial of a sweep can write its own file. A unit is part of the text, so for a
 file name divide it out — `{a / AU:.2f}` gives `1.52`, where
-`{a in AU:.2f}` gives `1.52 AU`. A string cannot contain its own quote
-character; use the other kind of quote around it.
+`{a in AU:.2f}` gives `1.52 AU`.
+
+Inside a string, `\n` is a new line, `\t` a tab, `\\` a backslash and `\"` or `\'` a
+quote; a backslash before anything else is kept as it is. **Write file paths
+with forward slashes**, which work on Windows too: `"C:/Users/me/data.csv"`. A
+Windows path written with backslashes breaks wherever it contains `\n` or `\t`
+(`"C:\new\temp.csv"`).
 
 ---
 

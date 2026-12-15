@@ -125,7 +125,9 @@ def tokenize(source, filename=None):
                     err("unterminated string literal")
                 if source[i] == "\\" and i + 1 < n:
                     esc = source[i + 1]
-                    buf.append({"n": "\n", "t": "\t", "\\": "\\", '"': '"', "'": "'"}.get(esc, esc))
+                    # a backslash before anything else is kept, so a Windows path such as
+                    # "C:\Users\me\data.csv" survives (except where it spells \n or \t)
+                    buf.append({"n": "\n", "t": "\t", "\\": "\\", '"': '"', "'": "'"}.get(esc, "\\" + esc))
                     i += 2
                     col += 2
                     continue

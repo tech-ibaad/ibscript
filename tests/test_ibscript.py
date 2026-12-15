@@ -2509,8 +2509,10 @@ class TestRobustness(unittest.TestCase):
         "massless oblate body": ('system "s" { body E { mass 0; radius 1 Rearth; j2 1e-3 }\n'
                                  '  body S { mass 1e-20 Msun; orbit E { a 1e-4 AU } } }\n'
                                  'simulate 1 day step 1 h', "no mass"),
+        # a path through an existing file can be written on no system
         "unwritable output": ('system "s" { body S { mass 1 Msun } }\nsimulate 1 yr step 1 day\n'
-                              'record S.position into "/proc/no/such/dir/x.csv"', "could not write"),
+                              'record S.position into "%s/x.csv"' % __file__.replace("\\", "/"),
+                              "could not write"),
     }
 
     def test_bad_scripts_give_clean_errors(self):
@@ -2520,6 +2522,11 @@ class TestRobustness(unittest.TestCase):
                     with tempfile.TemporaryDirectory() as d:
                         run(src, out_dir=d)
                 self.assertIn(needle, ctx.exception.message)
+
+    def test_backslashes_in_strings(self):
+        i = run('let p = "C:\\Users\\me\\x.csv"\nlet q = "a\\tb\\\\c\\"d"')
+        self.assertEqual(i.env["p"], "C:\\Users\\me\\x.csv")
+        self.assertEqual(i.env["q"], 'a\tb\\c"d')
 
     def test_text_still_works_where_it_should(self):
         i = run('let a = "ab" + "cd"\nlet b = "x" == "x"\nlet c = "x" != "y"')
@@ -3776,6 +3783,7 @@ class TestTimeAndSatellites(unittest.TestCase):
                 fh.write("ISS (ZARYA)\n%s\n%s\n\nOTHER\n%s\n%s\n" % (
                     self.ISS + self.ISS_DRAG))
             src = ('system { body Earth { preset earth }\n body %s { tle file "%s"%s } }')
+            path = path.replace("\\", "/")      # forward slashes work on every system
             i = run(src % ("ISS", path, ""))
             self.assertIn("25544", "\n".join(i.lines))
             run(src % ("Station", path, ' entry "other"'))
@@ -3785,7 +3793,7 @@ class TestTimeAndSatellites(unittest.TestCase):
             with self.assertRaises(IBScriptError):
                 run(src % ("Sat", path, " entry 25544"))           # two sets match
             with self.assertRaises(IBScriptError):
-                run(src % ("Sat", os.path.join(d, "missing.txt"), ""))
+                run(src % ("Sat", os.path.join(d, "missing.txt").replace("\\", "/"), ""))
         with self.assertRaises(IBScriptError):
             run('system { body ISS { tle "%s" "%s" } }' % self.ISS)  # no Earth
         with self.assertRaises(IBScriptError):
@@ -5056,7 +5064,7 @@ class TestHierarchicalOrbits(unittest.TestCase):
         self.assertTrue(evs and not any(e.get("partial") for e in evs[1:-1]))
         mid = evs[0]["mid"] if not evs[0].get("partial") else evs[1]["mid"]
         cut = run(src % ("%.9f yr" % mid) + 'observe transits into "%s"\n'
-                  % os.path.join(tempfile.mkdtemp(), "t.csv"))
+                  % os.path.join(tempfile.mkdtemp(), "t.csv").replace("\\", "/"))
         last = cut.obs["transits"][-1]
         self.assertTrue(last.get("partial"))
         self.assertTrue(math.isnan(last["duration"]))

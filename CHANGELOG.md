@@ -198,6 +198,11 @@ First public release.
 - User functions may recurse at most 100 deep.
 
 ### Fixed
+- A backslash in a string before anything but `n`, `t`, `\\` or a quote was
+  dropped, so a Windows path such as `"C:\Users\me\data.csv"` became
+  `C:Usersmedata.csv`. It is now kept; the docs recommend forward slashes.
+- On a console that cannot show ±, ° or ☉ (cp1252 on Windows), printing a
+  report crashed with UnicodeEncodeError; such characters are now replaced.
 - Orbit reports measured every body from the heaviest other one, so a moon
   came out on a hyperbola about its star and a circumbinary planet's
   elements wobbled with one star. `report elements`, `report inclinations`,

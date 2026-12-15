@@ -141,7 +141,20 @@ def cmd_repl(args):
             print("internal error: %s" % exc, file=sys.stderr)
 
 
+def _safe_stdout():
+    """Output uses ±, °, ☉ and box rules. A console or pipe that cannot encode
+    them (cp1252 on Windows) gets a replacement character, not a crash."""
+    for stream in (sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", None) or "").lower().replace("-", "")
+        if enc != "utf8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(errors="replace")
+            except (ValueError, OSError):
+                pass
+
+
 def main(argv=None):
+    _safe_stdout()
     p = argparse.ArgumentParser(
         prog="ibs", description="IBScript - a small language for astronomical simulations")
     p.add_argument("--version", action="version", version="IBScript " + __version__)

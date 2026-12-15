@@ -2722,7 +2722,7 @@ class Interpreter(WorldsMixin):
                 path = prop.extra["file"]
                 path = path if os.path.isabs(path) else os.path.join(base, path)
                 try:
-                    with open(path) as fh:
+                    with open(path, encoding="utf-8", errors="replace") as fh:
                         sets = sgp4.read_file(fh.read())
                 except OSError as exc:
                     self.fail("cannot read the TLE file %r: %s"

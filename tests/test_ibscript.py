@@ -6,6 +6,7 @@ import sys
 import re
 import tempfile
 import unittest
+import builtins
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -15,6 +16,14 @@ from ibscript.errors import IBScriptError, ParseError, PhysicsError, UnitError
 from ibscript import catalog
 from ibscript.physics import analysis, kepler, nbody, observe, potentials, stellar
 from ibscript.scene3d import Camera, Scene3D
+
+
+def open(file, mode="r", *args, **kw):
+    """IBScript reads and writes UTF-8 everywhere; so do the tests, whatever
+    the platform's default encoding (cp1252 on Windows)."""
+    if "b" not in mode and "encoding" not in kw and len(args) < 2:
+        kw["encoding"] = "utf-8"
+    return builtins.open(file, mode, *args, **kw)
 
 
 class python_only:
@@ -1902,7 +1911,8 @@ class TestCLI(unittest.TestCase):
 
     def test_bad_script_exits_nonzero(self):
         from ibscript import cli
-        with tempfile.NamedTemporaryFile("w", suffix=".ibs", delete=False) as fh:
+        with tempfile.NamedTemporaryFile("w", suffix=".ibs", delete=False,
+                                         encoding="utf-8") as fh:
             fh.write("simulate 3 parsecs\n")
             name = fh.name
         try:
@@ -2344,7 +2354,8 @@ class TestGridSweeps(unittest.TestCase):
                 fh.write('for k = 1 to 6 in 6 steps parallel 3 {\n  print "trial", k\n}\n')
             here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
             out = subprocess.run([sys.executable, "-m", "ibscript.cli", "run", path],
-                                 cwd=here, capture_output=True, text=True).stdout
+                                 cwd=here, capture_output=True, encoding="utf-8",
+                                 env=dict(os.environ, PYTHONIOENCODING="utf-8")).stdout
         self.assertEqual(sum(1 for ln in out.splitlines() if ln.startswith("trial")), 6)
 
     def test_value_list_then_range(self):

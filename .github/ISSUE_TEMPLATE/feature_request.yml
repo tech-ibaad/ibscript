@@ -1,0 +1,16 @@
+name: Feature request
+description: New physics, syntax, output or example
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What you want to simulate or measure
+      description: The problem you are trying to solve, not only the feature.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: How it could look
+      description: The script you would like to be able to write, and any references (papers, other codes) for the physics.

@@ -1,0 +1,4 @@
+# Normalise line endings so Windows checkouts behave like the others.
+* text=auto eol=lf
+*.png binary
+*.jpg binary

@@ -7,66 +7,9 @@ running under every later 1.x.
 
 ## [Unreleased]
 
-### Changed
-- G M☉ is now the IAU 2015 nominal value exactly; the solar mass in kg is
-  derived from it. It was 3e-5 too large, which made every period 1.5e-5
-  short (eight minutes a year). Results of chaotic runs move accordingly.
-- WHFast that breaks down at a close encounter says to use `hybrid` or
-  `ias15`.
+## [1.0.0] - 2026-12-15
 
-### Fixed
-- Orbit reports measured every body from the heaviest other one, so a moon
-  came out on a hyperbola about its star and a circumbinary planet's
-  elements wobbled with one star. `report elements`, `report inclinations`,
-  element plots and records, and `semimajor(X)`-style functions now measure
-  from the body or bodies it was declared to orbit.
-- `rings (inner, outer)`, as documented, was a syntax error (a vector needs
-  three components).
-- A transit under way at the start of a run, or at its end, was reported
-  with a duration of the snapshots it spanned (zero at t = 0) and a middle
-  pinned to the edge. It is now marked as cut off, with no duration, and kept
-  out of transit timing and fits.
-- A transit shorter than the `sample` interval could fall between two
-  snapshots and be missed (seven of twenty four-hour transits at a 0.3-day
-  sampling). Each gap between snapshots is now checked on the interpolated
-  path.
-- Run times were measured with the wall clock, which can step backwards (on
-  WSL a run once reported -0.71 s).
-- Transit mid-times, contacts and durations were the nearest snapshots, so
-  transit timing variations had a floor of the sampling interval over √12
-  (six minutes at a 20-minute `sample`). They are now found on the
-  interpolated path between snapshots.
-- The periodogram of unevenly timed data (a radial-velocity campaign) did
-  not look below the average spacing, so it missed short-period planets. It
-  now searches down to a day, on a grid fine enough to resolve each peak.
-- `min_separation` took the closest snapshot, which could miss a close
-  approach by far more than its size (a day's sampling at 10 km/s is
-  900,000 km). It now interpolates between snapshots and integrates the
-  system again around each candidate: the result no longer depends on
-  `sample`.
-- `relativity` treated every body as a test mass of the heaviest one, which
-  is right for planets but overstated the periastron advance of two
-  comparable masses (5.6 instead of 4.23 deg/yr for the Hulse–Taylor
-  pulsar). It is now the two-body 1PN acceleration for any mass ratio;
-  planetary results move by about their mass ratio to the star.
-- WHFast ignored what an outside force (a galactic `potential`, passing
-  stars) does to the centre of mass: every body felt the whole outside pull
-  rather than its difference from the star's, and the system's centre of mass
-  moved on a straight line.
-- WHFast restarted at a time other than zero (after a merger, a burn, a
-  `continue`) put a moving system back by its velocity times that time.
-- After a run, declaring another system and asking `semimajor(...)` (or any
-  state function) of its bodies said there was no such body: they read the
-  end of the earlier run. They now read the newest system until it runs.
-- Body names could be looked up in a previous run's list when a new run's
-  system happened to reuse a freed object's id, making a body "unknown".
-- A `for` loop over a list of text values crashed while announcing itself.
-- `hybrid` (and `bs`) at a tolerance near 1e-13 no longer stalls in a deep
-  encounter: differences at rounding level no longer count as error, and a
-  step at the rounding floor is accepted.
-- IAS15 no longer stalls on a body pulled equally every way (the remnant at
-  the centre of a ring of debris): a body whose acceleration is 1e10 times
-  below the strongest no longer sets the step.
+First public release.
 
 ### Added
 - `orbit A + B { ... }` places a body about the centre of mass of several
@@ -233,6 +176,11 @@ running under every later 1.x.
 - Examples `20_instability_map.ibs` and `21_orbit_transfer.ibs`.
 
 ### Changed
+- G M☉ is now the IAU 2015 nominal value exactly; the solar mass in kg is
+  derived from it. It was 3e-5 too large, which made every period 1.5e-5
+  short (eight minutes a year). Results of chaotic runs move accordingly.
+- WHFast that breaks down at a close encounter says to use `hybrid` or
+  `ias15`.
 - Errors that used to escape as Python tracebacks are now IBScript errors
   with a line number: maths outside a function's domain (`sqrt(-1)`,
   `log(0)`), text used as a number, ordering vectors, results that overflow to
@@ -250,6 +198,58 @@ running under every later 1.x.
 - User functions may recurse at most 100 deep.
 
 ### Fixed
+- Orbit reports measured every body from the heaviest other one, so a moon
+  came out on a hyperbola about its star and a circumbinary planet's
+  elements wobbled with one star. `report elements`, `report inclinations`,
+  element plots and records, and `semimajor(X)`-style functions now measure
+  from the body or bodies it was declared to orbit.
+- `rings (inner, outer)`, as documented, was a syntax error (a vector needs
+  three components).
+- A transit under way at the start of a run, or at its end, was reported
+  with a duration of the snapshots it spanned (zero at t = 0) and a middle
+  pinned to the edge. It is now marked as cut off, with no duration, and kept
+  out of transit timing and fits.
+- A transit shorter than the `sample` interval could fall between two
+  snapshots and be missed (seven of twenty four-hour transits at a 0.3-day
+  sampling). Each gap between snapshots is now checked on the interpolated
+  path.
+- Run times were measured with the wall clock, which can step backwards (on
+  WSL a run once reported -0.71 s).
+- Transit mid-times, contacts and durations were the nearest snapshots, so
+  transit timing variations had a floor of the sampling interval over √12
+  (six minutes at a 20-minute `sample`). They are now found on the
+  interpolated path between snapshots.
+- The periodogram of unevenly timed data (a radial-velocity campaign) did
+  not look below the average spacing, so it missed short-period planets. It
+  now searches down to a day, on a grid fine enough to resolve each peak.
+- `min_separation` took the closest snapshot, which could miss a close
+  approach by far more than its size (a day's sampling at 10 km/s is
+  900,000 km). It now interpolates between snapshots and integrates the
+  system again around each candidate: the result no longer depends on
+  `sample`.
+- `relativity` treated every body as a test mass of the heaviest one, which
+  is right for planets but overstated the periastron advance of two
+  comparable masses (5.6 instead of 4.23 deg/yr for the Hulse–Taylor
+  pulsar). It is now the two-body 1PN acceleration for any mass ratio;
+  planetary results move by about their mass ratio to the star.
+- WHFast ignored what an outside force (a galactic `potential`, passing
+  stars) does to the centre of mass: every body felt the whole outside pull
+  rather than its difference from the star's, and the system's centre of mass
+  moved on a straight line.
+- WHFast restarted at a time other than zero (after a merger, a burn, a
+  `continue`) put a moving system back by its velocity times that time.
+- After a run, declaring another system and asking `semimajor(...)` (or any
+  state function) of its bodies said there was no such body: they read the
+  end of the earlier run. They now read the newest system until it runs.
+- Body names could be looked up in a previous run's list when a new run's
+  system happened to reuse a freed object's id, making a body "unknown".
+- A `for` loop over a list of text values crashed while announcing itself.
+- `hybrid` (and `bs`) at a tolerance near 1e-13 no longer stalls in a deep
+  encounter: differences at rounding level no longer count as error, and a
+  step at the rounding floor is accepted.
+- IAS15 no longer stalls on a body pulled equally every way (the remnant at
+  the centre of a ring of debris): a body whose acceleration is 1e10 times
+  below the strongest no longer sets the step.
 - IAS15 chooses its steps by the Pham, Rein & Spiegel (2024) timescale rule,
   as REBOUND now does. The older |b6| rule stalled on rounding for a
   satellite near a planet far from the origin.
@@ -279,6 +279,5 @@ running under every later 1.x.
 - A `collect` outside a sweep never closed its file.
 - `pip install` did not include the examples, so `ibs examples` found none.
 
-## [1.0.0]
-
-First release.
+[Unreleased]: https://github.com/tech-ibaad/ibscript/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/tech-ibaad/ibscript/releases/tag/v1.0.0

@@ -1,5 +1,10 @@
 # IBScript
 
+[![CI](https://github.com/tech-ibaad/ibscript/actions/workflows/ci.yml/badge.svg)](https://github.com/tech-ibaad/ibscript/actions/workflows/ci.yml)
+[![Python 3.8+](https://img.shields.io/badge/python-3.8%2B-blue.svg)](pyproject.toml)
+[![No dependencies](https://img.shields.io/badge/dependencies-none-brightgreen.svg)](pyproject.toml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+
 A small, readable language for astronomical simulations. You describe a system
 in physical units; IBScript integrates it, measures it, and writes the CSVs and
 figures.
@@ -52,16 +57,24 @@ model.ibs:4:20: unit error: mass of Sun must be a mass, got length
 No dependencies are required. Python 3.8+.
 
 ```bash
-git clone <this repo> && cd ibscript
+git clone https://github.com/tech-ibaad/ibscript.git && cd ibscript
 ./ibs run examples/01_solar_system.ibs
 ```
 
-or install it properly:
+or install it properly, which gives you the `ibs` command:
 
 ```bash
-pip install .            # gives you the `ibs` command
-pip install '.[plots]'   # optional: adds matplotlib, so you can write .png
+pip install git+https://github.com/tech-ibaad/ibscript.git
+pip install "ibscript[plots] @ git+https://github.com/tech-ibaad/ibscript.git"   # adds matplotlib, for .png
 ```
+
+or, from a clone, `pip install .` (and `pip install '.[plots]'`). Then
+`ibs examples --copy my_examples` puts the 33 examples somewhere you can run
+them.
+
+If a C compiler is present, the first run builds a small compiled core into
+`~/.cache/ibscript` (a thousand years of the Sun and three planets: 0.12 s against 7.4 s); without one,
+everything still works in pure Python.
 
 The force loop picks its own backend — pure Python below 12 bodies, NumPy above,
 which is where the crossover actually sits — and works fine with no NumPy at all. Plots are
@@ -246,8 +259,12 @@ analysis, with the validation for each.
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests
+python3 -m unittest discover -s tests          # or: python3 -m pytest tests
+IBSCRIPT_NO_FAST=1 python3 -m unittest discover -s tests   # without the compiled core
+ibs validate                                    # classic problems with known answers
 ```
+
+CI runs the suite on Linux, macOS and Windows, Python 3.8 to 3.13.
 
 ## Accuracy, honestly
 
@@ -259,4 +276,14 @@ prescriptions. They give an HR diagram the right shape and a cluster the right
 turn-off mass, and they are labelled *approximate analytic tracks* wherever they
 appear. Do not put them in a paper.
 
-MIT licensed.
+## Contributing and support
+
+Bug reports, physics corrections and new examples are welcome: see
+[CONTRIBUTING.md](CONTRIBUTING.md). Please read [SECURITY.md](SECURITY.md)
+before running scripts from people you do not know, since a script can write
+files and fetch data from the network.
+
+## Licence
+
+MIT, see [LICENSE](LICENSE). The bundled surface maps and star catalogue have
+their own licences, listed in [docs/DATA.md](docs/DATA.md).

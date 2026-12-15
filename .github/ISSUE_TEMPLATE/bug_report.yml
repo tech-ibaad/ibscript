@@ -1,0 +1,27 @@
+name: Bug report
+description: IBScript crashed, gave a wrong answer, or a message was unclear
+labels: [bug]
+body:
+  - type: textarea
+    id: script
+    attributes:
+      label: Script
+      description: The smallest .ibs script that shows the problem.
+      render: ibscript
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what you expected
+      description: Paste the full output. If IBScript itself crashed, run `ibs --debug run script.ibs` and include the traceback. For a wrong physical answer, say what you compared against.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Versions
+      description: Output of `ibs --version`, your Python version and operating system.
+      placeholder: IBScript 1.0.0, Python 3.12, Ubuntu 24.04
+    validations:
+      required: true

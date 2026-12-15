@@ -6,3 +6,10 @@ dist/
 examples/out/
 .pytest_cache/
 .scratch/
+.venv/
+venv/
+.DS_Store
+.coverage
+htmlcov/
+.idea/
+.vscode/

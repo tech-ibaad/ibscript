@@ -9,7 +9,35 @@ description = "IBScript - a small, readable domain-specific language for astrono
 readme = "README.md"
 requires-python = ">=3.8"
 license = { text = "MIT" }
+authors = [{ name = "IBScript contributors" }]
+keywords = ["astronomy", "n-body", "simulation", "orbital-mechanics", "exoplanets",
+            "domain-specific-language", "celestial-mechanics"]
+classifiers = [
+  "Development Status :: 5 - Production/Stable",
+  "Environment :: Console",
+  "Intended Audience :: Education",
+  "Intended Audience :: Science/Research",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.8",
+  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Scientific/Engineering :: Astronomy",
+  "Topic :: Scientific/Engineering :: Physics",
+  "Topic :: Software Development :: Interpreters",
+]
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/tech-ibaad/ibscript"
+Documentation = "https://github.com/tech-ibaad/ibscript/blob/main/docs/LANGUAGE.md"
+Changelog = "https://github.com/tech-ibaad/ibscript/blob/main/CHANGELOG.md"
+Issues = "https://github.com/tech-ibaad/ibscript/issues"
 
 [project.optional-dependencies]
 plots = ["matplotlib>=3.5"]
